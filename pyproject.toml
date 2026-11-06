@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aimedia-rag-agent"
+version = "0.1.0"
+description = "Local document catalog and synchronization planning for the AIMedia knowledge base"
+requires-python = ">=3.10"
+
+[project.scripts]
+rag-agent = "rag_agent.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

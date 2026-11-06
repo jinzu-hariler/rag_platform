@@ -1,0 +1,371 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import tempfile
+import threading
+from collections.abc import Iterable, Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .models import DocumentRecord, ReconcileReport
+
+
+SUPPORTED_EXTENSIONS = frozenset({".md", ".markdown", ".txt"})
+_WRITE_LOCK = threading.RLock()
+
+
+class DocumentNotFoundError(KeyError):
+    pass
+
+
+class InvalidDocumentPath(ValueError):
+    pass
+
+
+class ConcurrentModificationError(RuntimeError):
+    """A source file changed while its hash was being calculated."""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def stable_doc_id(relative_path: str) -> str:
+    """Return an Ark-compatible id that remains stable for the same path."""
+
+    normalized = relative_path.replace("\\", "/").strip("/")
+    if not normalized:
+        raise InvalidDocumentPath("document path cannot be empty")
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    return "doc_" + digest[:32]
+
+
+def file_hash(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class LocalDocumentCatalog:
+    """Manage local documents and a durable, crash-tolerant catalog.
+
+    The filesystem is the document source of truth. SQLite stores identity,
+    hashes, versions, and audit-friendly lifecycle state. A missing file is
+    reported as ``missing`` during reconciliation; it is never deleted from a
+    remote provider implicitly.
+    """
+
+    def __init__(
+        self,
+        root: str | Path,
+        db_path: str | Path | None = None,
+        *,
+        extensions: Iterable[str] = SUPPORTED_EXTENSIONS,
+    ) -> None:
+        self.root = Path(root).expanduser().resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.extensions = frozenset(
+            "." + str(ext).lstrip(".").lower() for ext in extensions
+        )
+        if not self.extensions:
+            raise ValueError("at least one document extension is required")
+        self.db_path = (
+            Path(db_path).expanduser().resolve()
+            if db_path is not None
+            else self.root / ".rag-agent-catalog.sqlite3"
+        )
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._initialize()
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.db_path, timeout=30)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 30000")
+        connection.execute("PRAGMA foreign_keys = ON")
+        return connection
+
+    def _initialize(self) -> None:
+        with _WRITE_LOCK, self._connect() as connection:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS documents (
+                    doc_id TEXT PRIMARY KEY,
+                    relative_path TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    lifecycle TEXT NOT NULL CHECK (lifecycle IN ('active', 'missing', 'deleted')),
+                    version INTEGER NOT NULL CHECK (version >= 1),
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    last_seen_at TEXT,
+                    deleted_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_documents_lifecycle
+                    ON documents(lifecycle);
+                CREATE INDEX IF NOT EXISTS idx_documents_updated_at
+                    ON documents(updated_at);
+                """
+            )
+
+    def _relative_path(self, path: str | Path) -> str:
+        candidate = Path(path).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.root / candidate
+        try:
+            relative = candidate.resolve().relative_to(self.root)
+        except ValueError as exc:
+            raise InvalidDocumentPath(f"path is outside root: {path}") from exc
+        if not relative.parts or any(part == ".." for part in relative.parts):
+            raise InvalidDocumentPath(f"invalid document path: {path}")
+        if relative.suffix.lower() not in self.extensions:
+            raise InvalidDocumentPath(
+                f"unsupported extension {relative.suffix!r}; expected one of {sorted(self.extensions)}"
+            )
+        return relative.as_posix()
+
+    def _path(self, relative_path: str) -> Path:
+        return self.root / Path(relative_path)
+
+    @staticmethod
+    def _snapshot(path: Path) -> tuple[os.stat_result, str]:
+        """Hash a file only when its size/mtime stays stable during the read."""
+
+        for _ in range(3):
+            before = path.stat()
+            digest = file_hash(path)
+            after = path.stat()
+            if (before.st_size, before.st_mtime_ns, before.st_ino) == (
+                after.st_size,
+                after.st_mtime_ns,
+                after.st_ino,
+            ):
+                return after, digest
+        raise ConcurrentModificationError(f"file changed while reading: {path}")
+
+    @staticmethod
+    def _record(row: sqlite3.Row) -> DocumentRecord:
+        try:
+            metadata = json.loads(row["metadata_json"])
+        except (TypeError, ValueError):
+            metadata = {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        return DocumentRecord(
+            doc_id=row["doc_id"],
+            relative_path=row["relative_path"],
+            name=row["name"],
+            content_hash=row["content_hash"],
+            size_bytes=row["size_bytes"],
+            mtime_ns=row["mtime_ns"],
+            lifecycle=row["lifecycle"],
+            version=row["version"],
+            metadata=metadata,
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            last_seen_at=row["last_seen_at"],
+            deleted_at=row["deleted_at"],
+        )
+
+    def _find_row(self, doc_id: str) -> sqlite3.Row | None:
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT * FROM documents WHERE doc_id = ?", (doc_id,)
+            ).fetchone()
+
+    def get(self, doc_id: str) -> DocumentRecord:
+        row = self._find_row(doc_id)
+        if row is None:
+            raise DocumentNotFoundError(doc_id)
+        return self._record(row)
+
+    def list(self, *, lifecycle: str | None = None) -> list[DocumentRecord]:
+        query = "SELECT * FROM documents"
+        params: tuple[str, ...] = ()
+        if lifecycle is not None:
+            if lifecycle not in {"active", "missing", "deleted"}:
+                raise ValueError("invalid lifecycle")
+            query += " WHERE lifecycle = ?"
+            params = (lifecycle,)
+        query += " ORDER BY relative_path"
+        with self._connect() as connection:
+            rows = connection.execute(query, params).fetchall()
+        return [self._record(row) for row in rows]
+
+    def read(self, doc_id: str) -> str:
+        record = self.get(doc_id)
+        path = self._path(record.relative_path)
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        return path.read_text(encoding="utf-8")
+
+    def _atomic_write(self, path: Path, content: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        temporary_path = Path(temporary)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_path, path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+    def _upsert_file(
+        self,
+        relative_path: str,
+        *,
+        metadata: Mapping[str, Any] | None = None,
+        now: str | None = None,
+    ) -> tuple[DocumentRecord, bool]:
+        path = self._path(relative_path)
+        stat, digest = self._snapshot(path)
+        doc_id = stable_doc_id(relative_path)
+        timestamp = now or utc_now()
+        metadata_json = json.dumps(dict(metadata or {}), ensure_ascii=False, sort_keys=True)
+        with _WRITE_LOCK, self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM documents WHERE doc_id = ?", (doc_id,)
+            ).fetchone()
+            if row is None:
+                connection.execute(
+                    """INSERT INTO documents
+                    (doc_id, relative_path, name, content_hash, size_bytes, mtime_ns,
+                     lifecycle, version, metadata_json, created_at, updated_at,
+                     last_seen_at, deleted_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, NULL)""",
+                    (doc_id, relative_path, path.name, digest, stat.st_size, stat.st_mtime_ns,
+                     metadata_json, timestamp, timestamp, timestamp),
+                )
+                created = True
+            else:
+                created = row["content_hash"] != digest or row["lifecycle"] != "active"
+                version = row["version"] + (1 if created else 0)
+                # Preserve catalog metadata when a caller does not supply a new value.
+                if metadata is None:
+                    metadata_json = row["metadata_json"]
+                connection.execute(
+                    """UPDATE documents SET name = ?, content_hash = ?, size_bytes = ?,
+                    mtime_ns = ?, lifecycle = 'active', version = ?, metadata_json = ?,
+                    updated_at = ?, last_seen_at = ?, deleted_at = NULL
+                    WHERE doc_id = ?""",
+                    (path.name, digest, stat.st_size, stat.st_mtime_ns, version,
+                     metadata_json, timestamp, timestamp, doc_id),
+                )
+            current = connection.execute(
+                "SELECT * FROM documents WHERE doc_id = ?", (doc_id,)
+            ).fetchone()
+        assert current is not None
+        return self._record(current), created
+
+    def create(self, relative_path: str | Path, content: str, *, metadata: Mapping[str, Any] | None = None) -> DocumentRecord:
+        normalized = self._relative_path(relative_path)
+        path = self._path(normalized)
+        if path.exists():
+            raise FileExistsError(path)
+        self._atomic_write(path, content)
+        record, _ = self._upsert_file(normalized, metadata=metadata)
+        return record
+
+    def update(self, doc_id: str, content: str, *, metadata: Mapping[str, Any] | None = None) -> DocumentRecord:
+        record = self.get(doc_id)
+        path = self._path(record.relative_path)
+        self._atomic_write(path, content)
+        updated, _ = self._upsert_file(record.relative_path, metadata=metadata)
+        return updated
+
+    def update_metadata(self, doc_id: str, metadata: Mapping[str, Any]) -> DocumentRecord:
+        self.get(doc_id)
+        if not isinstance(metadata, Mapping):
+            raise TypeError("metadata must be a mapping")
+        timestamp = utc_now()
+        encoded = json.dumps(dict(metadata), ensure_ascii=False, sort_keys=True)
+        with _WRITE_LOCK, self._connect() as connection:
+            connection.execute(
+                "UPDATE documents SET metadata_json = ?, updated_at = ? WHERE doc_id = ?",
+                (encoded, timestamp, doc_id),
+            )
+            row = connection.execute(
+                "SELECT * FROM documents WHERE doc_id = ?", (doc_id,)
+            ).fetchone()
+        assert row is not None
+        return self._record(row)
+
+    def delete(self, doc_id: str, *, remove_file: bool = True) -> DocumentRecord:
+        record = self.get(doc_id)
+        path = self._path(record.relative_path)
+        if remove_file and path.exists():
+            path.unlink()
+        timestamp = utc_now()
+        with _WRITE_LOCK, self._connect() as connection:
+            connection.execute(
+                """UPDATE documents SET lifecycle = 'deleted', updated_at = ?,
+                deleted_at = ?, last_seen_at = NULL WHERE doc_id = ?""",
+                (timestamp, timestamp, doc_id),
+            )
+            row = connection.execute(
+                "SELECT * FROM documents WHERE doc_id = ?", (doc_id,)
+            ).fetchone()
+        assert row is not None
+        return self._record(row)
+
+    def reconcile(self) -> ReconcileReport:
+        """Hash the source tree and update the catalog without remote side effects."""
+
+        observed: dict[str, tuple[Path, os.stat_result, str]] = {}
+        for path in sorted(self.root.rglob("*")):
+            if not path.is_file() or path.is_symlink() or path.resolve() == self.db_path:
+                continue
+            if path.suffix.lower() not in self.extensions:
+                continue
+            relative = path.relative_to(self.root).as_posix()
+            stat, digest = self._snapshot(path)
+            observed[relative] = (path, stat, digest)
+
+        added: list[DocumentRecord] = []
+        modified: list[DocumentRecord] = []
+        unchanged: list[DocumentRecord] = []
+        known = {record.relative_path: record for record in self.list()}
+        timestamp = utc_now()
+
+        for relative in sorted(observed):
+            path, stat, digest = observed[relative]
+            record = known.get(relative)
+            if record is None:
+                current, _ = self._upsert_file(relative, now=timestamp)
+                added.append(current)
+            elif record.content_hash != digest or record.lifecycle != "active":
+                current, _ = self._upsert_file(relative, now=timestamp)
+                modified.append(current)
+            else:
+                # Keep file statistics current even if content did not change.
+                current, _ = self._upsert_file(relative, now=timestamp)
+                unchanged.append(current)
+
+        missing: list[DocumentRecord] = []
+        observed_paths = set(observed)
+        for record in known.values():
+            if record.relative_path in observed_paths or record.lifecycle == "deleted":
+                continue
+            with _WRITE_LOCK, self._connect() as connection:
+                connection.execute(
+                    "UPDATE documents SET lifecycle = 'missing', updated_at = ? WHERE doc_id = ?",
+                    (timestamp, record.doc_id),
+                )
+                row = connection.execute(
+                    "SELECT * FROM documents WHERE doc_id = ?", (record.doc_id,)
+                ).fetchone()
+            assert row is not None
+            missing.append(self._record(row))
+
+        return ReconcileReport(tuple(added), tuple(modified), tuple(unchanged), tuple(missing))

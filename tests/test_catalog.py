@@ -1,0 +1,60 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from rag_agent.catalog import LocalDocumentCatalog, stable_doc_id
+
+
+def test_reconcile_add_modify_and_skip(tmp_path: Path) -> None:
+    root = tmp_path / "knowledge"
+    root.mkdir()
+    source = root / "A.md"
+    source.write_text("first", encoding="utf-8")
+    catalog = LocalDocumentCatalog(root, tmp_path / "catalog.sqlite3")
+
+    first = catalog.reconcile()
+    assert [r.relative_path for r in first.added] == ["A.md"]
+    record = catalog.get(stable_doc_id("A.md"))
+    assert record.version == 1
+
+    second = catalog.reconcile()
+    assert len(second.unchanged) == 1
+    assert second.modified == ()
+
+    source.write_text("second", encoding="utf-8")
+    third = catalog.reconcile()
+    assert [r.doc_id for r in third.modified] == [record.doc_id]
+    assert catalog.get(record.doc_id).version == 2
+
+
+def test_crud_uses_atomic_writes_and_explicit_delete(tmp_path: Path) -> None:
+    catalog = LocalDocumentCatalog(tmp_path / "knowledge", tmp_path / "catalog.sqlite3")
+    record = catalog.create("nested/article.md", "hello")
+    assert catalog.read(record.doc_id) == "hello"
+
+    updated = catalog.update(record.doc_id, "updated")
+    assert updated.version == 2
+    assert catalog.read(record.doc_id) == "updated"
+
+    deleted = catalog.delete(record.doc_id)
+    assert deleted.lifecycle == "deleted"
+    assert not (tmp_path / "knowledge" / "nested" / "article.md").exists()
+    assert catalog.list(lifecycle="deleted")[0].doc_id == record.doc_id
+
+
+def test_missing_is_not_implicitly_deleted(tmp_path: Path) -> None:
+    root = tmp_path / "knowledge"
+    catalog = LocalDocumentCatalog(root, tmp_path / "catalog.sqlite3")
+    record = catalog.create("article.md", "hello")
+    (root / "article.md").unlink()
+
+    report = catalog.reconcile()
+    assert [r.doc_id for r in report.missing] == [record.doc_id]
+    assert catalog.get(record.doc_id).lifecycle == "missing"
+
+
+def test_path_id_is_stable_and_ark_compatible() -> None:
+    doc_id = stable_doc_id("中文目录/文章.md")
+    assert doc_id.startswith("doc_")
+    assert len(doc_id) <= 128
+    assert doc_id == stable_doc_id("中文目录\\文章.md")
