@@ -114,8 +114,108 @@ class LocalDocumentCatalog:
                     ON documents(lifecycle);
                 CREATE INDEX IF NOT EXISTS idx_documents_updated_at
                     ON documents(updated_at);
+                CREATE TABLE IF NOT EXISTS document_versions (
+                    version_id TEXT PRIMARY KEY,
+                    doc_id TEXT NOT NULL REFERENCES documents(doc_id),
+                    version INTEGER NOT NULL CHECK (version >= 1),
+                    content_hash TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    UNIQUE(doc_id, version)
+                );
+                CREATE INDEX IF NOT EXISTS idx_document_versions_doc
+                    ON document_versions(doc_id, version DESC);
+                CREATE TABLE IF NOT EXISTS claims (
+                    claim_id TEXT PRIMARY KEY,
+                    doc_id TEXT NOT NULL REFERENCES documents(doc_id),
+                    version_id TEXT NOT NULL REFERENCES document_versions(version_id),
+                    source_chunk_id TEXT NOT NULL,
+                    quote TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    predicate TEXT NOT NULL,
+                    object TEXT NOT NULL,
+                    scope_json TEXT NOT NULL DEFAULT '{}',
+                    market TEXT,
+                    platform TEXT,
+                    objective TEXT,
+                    valid_from TEXT,
+                    valid_to TEXT,
+                    published_at TEXT,
+                    observed_at TEXT,
+                    decay_anchor TEXT,
+                    decay_anchor_source TEXT NOT NULL DEFAULT 'unknown',
+                    authority_level TEXT NOT NULL DEFAULT 'unknown',
+                    extraction_confidence REAL NOT NULL CHECK (extraction_confidence >= 0 AND extraction_confidence <= 1),
+                    lifecycle_status TEXT NOT NULL DEFAULT 'active'
+                        CHECK (lifecycle_status IN ('active', 'historical', 'superseded', 'retracted')),
+                    verification_status TEXT NOT NULL DEFAULT 'unverified'
+                        CHECK (verification_status IN ('verified', 'unverified', 'contested')),
+                    review_at TEXT,
+                    notes TEXT NOT NULL DEFAULT '',
+                    extracted_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_claims_status_time
+                    ON claims(lifecycle_status, verification_status, valid_from, valid_to);
+                CREATE INDEX IF NOT EXISTS idx_claims_source
+                    ON claims(doc_id, version_id, source_chunk_id);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_version_occurrence
+                    ON claims(version_id, source_chunk_id, quote, subject, predicate, object);
+                CREATE TABLE IF NOT EXISTS claim_extractions (
+                    version_id TEXT PRIMARY KEY REFERENCES document_versions(version_id),
+                    claim_count INTEGER NOT NULL CHECK (claim_count >= 0),
+                    extracted_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS claim_relations (
+                    relation_id TEXT PRIMARY KEY,
+                    source_claim_id TEXT NOT NULL REFERENCES claims(claim_id),
+                    target_claim_id TEXT NOT NULL REFERENCES claims(claim_id),
+                    relation_type TEXT NOT NULL CHECK (relation_type IN
+                        ('supports', 'contradicts', 'supersedes', 'qualifies', 'duplicate')),
+                    confidence REAL NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    UNIQUE(source_claim_id, target_claim_id, relation_type)
+                );
+                CREATE TABLE IF NOT EXISTS review_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    task_type TEXT NOT NULL CHECK (task_type IN ('claim', 'relation')),
+                    claim_id TEXT NOT NULL REFERENCES claims(claim_id),
+                    other_claim_id TEXT REFERENCES claims(claim_id),
+                    proposed_relation TEXT,
+                    effective_at TEXT,
+                    confidence REAL NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
+                    reason TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'confirmed', 'dismissed')),
+                    resolution TEXT,
+                    created_at TEXT NOT NULL,
+                    resolved_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_review_tasks_status
+                    ON review_tasks(status, created_at);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_review_tasks_pending_relation
+                    ON review_tasks(claim_id, other_claim_id, proposed_relation)
+                    WHERE status = 'pending' AND task_type = 'relation';
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_review_tasks_pending_claim
+                    ON review_tasks(claim_id)
+                    WHERE status = 'pending' AND task_type = 'claim';
                 """
             )
+            claim_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(claims)")
+            }
+            if "decay_anchor" not in claim_columns:
+                connection.execute("ALTER TABLE claims ADD COLUMN decay_anchor TEXT")
+            if "decay_anchor_source" not in claim_columns:
+                connection.execute(
+                    "ALTER TABLE claims ADD COLUMN decay_anchor_source TEXT NOT NULL DEFAULT 'unknown'"
+                )
+            review_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(review_tasks)")
+            }
+            if "effective_at" not in review_columns:
+                connection.execute("ALTER TABLE review_tasks ADD COLUMN effective_at TEXT")
 
     def _relative_path(self, path: str | Path) -> str:
         candidate = Path(path).expanduser()
@@ -263,10 +363,45 @@ class LocalDocumentCatalog:
                      metadata_json, timestamp, timestamp, doc_id),
                 )
             current = connection.execute(
+                "SELECT version, content_hash, metadata_json FROM documents WHERE doc_id = ?",
+                (doc_id,),
+            ).fetchone()
+            assert current is not None
+            version_id = f"{doc_id}:v{current['version']}"
+            existing_version = connection.execute(
+                "SELECT 1 FROM document_versions WHERE version_id = ?", (version_id,)
+            ).fetchone()
+            if existing_version is None:
+                content_bytes = path.read_bytes()
+                if hashlib.sha256(content_bytes).hexdigest() != current["content_hash"]:
+                    raise ConcurrentModificationError(f"file changed while saving version: {path}")
+                connection.execute(
+                    """INSERT INTO document_versions
+                    (version_id, doc_id, version, content_hash, content, metadata_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (version_id, doc_id, current["version"], current["content_hash"],
+                     content_bytes.decode("utf-8"), current["metadata_json"], timestamp),
+                )
+            current = connection.execute(
                 "SELECT * FROM documents WHERE doc_id = ?", (doc_id,)
             ).fetchone()
         assert current is not None
         return self._record(current), created
+
+    def read_version(self, version_id: str) -> str:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT content FROM document_versions WHERE version_id = ?", (version_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"document version not found: {version_id}")
+        return row["content"]
+
+    def current_version_id(self, doc_id: str) -> str:
+        record = self.get(doc_id)
+        self._upsert_file(record.relative_path)
+        record = self.get(doc_id)
+        return f"{record.doc_id}:v{record.version}"
 
     def create(self, relative_path: str | Path, content: str, *, metadata: Mapping[str, Any] | None = None) -> DocumentRecord:
         normalized = self._relative_path(relative_path)
@@ -312,6 +447,11 @@ class LocalDocumentCatalog:
                 """UPDATE documents SET lifecycle = 'deleted', updated_at = ?,
                 deleted_at = ?, last_seen_at = NULL WHERE doc_id = ?""",
                 (timestamp, timestamp, doc_id),
+            )
+            connection.execute(
+                """UPDATE claims SET lifecycle_status = 'historical'
+                   WHERE doc_id = ? AND lifecycle_status = 'active'""",
+                (doc_id,),
             )
             row = connection.execute(
                 "SELECT * FROM documents WHERE doc_id = ?", (doc_id,)

@@ -1,0 +1,851 @@
+from __future__ import annotations
+
+import json
+import hashlib
+import re
+import sqlite3
+import uuid
+from dataclasses import asdict, dataclass
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Protocol
+
+from .catalog import LocalDocumentCatalog, utc_now
+
+
+RELATIONS = {"supports", "contradicts", "supersedes", "qualifies", "duplicate", "none"}
+LIFECYCLE_STATUSES = {"active", "historical", "superseded", "retracted"}
+VERIFICATION_STATUSES = {"verified", "unverified", "contested"}
+AUTO_RELATION_THRESHOLD = 0.82
+REVIEW_THRESHOLD = 0.65
+
+
+class ClaimExtractionError(ValueError):
+    pass
+
+
+class ClaimAgent(Protocol):
+    def extract_claims(self, chunk: str, metadata: dict[str, Any]) -> list[dict[str, Any]]: ...
+
+    def classify_relations(self, pairs: list[dict[str, Any]]) -> list[dict[str, Any]]: ...
+
+
+@dataclass(frozen=True)
+class ClaimRecord:
+    claim_id: str
+    doc_id: str
+    version_id: str
+    source_chunk_id: str
+    quote: str
+    subject: str
+    predicate: str
+    object: str
+    scope: dict[str, Any]
+    market: str | None
+    platform: str | None
+    objective: str | None
+    valid_from: str | None
+    valid_to: str | None
+    published_at: str | None
+    observed_at: str | None
+    decay_anchor: str | None
+    decay_anchor_source: str
+    authority_level: str
+    extraction_confidence: float
+    lifecycle_status: str
+    verification_status: str
+    review_at: str | None
+    notes: str
+    extracted_at: str
+    document_created_at: str | None = None
+    document_lifecycle: str = "active"
+    extraction_complete: bool = False
+
+
+@dataclass(frozen=True)
+class ReviewTask:
+    task_id: str
+    task_type: str
+    claim_id: str
+    other_claim_id: str | None
+    proposed_relation: str | None
+    effective_at: str | None
+    confidence: float
+    reason: str
+    status: str
+    resolution: str | None
+    created_at: str
+    resolved_at: str | None
+
+
+@dataclass(frozen=True)
+class RankedClaim:
+    claim: ClaimRecord
+    relevance: float
+    decay: float
+    authority_weight: float
+    final_score: float
+    pending_review: bool
+
+
+def chunk_document(text: str, max_chars: int = 4000) -> list[tuple[str, str]]:
+    paragraphs = [part for part in re.split(r"\n\s*\n", text) if part.strip()]
+    chunks: list[str] = []
+    current = ""
+    for paragraph in paragraphs:
+        while len(paragraph) > max_chars:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(paragraph[:max_chars])
+            paragraph = paragraph[max_chars:]
+        candidate = f"{current}\n\n{paragraph}" if current else paragraph
+        if len(candidate) > max_chars and current:
+            chunks.append(current)
+            current = paragraph
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return [(f"chunk_{index:04d}", chunk) for index, chunk in enumerate(chunks, 1)]
+
+
+def _normalize_date(value: Any, field: str) -> str | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ClaimExtractionError(f"{field} must be a YYYY-MM-DD string or null")
+    try:
+        return date.fromisoformat(value[:10]).isoformat()
+    except ValueError:
+        raise ClaimExtractionError(f"invalid {field}: {value!r}") from None
+
+
+def _filename_date(name: str) -> str | None:
+    match = re.search(r"(?<!\d)(\d{2})-(\d{2})-(\d{2})(?!\d)", name)
+    if match is None:
+        return None
+    year, month, day = map(int, match.groups())
+    year += 2000 if year < 70 else 1900
+    try:
+        return date(year, month, day).isoformat()
+    except ValueError:
+        return None
+
+
+def _terms(text: str) -> set[str]:
+    lowered = text.casefold()
+    terms = set(re.findall(r"[a-z0-9_]+", lowered))
+    cjk = "".join(re.findall(r"[\u3400-\u9fff]", lowered))
+    terms.update(cjk[index:index + 2] for index in range(max(0, len(cjk) - 1)))
+    terms.update(cjk[index:index + 3] for index in range(max(0, len(cjk) - 2)))
+    return terms
+
+
+def _similarity(left: str, right: str) -> float:
+    left_terms = _terms(left)
+    right_terms = _terms(right)
+    if not left_terms or not right_terms:
+        return 0.0
+    return len(left_terms & right_terms) / len(left_terms | right_terms)
+
+
+class MaintenanceStore:
+    """SQLite-backed claim ledger and review queue sharing the document catalog DB."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path).expanduser().resolve()
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.db_path, timeout=30)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 30000")
+        return connection
+
+    @staticmethod
+    def _claim(row: sqlite3.Row) -> ClaimRecord:
+        data = dict(row)
+        try:
+            data["scope"] = json.loads(data.pop("scope_json"))
+        except (TypeError, ValueError):
+            data["scope"] = {}
+        return ClaimRecord(**data)
+
+    @staticmethod
+    def _review(row: sqlite3.Row) -> ReviewTask:
+        return ReviewTask(**dict(row))
+
+    def has_claims(self, version_id: str) -> bool:
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT 1 FROM claim_extractions WHERE version_id = ?", (version_id,)
+            ).fetchone() is not None
+
+    def mark_extracted(self, version_id: str, claim_count: int, extracted_at: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO claim_extractions(version_id, claim_count, extracted_at)
+                   VALUES (?, ?, ?) ON CONFLICT(version_id) DO UPDATE SET
+                     claim_count = excluded.claim_count, extracted_at = excluded.extracted_at""",
+                (version_id, claim_count, extracted_at),
+            )
+            connection.execute(
+                """UPDATE claims SET lifecycle_status = 'historical'
+                   WHERE doc_id = (SELECT doc_id FROM document_versions WHERE version_id = ?)
+                     AND version_id <> ? AND lifecycle_status = 'active'""",
+                (version_id, version_id),
+            )
+
+    def list_claims(
+        self,
+        *,
+        doc_id: str | None = None,
+        lifecycle_status: str | None = None,
+        verification_status: str | None = None,
+        limit: int = 1000,
+    ) -> list[ClaimRecord]:
+        conditions: list[str] = []
+        values: list[Any] = []
+        if doc_id is not None:
+            conditions.append("c.doc_id = ?")
+            values.append(doc_id)
+        if lifecycle_status is not None:
+            if lifecycle_status not in LIFECYCLE_STATUSES:
+                raise ValueError("invalid lifecycle status")
+            conditions.append("c.lifecycle_status = ?")
+            values.append(lifecycle_status)
+        if verification_status is not None:
+            if verification_status not in VERIFICATION_STATUSES:
+                raise ValueError("invalid verification status")
+            conditions.append("c.verification_status = ?")
+            values.append(verification_status)
+        sql = """SELECT c.*, v.created_at AS document_created_at,
+                        d.lifecycle AS document_lifecycle,
+                        EXISTS(SELECT 1 FROM claim_extractions x WHERE x.version_id = c.version_id)
+                            AS extraction_complete
+                 FROM claims c JOIN document_versions v ON v.version_id = c.version_id
+                 JOIN documents d ON d.doc_id = c.doc_id"""
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        sql += " ORDER BY c.extracted_at DESC, c.claim_id LIMIT ?"
+        values.append(limit)
+        with self._connect() as connection:
+            rows = connection.execute(sql, values).fetchall()
+        return [self._claim(row) for row in rows]
+
+    def pending_reviews(self, *, limit: int = 1000) -> list[ReviewTask]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM review_tasks WHERE status = 'pending' ORDER BY created_at, task_id LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [self._review(row) for row in rows]
+
+    def enqueue_claim_review(self, claim_id: str, reason: str = "manual review requested") -> ReviewTask:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT extraction_confidence FROM claims WHERE claim_id = ?", (claim_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"claim not found: {claim_id}")
+        return self._create_review(
+            task_type="claim", claim_id=claim_id, other_claim_id=None,
+            proposed_relation=None, effective_at=None,
+            confidence=float(row["extraction_confidence"]), reason=reason,
+        )
+
+    def pending_review_details(self, *, limit: int = 1000) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT t.*, n.doc_id AS new_doc_id, n.version_id AS new_version_id,
+                          n.source_chunk_id AS new_source_chunk_id,
+                          n.subject AS new_subject, n.predicate AS new_predicate,
+                          n.object AS new_object, n.quote AS new_quote, n.scope_json AS new_scope_json,
+                          n.valid_from AS new_valid_from, n.valid_to AS new_valid_to,
+                          n.published_at AS new_published_at, n.authority_level AS new_authority_level,
+                          n.observed_at AS new_observed_at, n.market AS new_market,
+                          n.platform AS new_platform, n.objective AS new_objective,
+                          n.extraction_confidence AS new_extraction_confidence,
+                          o.doc_id AS old_doc_id, o.version_id AS old_version_id,
+                          o.source_chunk_id AS old_source_chunk_id,
+                          o.subject AS old_subject, o.predicate AS old_predicate, o.object AS old_object,
+                          o.quote AS old_quote, o.scope_json AS old_scope_json,
+                          o.valid_from AS old_valid_from, o.valid_to AS old_valid_to,
+                          o.published_at AS old_published_at, o.authority_level AS old_authority_level,
+                          o.observed_at AS old_observed_at, o.market AS old_market,
+                          o.platform AS old_platform, o.objective AS old_objective,
+                          o.extraction_confidence AS old_extraction_confidence
+                   FROM review_tasks t JOIN claims n ON n.claim_id = t.claim_id
+                   LEFT JOIN claims o ON o.claim_id = t.other_claim_id
+                   WHERE t.status = 'pending' ORDER BY t.created_at, t.task_id LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        details: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            for prefix in ("new", "old"):
+                scope_key = f"{prefix}_scope_json"
+                raw_scope = item.pop(scope_key, None)
+                if raw_scope is not None:
+                    try:
+                        item[f"{prefix}_scope"] = json.loads(raw_scope)
+                    except (TypeError, ValueError):
+                        item[f"{prefix}_scope"] = {}
+            details.append(item)
+        return details
+
+    def _insert_claim(
+        self,
+        *,
+        doc_id: str,
+        version_id: str,
+        chunk_id: str,
+        item: dict[str, Any],
+        extracted_at: str,
+    ) -> ClaimRecord:
+        required = ("subject", "predicate", "object", "quote")
+        if any(not isinstance(item.get(field), str) or not item[field].strip() for field in required):
+            raise ClaimExtractionError("claim needs non-empty subject, predicate, object, and quote")
+        if item["quote"] not in item.get("_source_chunk", ""):
+            raise ClaimExtractionError("claim quote is not an exact excerpt from the source chunk")
+        confidence = item.get("confidence", 0.5)
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+            raise ClaimExtractionError("claim confidence must be between 0 and 1")
+        scope = item.get("scope") or {}
+        if not isinstance(scope, dict):
+            raise ClaimExtractionError("claim scope must be a JSON object")
+        scope_json = json.dumps(scope, ensure_ascii=False, sort_keys=True)
+        valid_from = _normalize_date(item.get("valid_from"), "valid_from")
+        valid_to = _normalize_date(item.get("valid_to"), "valid_to")
+        if valid_from and valid_to and valid_from > valid_to:
+            raise ClaimExtractionError("valid_from cannot be later than valid_to")
+        identity = "\0".join((version_id, chunk_id, item["quote"], item["subject"].strip(),
+                               item["predicate"].strip(), item["object"].strip()))
+        claim_id = "claim_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+        values = (
+            claim_id, doc_id, version_id, chunk_id, item["quote"], item["subject"].strip(),
+            item["predicate"].strip(), item["object"].strip(), scope_json,
+            self._optional_text(item.get("market")), self._optional_text(item.get("platform")),
+            self._optional_text(item.get("objective")),
+            valid_from,
+            valid_to,
+            _normalize_date(item.get("published_at"), "published_at"),
+            _normalize_date(item.get("observed_at"), "observed_at"),
+            _normalize_date(item.get("_decay_anchor"), "decay_anchor"),
+            str(item.get("_decay_anchor_source") or "unknown"),
+            str(item.get("authority_level") or "unknown"), float(confidence), "active", "unverified",
+            _normalize_date(item.get("review_at"), "review_at"), str(item.get("notes") or ""), extracted_at,
+        )
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO claims
+                (claim_id, doc_id, version_id, source_chunk_id, quote, subject, predicate, object,
+                 scope_json, market, platform, objective, valid_from, valid_to, published_at,
+                 observed_at, decay_anchor, decay_anchor_source, authority_level, extraction_confidence, lifecycle_status,
+                 verification_status, review_at, notes, extracted_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                values,
+            )
+            row = connection.execute(
+                """SELECT c.*, v.created_at AS document_created_at FROM claims c
+                   JOIN document_versions v ON v.version_id = c.version_id
+                   WHERE c.version_id = ? AND c.source_chunk_id = ? AND c.quote = ?
+                     AND c.subject = ? AND c.predicate = ? AND c.object = ?""",
+                (version_id, chunk_id, item["quote"], item["subject"].strip(),
+                 item["predicate"].strip(), item["object"].strip()),
+            ).fetchone()
+        assert row is not None
+        return self._claim(row)
+
+    @staticmethod
+    def _optional_text(value: Any) -> str | None:
+        if value is None or value == "":
+            return None
+        if not isinstance(value, str):
+            raise ClaimExtractionError("optional scope values must be text or null")
+        return value.strip()
+
+    def _create_review(
+        self,
+        *,
+        task_type: str,
+        claim_id: str,
+        other_claim_id: str | None,
+        proposed_relation: str | None,
+        effective_at: str | None,
+        confidence: float,
+        reason: str,
+    ) -> ReviewTask:
+        task_id = "review_" + uuid.uuid4().hex
+        created_at = utc_now()
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO review_tasks
+                (task_id, task_type, claim_id, other_claim_id, proposed_relation, effective_at,
+                 confidence, reason, status, resolution, created_at, resolved_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)""",
+                (task_id, task_type, claim_id, other_claim_id, proposed_relation, effective_at,
+                 confidence, reason, created_at),
+            )
+            if task_type == "relation":
+                row = connection.execute(
+                    """SELECT * FROM review_tasks WHERE task_type = 'relation' AND status = 'pending'
+                       AND claim_id = ? AND other_claim_id = ? AND proposed_relation = ?""",
+                    (claim_id, other_claim_id, proposed_relation),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM review_tasks WHERE task_type = 'claim' AND status = 'pending' AND claim_id = ?",
+                    (claim_id,),
+                ).fetchone()
+        assert row is not None
+        return self._review(row)
+
+    def add_relation(
+        self,
+        source_claim_id: str,
+        target_claim_id: str,
+        relation: str,
+        confidence: float,
+        reason: str,
+    ) -> None:
+        if relation not in RELATIONS - {"none"}:
+            raise ValueError("invalid relation")
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO claim_relations
+                (relation_id, source_claim_id, target_claim_id, relation_type, confidence, reason, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                ("rel_" + uuid.uuid4().hex, source_claim_id, target_claim_id, relation,
+                 confidence, reason, utc_now()),
+            )
+
+    def relations_for(self, claim_id: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT r.*, c.subject AS related_subject, c.predicate AS related_predicate,
+                          c.object AS related_object
+                   FROM claim_relations r JOIN claims c
+                     ON c.claim_id = CASE WHEN r.source_claim_id = ? THEN r.target_claim_id ELSE r.source_claim_id END
+                   WHERE r.source_claim_id = ? OR r.target_claim_id = ?""",
+                (claim_id, claim_id, claim_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def pending_review_claim_ids(self) -> set[str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT claim_id, other_claim_id FROM review_tasks WHERE status = 'pending'"
+            ).fetchall()
+        ids: set[str] = set()
+        for row in rows:
+            ids.add(row["claim_id"])
+            if row["other_claim_id"]:
+                ids.add(row["other_claim_id"])
+        return ids
+
+    def conflict_claim_ids(self) -> set[str]:
+        with self._connect() as connection:
+            relation_rows = connection.execute(
+                """SELECT r.source_claim_id, r.target_claim_id FROM claim_relations r
+                   JOIN claims s ON s.claim_id = r.source_claim_id
+                   JOIN claims t ON t.claim_id = r.target_claim_id
+                   JOIN claim_extractions sx ON sx.version_id = s.version_id
+                   JOIN claim_extractions tx ON tx.version_id = t.version_id
+                   WHERE r.relation_type = 'contradicts'"""
+            ).fetchall()
+            task_rows = connection.execute(
+                """SELECT r.claim_id, r.other_claim_id FROM review_tasks r
+                   JOIN claims s ON s.claim_id = r.claim_id
+                   JOIN claims t ON t.claim_id = r.other_claim_id
+                   JOIN claim_extractions sx ON sx.version_id = s.version_id
+                   JOIN claim_extractions tx ON tx.version_id = t.version_id
+                   WHERE r.status = 'pending' AND r.proposed_relation = 'contradicts'"""
+            ).fetchall()
+        ids: set[str] = set()
+        for row in (*relation_rows, *task_rows):
+            ids.add(row[0])
+            ids.add(row[1])
+        return ids
+
+    def decide_review(self, task_id: str, decision: str) -> ReviewTask:
+        now = utc_now()
+        with self._connect() as connection:
+            task = connection.execute(
+                "SELECT * FROM review_tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if task is None:
+                raise KeyError(f"review task not found: {task_id}")
+            if task["status"] != "pending":
+                raise ValueError("review task has already been resolved")
+            if task["task_type"] == "claim":
+                if decision not in {"verify", "reject", "dismiss"}:
+                    raise ValueError("claim review decision must be verify, reject, or dismiss")
+                if decision == "verify":
+                    connection.execute(
+                        "UPDATE claims SET verification_status = 'verified' WHERE claim_id = ?",
+                        (task["claim_id"],),
+                    )
+                elif decision == "reject":
+                    connection.execute(
+                        "UPDATE claims SET lifecycle_status = 'retracted' WHERE claim_id = ?",
+                        (task["claim_id"],),
+                    )
+            else:
+                if decision not in {"confirm", "dismiss"}:
+                    raise ValueError("relation review decision must be confirm or dismiss")
+                if decision == "confirm":
+                    relation = task["proposed_relation"]
+                    connection.execute(
+                        """INSERT OR IGNORE INTO claim_relations
+                        (relation_id, source_claim_id, target_claim_id, relation_type, confidence, reason, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        ("rel_" + uuid.uuid4().hex, task["claim_id"], task["other_claim_id"], relation,
+                         task["confidence"], task["reason"], now),
+                    )
+                    if relation == "contradicts":
+                        connection.execute(
+                            "UPDATE claims SET verification_status = 'contested' WHERE claim_id IN (?, ?)",
+                            (task["claim_id"], task["other_claim_id"]),
+                        )
+                    elif relation == "supersedes":
+                        connection.execute(
+                            "UPDATE claims SET lifecycle_status = 'superseded' WHERE claim_id = ?",
+                            (task["other_claim_id"],),
+                        )
+                        connection.execute(
+                            "UPDATE claims SET verification_status = 'verified' WHERE claim_id = ?",
+                            (task["claim_id"],),
+                        )
+                        effective_at = task["effective_at"]
+                        if effective_at:
+                            old_end = (date.fromisoformat(effective_at) - timedelta(days=1)).isoformat()
+                            connection.execute(
+                                """UPDATE claims SET valid_to = CASE
+                                   WHEN valid_to IS NULL OR valid_to > ? THEN ? ELSE valid_to END
+                                   WHERE claim_id = ?""",
+                                (old_end, old_end, task["other_claim_id"]),
+                            )
+                            connection.execute(
+                                "UPDATE claims SET valid_from = COALESCE(valid_from, ?) WHERE claim_id = ?",
+                                (effective_at, task["claim_id"]),
+                            )
+            status = "dismissed" if decision == "dismiss" else "confirmed"
+            connection.execute(
+                "UPDATE review_tasks SET status = ?, resolution = ?, resolved_at = ? WHERE task_id = ?",
+                (status, decision, now, task_id),
+            )
+            row = connection.execute("SELECT * FROM review_tasks WHERE task_id = ?", (task_id,)).fetchone()
+        assert row is not None
+        return self._review(row)
+
+    def expire_claims(self, as_of: date | None = None) -> int:
+        threshold = (as_of or date.today()).isoformat()
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """UPDATE claims SET lifecycle_status = 'historical'
+                   WHERE lifecycle_status = 'active' AND valid_to IS NOT NULL AND valid_to < ?""",
+                (threshold,),
+            )
+            return cursor.rowcount
+
+    def rank_claims(
+        self,
+        query: str,
+        *,
+        intent: str = "current",
+        as_of: date | None = None,
+        market: str | None = None,
+        platform: str | None = None,
+        objective: str | None = None,
+        half_life_days: int = 365,
+        limit: int = 10,
+    ) -> list[RankedClaim]:
+        if intent not in {"current", "historical", "compare", "conflict"}:
+            raise ValueError("intent must be current, historical, compare, or conflict")
+        if intent == "historical" and as_of is None:
+            raise ValueError("historical queries require --as-of YYYY-MM-DD")
+        if half_life_days < 1:
+            raise ValueError("half_life_days must be positive")
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        query_terms = _terms(query)
+        if not query_terms:
+            return []
+        target_date = (as_of or date.today()).isoformat()
+        if intent == "current":
+            statuses = {"active"}
+        elif intent == "historical":
+            statuses = {"active", "historical", "superseded"}
+        else:
+            statuses = {"active", "historical", "superseded"}
+        candidates = self.list_claims(limit=100000)
+        pending = self.pending_review_claim_ids()
+        conflict_ids = self.conflict_claim_ids() if intent == "conflict" else set()
+        ranked: list[RankedClaim] = []
+        for claim in candidates:
+            if claim.document_lifecycle == "deleted":
+                continue
+            if not claim.extraction_complete:
+                continue
+            if claim.lifecycle_status not in statuses:
+                continue
+            if intent in {"current", "historical", "conflict"}:
+                if claim.valid_from and claim.valid_from > target_date:
+                    continue
+                if claim.valid_to and claim.valid_to < target_date:
+                    continue
+            if intent == "current" and claim.lifecycle_status != "active":
+                continue
+            if intent == "conflict" and claim.claim_id not in conflict_ids:
+                continue
+            scope_penalty = self._scope_penalty(claim, market, platform, objective)
+            if scope_penalty is None:
+                continue
+            claim_terms = _terms(
+                " ".join((claim.subject, claim.predicate, claim.object, claim.quote,
+                          claim.market or "", claim.platform or "", claim.objective or ""))
+            )
+            overlap = len(query_terms & claim_terms)
+            if overlap == 0:
+                continue
+            coverage = overlap / len(query_terms)
+            jaccard = overlap / len(query_terms | claim_terms)
+            relevance = min(1.0, 0.75 * coverage + 0.25 * min(1.0, jaccard * 4))
+            if claim.verification_status == "unverified":
+                relevance *= 0.82
+            elif claim.verification_status == "contested":
+                relevance *= 0.92
+            source_date = claim.decay_anchor
+            decay = 1.0
+            if source_date:
+                try:
+                    age_days = max(0, (date.fromisoformat(target_date) - date.fromisoformat(source_date[:10])).days)
+                    decay = 0.5 ** (age_days / half_life_days)
+                except ValueError:
+                    decay = 1.0
+            authority = {
+                "official": 1.0,
+                "primary": 0.97,
+                "research": 0.93,
+                "media": 0.82,
+                "expert": 0.78,
+                "opinion": 0.62,
+                "unknown": 0.72,
+            }.get(claim.authority_level.casefold(), 0.72)
+            final_score = relevance * (0.5 + 0.5 * decay) * authority * scope_penalty
+            ranked.append(RankedClaim(
+                claim, relevance, decay, authority, final_score, claim.claim_id in pending
+            ))
+        ranked.sort(key=lambda item: (-item.final_score, item.claim.claim_id))
+        return ranked[:limit]
+
+    @staticmethod
+    def _scope_penalty(
+        claim: ClaimRecord,
+        market: str | None,
+        platform: str | None,
+        objective: str | None,
+    ) -> float | None:
+        penalty = 1.0
+        for expected, actual in ((market, claim.market), (platform, claim.platform), (objective, claim.objective)):
+            if expected is None:
+                continue
+            if actual is not None and actual.casefold() != expected.casefold():
+                return None
+            if actual is None:
+                penalty *= 0.85
+        return penalty
+
+
+class MaintenancePipeline:
+    def __init__(self, catalog: LocalDocumentCatalog, store: MaintenanceStore, agent: ClaimAgent) -> None:
+        self.catalog = catalog
+        self.store = store
+        self.agent = agent
+
+    def extract_document(self, doc_id: str) -> dict[str, Any]:
+        version_id = self.catalog.current_version_id(doc_id)
+        record = self.catalog.get(doc_id)
+        if self.store.has_claims(version_id):
+            return {
+                "doc_id": doc_id,
+                "version_id": version_id,
+                "created": 0,
+                "skipped": True,
+                "reason": "claims already extracted for this document version",
+                "claim_ids": [],
+                "pending_reviews": 0,
+            }
+        text = self.catalog.read_version(version_id)
+        extracted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        document_metadata = dict(record.metadata)
+        document_metadata.setdefault("doc_id", record.doc_id)
+        document_metadata.setdefault("filename", record.name)
+        filename_anchor = _filename_date(record.name)
+        if filename_anchor:
+            document_metadata.setdefault("filename_date_candidate", filename_anchor)
+        mtime_anchor = datetime.fromtimestamp(
+            record.mtime_ns / 1_000_000_000, timezone.utc
+        ).date().isoformat()
+        new_claims: list[ClaimRecord] = []
+        for chunk_id, chunk in chunk_document(text):
+            raw_claims = self.agent.extract_claims(chunk, document_metadata)
+            for raw in raw_claims:
+                if not isinstance(raw, dict):
+                    continue
+                if raw.get("observed_at"):
+                    decay_anchor, decay_anchor_source = raw["observed_at"], "observed_at"
+                elif raw.get("published_at"):
+                    decay_anchor, decay_anchor_source = raw["published_at"], "published_at"
+                elif filename_anchor:
+                    decay_anchor, decay_anchor_source = filename_anchor, "filename_date"
+                else:
+                    decay_anchor, decay_anchor_source = mtime_anchor, "file_mtime"
+                item = {
+                    **raw,
+                    "_source_chunk": chunk,
+                    "_decay_anchor": decay_anchor,
+                    "_decay_anchor_source": decay_anchor_source,
+                }
+                new_claims.append(self.store._insert_claim(
+                    doc_id=doc_id,
+                    version_id=version_id,
+                    chunk_id=chunk_id,
+                    item=item,
+                    extracted_at=extracted_at,
+                ))
+
+        existing = [claim for claim in self.store.list_claims(limit=100000)
+                    if claim.lifecycle_status == "active"
+                    and claim.document_lifecycle != "deleted"
+                    and claim.extraction_complete]
+        existing.extend(new_claims)
+        pairs: list[dict[str, Any]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        for claim in new_claims:
+            scored: list[tuple[float, ClaimRecord]] = []
+            new_text = f"{claim.subject} {claim.predicate} {claim.object} {claim.market or ''} {claim.platform or ''} {claim.objective or ''}"
+            for old in existing:
+                if old.claim_id == claim.claim_id:
+                    continue
+                pair_key = tuple(sorted((claim.claim_id, old.claim_id)))
+                if pair_key in seen_pairs:
+                    continue
+                old_text = f"{old.subject} {old.predicate} {old.object} {old.market or ''} {old.platform or ''} {old.objective or ''}"
+                score = _similarity(new_text, old_text)
+                if score >= 0.10:
+                    scored.append((score, old))
+            for score, old in sorted(scored, key=lambda row: (-row[0], row[1].claim_id))[:5]:
+                seen_pairs.add(tuple(sorted((claim.claim_id, old.claim_id))))
+                pairs.append({
+                    "pair_id": f"pair_{len(pairs) + 1}",
+                    "candidate_score": round(score, 4),
+                    "new": self._claim_payload(claim),
+                    "existing": self._claim_payload(old),
+                })
+
+        pending_count = 0
+        if pairs:
+            results: list[dict[str, Any]] = []
+            for start in range(0, len(pairs), 20):
+                results.extend(self.agent.classify_relations(pairs[start:start + 20]))
+            pair_by_id = {pair["pair_id"]: pair for pair in pairs}
+            for result in results:
+                pair = pair_by_id.get(result.get("pair_id"))
+                relation = result.get("relation")
+                confidence = result.get("confidence", 0)
+                if pair is None or relation not in RELATIONS or relation == "none":
+                    continue
+                if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+                    continue
+                reason = str(result.get("reason") or "")
+                new_id = pair["new"]["claim_id"]
+                old_id = pair["existing"]["claim_id"]
+                effective_at = _normalize_date(result.get("effective_at"), "effective_at")
+                explicit = result.get("explicit_supersession") is True
+                if relation == "supersedes" and explicit and confidence >= 0.9 and effective_at:
+                    self.store.add_relation(new_id, old_id, relation, float(confidence), reason)
+                    with self.store._connect() as connection:
+                        old_end = (date.fromisoformat(effective_at) - timedelta(days=1)).isoformat()
+                        connection.execute(
+                            """UPDATE claims SET lifecycle_status = 'superseded',
+                               valid_to = CASE WHEN valid_to IS NULL OR valid_to > ? THEN ? ELSE valid_to END
+                               WHERE claim_id = ?""",
+                            (old_end, old_end, old_id),
+                        )
+                        connection.execute(
+                            "UPDATE claims SET valid_from = COALESCE(valid_from, ?), verification_status = 'verified' WHERE claim_id = ?",
+                            (effective_at, new_id),
+                        )
+                elif relation in {"contradicts", "supersedes"} and confidence >= REVIEW_THRESHOLD:
+                    self.store._create_review(
+                        task_type="relation", claim_id=new_id, other_claim_id=old_id,
+                        proposed_relation=relation, effective_at=effective_at,
+                        confidence=float(confidence), reason=reason,
+                    )
+                    pending_count += 1
+                elif relation in {"duplicate", "supports", "qualifies"} and confidence >= AUTO_RELATION_THRESHOLD:
+                    self.store.add_relation(new_id, old_id, relation, float(confidence), reason)
+
+        for claim in new_claims:
+            if claim.extraction_confidence < REVIEW_THRESHOLD:
+                self.store._create_review(
+                    task_type="claim", claim_id=claim.claim_id, other_claim_id=None,
+                    proposed_relation=None, effective_at=None,
+                    confidence=claim.extraction_confidence,
+                    reason="extraction confidence is below the review threshold",
+                )
+                pending_count += 1
+        self.store.mark_extracted(version_id, len(new_claims), extracted_at)
+        return {
+            "doc_id": doc_id,
+            "version_id": version_id,
+            "created": len(new_claims),
+            "skipped": False,
+            "claim_ids": [claim.claim_id for claim in new_claims],
+            "candidate_pairs": len(pairs),
+            "pending_reviews": pending_count,
+        }
+
+    @staticmethod
+    def _claim_payload(claim: ClaimRecord) -> dict[str, Any]:
+        return {
+            "claim_id": claim.claim_id,
+            "subject": claim.subject,
+            "predicate": claim.predicate,
+            "object": claim.object,
+            "scope": claim.scope,
+            "market": claim.market,
+            "platform": claim.platform,
+            "objective": claim.objective,
+            "valid_from": claim.valid_from,
+            "valid_to": claim.valid_to,
+            "published_at": claim.published_at,
+            "observed_at": claim.observed_at,
+            "decay_anchor": claim.decay_anchor,
+            "decay_anchor_source": claim.decay_anchor_source,
+            "authority_level": claim.authority_level,
+            "quote": claim.quote,
+        }
+
+
+def claim_json(claim: ClaimRecord) -> str:
+    return json.dumps(asdict(claim), ensure_ascii=False, indent=2)
+
+
+def review_json(task: ReviewTask) -> str:
+    return json.dumps(asdict(task), ensure_ascii=False, indent=2)
+
+
+def ranked_claim_json(item: RankedClaim, store: MaintenanceStore) -> dict[str, Any]:
+    return {
+        "claim": asdict(item.claim),
+        "score": round(item.final_score, 6),
+        "relevance": round(item.relevance, 6),
+        "time_decay": round(item.decay, 6),
+        "authority_weight": item.authority_weight,
+        "pending_review": item.pending_review,
+        "relations": store.relations_for(item.claim.claim_id),
+    }

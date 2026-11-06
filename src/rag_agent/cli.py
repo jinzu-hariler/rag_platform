@@ -3,9 +3,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import date
 from pathlib import Path
 
 from .catalog import DocumentNotFoundError, LocalDocumentCatalog
+from .llm import ModelConfigurationError, ModelRequestError, OpenAICompatibleClient
+from .maintenance import MaintenancePipeline, MaintenanceStore, ranked_claim_json
 
 
 def _catalog(args: argparse.Namespace) -> LocalDocumentCatalog:
@@ -20,6 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Maintain local RAG source documents")
     parser.add_argument("--root", type=Path, required=True, help="local document directory")
     parser.add_argument("--db", type=Path, help="SQLite catalog path")
+    parser.add_argument("--env-file", type=Path, default=Path(".env"), help="model API environment file")
     commands = parser.add_subparsers(dest="command", required=True)
 
     scan = commands.add_parser("scan", help="reconcile files and update the catalog")
@@ -51,6 +55,52 @@ def build_parser() -> argparse.ArgumentParser:
     delete.add_argument("doc_id")
     delete.add_argument("--keep-file", action="store_true")
     delete.set_defaults(handler=_delete)
+
+    llm_test = commands.add_parser("llm-test", help="test the configured OpenAI-compatible model API")
+    llm_test.set_defaults(handler=_llm_test)
+
+    claims = commands.add_parser("claims", help="extract, inspect, and query factual claims")
+    claim_commands = claims.add_subparsers(dest="claims_command", required=True)
+    extract = claim_commands.add_parser("extract", help="extract claims for the current document version")
+    extract.add_argument("doc_id")
+    extract.set_defaults(handler=_claims_extract)
+    extract_all = claim_commands.add_parser("extract-all", help="extract claims from a bounded number of active documents")
+    extract_all.add_argument("--limit", type=int, default=10)
+    extract_all.set_defaults(handler=_claims_extract_all)
+    claim_list = claim_commands.add_parser("list", help="list extracted claims")
+    claim_list.add_argument("--doc-id")
+    claim_list.add_argument("--lifecycle-status", choices=("active", "historical", "superseded", "retracted"))
+    claim_list.add_argument("--verification-status", choices=("verified", "unverified", "contested"))
+    claim_list.add_argument("--limit", type=int, default=100)
+    claim_list.set_defaults(handler=_claims_list)
+    query = claim_commands.add_parser("query", help="filter and rank ledger claims locally")
+    query.add_argument("text")
+    query.add_argument("--intent", choices=("current", "historical", "compare", "conflict"), default="current")
+    query.add_argument("--as-of", type=date.fromisoformat)
+    query.add_argument("--market")
+    query.add_argument("--platform")
+    query.add_argument("--objective")
+    query.add_argument("--half-life-days", type=int, default=365)
+    query.add_argument("--limit", type=int, default=10)
+    query.set_defaults(handler=_claims_query)
+
+    reviews = commands.add_parser("review", help="inspect and resolve maintenance review tasks")
+    review_commands = reviews.add_subparsers(dest="review_command", required=True)
+    review_list = review_commands.add_parser("list", help="list pending tasks with source evidence")
+    review_list.add_argument("--limit", type=int, default=100)
+    review_list.set_defaults(handler=_review_list)
+    review_enqueue = review_commands.add_parser("enqueue", help="send a claim to manual verification")
+    review_enqueue.add_argument("claim_id")
+    review_enqueue.add_argument("--reason", default="manual review requested")
+    review_enqueue.set_defaults(handler=_review_enqueue)
+    review_decide = review_commands.add_parser("decide", help="resolve a pending review task")
+    review_decide.add_argument("task_id")
+    review_decide.add_argument("--decision", required=True, choices=("verify", "reject", "confirm", "dismiss"))
+    review_decide.set_defaults(handler=_review_decide)
+
+    expire = commands.add_parser("expire", help="mark claims past valid_to as historical")
+    expire.add_argument("--as-of", type=date.fromisoformat)
+    expire.set_defaults(handler=_expire)
     return parser
 
 
@@ -98,12 +148,108 @@ def _delete(args: argparse.Namespace) -> int:
     return 0
 
 
+def _maintenance_store(args: argparse.Namespace) -> MaintenanceStore:
+    catalog = _catalog(args)
+    return MaintenanceStore(catalog.db_path)
+
+
+def _llm_test(args: argparse.Namespace) -> int:
+    client = OpenAICompatibleClient.from_environment(args.env_file)
+    print(json.dumps({"ok": True, "model": client.settings.model,
+                      "response": client.test_connection()}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _claims_extract(args: argparse.Namespace) -> int:
+    catalog = _catalog(args)
+    store = MaintenanceStore(catalog.db_path)
+    agent = OpenAICompatibleClient.from_environment(args.env_file)
+    result = MaintenancePipeline(catalog, store, agent).extract_document(args.doc_id)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _claims_extract_all(args: argparse.Namespace) -> int:
+    if args.limit < 1:
+        raise ValueError("--limit must be positive")
+    catalog = _catalog(args)
+    store = MaintenanceStore(catalog.db_path)
+    agent = OpenAICompatibleClient.from_environment(args.env_file)
+    pipeline = MaintenancePipeline(catalog, store, agent)
+    results = [
+        pipeline.extract_document(record.doc_id)
+        for record in catalog.list(lifecycle="active")[:args.limit]
+    ]
+    print(json.dumps({
+        "processed": len(results),
+        "created_claims": sum(result["created"] for result in results),
+        "pending_reviews": sum(result["pending_reviews"] for result in results),
+        "documents": results,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _claims_list(args: argparse.Namespace) -> int:
+    store = _maintenance_store(args)
+    claims = store.list_claims(
+        doc_id=args.doc_id,
+        lifecycle_status=args.lifecycle_status,
+        verification_status=args.verification_status,
+        limit=args.limit,
+    )
+    print(json.dumps([claim.__dict__ for claim in claims], ensure_ascii=False, indent=2))
+    return 0
+
+
+def _claims_query(args: argparse.Namespace) -> int:
+    store = _maintenance_store(args)
+    ranked = store.rank_claims(
+        args.text,
+        intent=args.intent,
+        as_of=args.as_of,
+        market=args.market,
+        platform=args.platform,
+        objective=args.objective,
+        half_life_days=args.half_life_days,
+        limit=args.limit,
+    )
+    print(json.dumps([ranked_claim_json(item, store) for item in ranked], ensure_ascii=False, indent=2))
+    return 0
+
+
+def _review_list(args: argparse.Namespace) -> int:
+    store = _maintenance_store(args)
+    print(json.dumps(store.pending_review_details(limit=args.limit), ensure_ascii=False, indent=2))
+    return 0
+
+
+def _review_enqueue(args: argparse.Namespace) -> int:
+    task = _maintenance_store(args).enqueue_claim_review(args.claim_id, args.reason)
+    print(json.dumps(task.__dict__, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _review_decide(args: argparse.Namespace) -> int:
+    store = _maintenance_store(args)
+    task = store.decide_review(args.task_id, args.decision)
+    print(json.dumps(task.__dict__, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _expire(args: argparse.Namespace) -> int:
+    store = _maintenance_store(args)
+    print(json.dumps({"as_of": (args.as_of or date.today()).isoformat(),
+                      "expired_claims": store.expire_claims(args.as_of)}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     try:
         return args.handler(args)
-    except (DocumentNotFoundError, FileNotFoundError, ValueError, OSError) as exc:
+    except (DocumentNotFoundError, FileNotFoundError, ModelConfigurationError,
+            ModelRequestError, KeyError, ValueError, OSError, RuntimeError) as exc:
         parser.error(str(exc))
         return 2
 

@@ -1,45 +1,109 @@
-# RAG Agent 本地文档维护器
+# RAG Agent 本地知识维护器
 
-这个目录先实现 `original_knowledge` 的本地增删改查和同步台账。当前不调用 TOS 或火山 API；TOS 访问权限获批后，再实现 `KnowledgeBaseGateway`，不改变本地目录和 SQLite 台账的行为。
+这个项目维护 `original_knowledge` 的本地文档、文档版本和事实声明台账。当前阶段使用 SQLite；声明抽取通过项目 `.env` 中配置的 OpenAI 兼容模型 API 完成。维护流程不会调用火山方舟 API。
 
-## 现在已经实现的内容
+## 已实现
 
-- SQLite 持久化文档台账，默认放在源目录的 `.rag-agent-catalog.sqlite3`；也可以用 `--db` 指定到源目录之外。
-- `doc_id` 根据相对路径生成稳定的 `doc_<sha256>`，满足火山文档 ID 的字符和长度要求。
-- 内容 SHA-256 和版本号；内容没有变化时重复扫描不会产生更新。
-- 新增、修改、读取、显式删除；文件写入使用同目录临时文件加 `os.replace`。
-- `reconcile` 能发现新增、修改和缺失文件。缺失只标记为 `missing`，不会自动删除远端文档。
-- TOS/知识库适配器是明确的占位接口，默认调用会抛出 `TosNotConfigured`，不会产生网络副作用。
+- 根据相对路径生成稳定 `doc_id`，用 SHA-256 检测文档变化。
+- 保存不可变文档版本快照；更新当前文件不会覆盖历史版本正文。
+- 为文档版本抽取声明，并保存原文引句、切片 ID、适用范围、有效时间、来源权威等级和抽取置信度。
+- 为相似声明生成关系候选；重复、支持、补充关系达到阈值后自动记账，冲突和非明确替代关系进入人工审核；只有明确替代、生效日期和高置信度同时满足时才自动更新旧状态。
+- 审核确认冲突后将双方声明标为 `contested`；确认替代后将旧声明标为 `superseded`。
+- 本地查询支持当前/历史/比较/冲突意图、有效时间、市场/平台/目标过滤、来源权威排序和软时间衰减。
+- 时间衰减锚点独立记录来源：优先使用文档明确的观察/发布时间，其次识别文件名中的 `YY-MM-DD`，再使用文件修改日期；该锚点不改变声明有效期。
+- 明确过期日期可通过 `expire` 转成 `historical`。旧声明和旧文档版本会保留。
+- `.env`、SQLite 数据库和运行缓存均被 Git 忽略。
 
-## 使用示例
+## 准备
 
-```bash
-PYTHONPATH=src python -m rag_agent --root /home/kali/app/original_knowledge scan
-PYTHONPATH=src python -m rag_agent --root /home/kali/app/original_knowledge list --lifecycle active
-PYTHONPATH=src python -m rag_agent --root /home/kali/app/original_knowledge get doc_<sha256>
-PYTHONPATH=src python -m rag_agent --root /home/kali/app/original_knowledge read doc_<sha256>
-```
-
-写入本地文件：
+安装项目：
 
 ```bash
-PYTHONPATH=src python -m rag_agent --root /home/kali/app/original_knowledge \
-  add new_article.md --content-file /tmp/new_article.md
-PYTHONPATH=src python -m rag_agent --root /home/kali/app/original_knowledge \
-  update doc_<sha256> --content-file /tmp/revised_article.md
-PYTHONPATH=src python -m rag_agent --root /home/kali/app/original_knowledge \
-  delete doc_<sha256>
+python -m pip install -e .
 ```
 
-`scan` 只更新本地台账，不上传知识库。后续同步器应使用 `ReconcileReport.changed` 作为上传候选，并在火山处理状态成功后记录远端状态。
+环境变量使用 `.env` 文件，变量名参考 [.env.example](.env.example)：
 
-## 官方接口依据
+```text
+OPENAI_BASE_URL=...
+OPENAI_API_KEY=...
+OPENAI_MODEL=...
+```
 
-已核对火山 Viking 知识库官方文档：
+命令支持 `--env-file` 指定配置文件；进程中已经设置的环境变量优先于文件值。
+
+## 操作示例
+
+下面的 `--root` 和 `--db` 可以按实际目录调整。默认数据库放在源目录的 `.rag-agent-catalog.sqlite3`。
+
+先检查文档，再测试模型服务连通性：
+
+```bash
+rag-agent --root /home/kali/app/original_knowledge scan
+rag-agent --root /home/kali/app/original_knowledge llm-test
+```
+
+为一篇文章抽取声明并查看结果：
+
+```bash
+rag-agent --root /home/kali/app/original_knowledge claims extract doc_<id>
+rag-agent --root /home/kali/app/original_knowledge claims list --doc-id doc_<id>
+```
+
+先小批量验收多篇文章（每篇可能产生模型 API 调用）：
+
+```bash
+rag-agent --root /home/kali/app/original_knowledge claims extract-all --limit 5
+```
+
+查看候选冲突并人工确认：
+
+```bash
+rag-agent --root /home/kali/app/original_knowledge review enqueue claim_<id> --reason "验收抽取结果"
+rag-agent --root /home/kali/app/original_knowledge review list
+rag-agent --root /home/kali/app/original_knowledge review decide review_<id> --decision verify
+```
+
+声明审核支持：
+
+- `verify`：确认抽取出的声明有来源依据；
+- `reject`：确认这条声明不应保留，将其标为撤回；
+- `confirm`：确认冲突或替代关系；
+- `dismiss`：驳回关系候选。
+
+查询当前有效声明、历史事实或冲突：
+
+```bash
+rag-agent --root /home/kali/app/original_knowledge claims query "媒介投放趋势怎么变化"
+rag-agent --root /home/kali/app/original_knowledge claims query "媒介投放趋势" --intent historical --as-of 2024-06-01
+rag-agent --root /home/kali/app/original_knowledge claims query "媒介投放趋势" --intent conflict --market 中国
+```
+
+处理已过期声明：
+
+```bash
+rag-agent --root /home/kali/app/original_knowledge expire
+```
+
+所有命令也可以使用模块形式运行：
+
+```bash
+PYTHONPATH=src python -m rag_agent --root /home/kali/app/original_knowledge claims list
+```
+
+## 当前边界
+
+- 模型置信度只表示抽取或关系判断把握，不等于事实真实度。
+- `claims extract` 对同一文档版本只处理一次；文档内容变化后会生成新版本并重新抽取。
+- 只有来源原文包含的精确引句才会保存，模型补不出的时间和范围保持为空。
+- 当前相似候选使用本地词项重叠生成，再让模型分类；候选召回率和误报率需要用真实文章验收后调节。
+- `claims query` 是声明台账的本地检索验收接口，不代表 SearchKnowledge 已接入。火山调用和线上召回过滤留待公司权限开通后联调。
+- 目前版本快照和声明关系都在 SQLite。后续迁移 PostgreSQL/Neo4j 时，`document_versions`、`claims`、`claim_relations`、`review_tasks` 是可迁移的数据边界。
+
+## 火山方舟接口依据
+
+后续知识库连接会沿用官方 Viking 文档接口：
 
 - [add_doc_v2](https://docs.volcengine.com/docs/zh/vector-database-vikingdb/add-doc-v2-1.md)：以 `doc_id`、`uri` 导入文档；Markdown 类型为 `markdown`。
-- [add 文档 API](https://docs.volcengine.com/docs/84313/1254624?lang=zh)：旧版 HTTP API 的 TOS/URL 导入方式；同一 `doc_id` 上传会覆盖旧文档。
-- [list_docs](https://docs.volcengine.com/docs/zh/vector-database-vikingdb/list-docs-2.md)、[get_doc](https://docs.volcengine.com/docs/zh/vector-database-vikingdb/get-doc-2.md)、[delete_doc](https://docs.volcengine.com/docs/zh/vector-database-vikingdb/delete-doc-2.md)：分别用于盘点、状态查询和删除。
-- [导入文档](https://docs.volcengine.com/docs/zh/vector-database-vikingdb/importing-a-document.md)：说明 TOS 目录导入是一次性扫描，内容更新需要用相同 `doc_id` 再次上传；当前 API/SDK 本地文件流程需先放到 TOS 或提供可访问 URL。
-
-项目和知识库默认配置为 `FS_RAG`。TOS bucket、prefix、AK/SK 和实际 SDK 调用留在 `src/rag_agent/volcengine.py` 的占位配置中。
+- [文档增删改查接口](https://docs.volcengine.com/docs/zh/vector-database-vikingdb/list-docs-2.md)：文档盘点、状态查询和删除。
+- [导入文档](https://docs.volcengine.com/docs/zh/vector-database-vikingdb/importing-a-document.md)：说明 TOS 目录导入是一次性扫描。

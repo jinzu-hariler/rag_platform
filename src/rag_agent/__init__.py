@@ -6,6 +6,15 @@ from .catalog import (
     LocalDocumentCatalog,
     stable_doc_id,
 )
+from .llm import ModelConfigurationError, ModelRequestError, ModelSettings, OpenAICompatibleClient
+from .maintenance import (
+    ClaimExtractionError,
+    ClaimRecord,
+    MaintenancePipeline,
+    MaintenanceStore,
+    RankedClaim,
+    ReviewTask,
+)
 from .models import DocumentRecord, ReconcileReport
 from .volcengine import (
     KnowledgeBaseConfig,
@@ -17,10 +26,20 @@ __all__ = [
     "DocumentRecord",
     "DocumentNotFoundError",
     "InvalidDocumentPath",
+    "ClaimExtractionError",
+    "ClaimRecord",
+    "MaintenancePipeline",
+    "MaintenanceStore",
+    "ModelConfigurationError",
+    "ModelRequestError",
+    "ModelSettings",
+    "OpenAICompatibleClient",
     "KnowledgeBaseConfig",
     "LocalDocumentCatalog",
     "PlaceholderKnowledgeBaseGateway",
     "ReconcileReport",
+    "RankedClaim",
+    "ReviewTask",
     "stable_doc_id",
     "TosNotConfigured",
 ]
