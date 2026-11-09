@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import sqlite3
 import tempfile
 import threading
 from collections.abc import Iterable, Mapping
@@ -11,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .database import Database, DatabaseConnection
 from .models import DocumentRecord, ReconcileReport
 
 
@@ -75,24 +75,18 @@ class LocalDocumentCatalog:
         )
         if not self.extensions:
             raise ValueError("at least one document extension is required")
-        self.db_path = (
-            Path(db_path).expanduser().resolve()
-            if db_path is not None
-            else self.root / ".rag-agent-catalog.sqlite3"
-        )
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        location = db_path or os.environ.get("RAG_DATABASE_URL") or self.root / ".rag-agent-catalog.sqlite3"
+        self.database = Database(location)
+        self.db_path = self.database.location
         self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 30000")
-        connection.execute("PRAGMA foreign_keys = ON")
-        return connection
+    def _connect(self) -> DatabaseConnection:
+        return self.database.connect()
 
     def _initialize(self) -> None:
         with _WRITE_LOCK, self._connect() as connection:
-            connection.execute("PRAGMA journal_mode = WAL")
+            if connection.dialect == "sqlite":
+                connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS documents (
@@ -100,8 +94,8 @@ class LocalDocumentCatalog:
                     relative_path TEXT NOT NULL UNIQUE,
                     name TEXT NOT NULL,
                     content_hash TEXT NOT NULL,
-                    size_bytes INTEGER NOT NULL,
-                    mtime_ns INTEGER NOT NULL,
+                    size_bytes BIGINT NOT NULL,
+                    mtime_ns BIGINT NOT NULL,
                     lifecycle TEXT NOT NULL CHECK (lifecycle IN ('active', 'missing', 'deleted')),
                     version INTEGER NOT NULL CHECK (version >= 1),
                     metadata_json TEXT NOT NULL DEFAULT '{}',
@@ -159,8 +153,6 @@ class LocalDocumentCatalog:
                     ON claims(lifecycle_status, verification_status, valid_from, valid_to);
                 CREATE INDEX IF NOT EXISTS idx_claims_source
                     ON claims(doc_id, version_id, source_chunk_id);
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_claims_version_occurrence
-                    ON claims(version_id, source_chunk_id, quote, subject, predicate, object);
                 CREATE TABLE IF NOT EXISTS claim_extractions (
                     version_id TEXT PRIMARY KEY REFERENCES document_versions(version_id),
                     claim_count INTEGER NOT NULL CHECK (claim_count >= 0),
@@ -202,18 +194,32 @@ class LocalDocumentCatalog:
                     WHERE status = 'pending' AND task_type = 'claim';
                 """
             )
-            claim_columns = {
-                row["name"] for row in connection.execute("PRAGMA table_info(claims)")
-            }
+            if connection.dialect == "sqlite":
+                claim_columns = {
+                    row["name"] for row in connection.execute("PRAGMA table_info(claims)")
+                }
+                review_columns = {
+                    row["name"] for row in connection.execute("PRAGMA table_info(review_tasks)")
+                }
+            else:
+                claim_columns = {
+                    row["column_name"] for row in connection.execute(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND table_name = 'claims'"
+                    )
+                }
+                review_columns = {
+                    row["column_name"] for row in connection.execute(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND table_name = 'review_tasks'"
+                    )
+                }
             if "decay_anchor" not in claim_columns:
                 connection.execute("ALTER TABLE claims ADD COLUMN decay_anchor TEXT")
             if "decay_anchor_source" not in claim_columns:
                 connection.execute(
                     "ALTER TABLE claims ADD COLUMN decay_anchor_source TEXT NOT NULL DEFAULT 'unknown'"
                 )
-            review_columns = {
-                row["name"] for row in connection.execute("PRAGMA table_info(review_tasks)")
-            }
             if "effective_at" not in review_columns:
                 connection.execute("ALTER TABLE review_tasks ADD COLUMN effective_at TEXT")
 
@@ -253,7 +259,7 @@ class LocalDocumentCatalog:
         raise ConcurrentModificationError(f"file changed while reading: {path}")
 
     @staticmethod
-    def _record(row: sqlite3.Row) -> DocumentRecord:
+    def _record(row: Any) -> DocumentRecord:
         try:
             metadata = json.loads(row["metadata_json"])
         except (TypeError, ValueError):
@@ -276,7 +282,7 @@ class LocalDocumentCatalog:
             deleted_at=row["deleted_at"],
         )
 
-    def _find_row(self, doc_id: str) -> sqlite3.Row | None:
+    def _find_row(self, doc_id: str) -> Any | None:
         with self._connect() as connection:
             return connection.execute(
                 "SELECT * FROM documents WHERE doc_id = ?", (doc_id,)
@@ -464,7 +470,7 @@ class LocalDocumentCatalog:
 
         observed: dict[str, tuple[Path, os.stat_result, str]] = {}
         for path in sorted(self.root.rglob("*")):
-            if not path.is_file() or path.is_symlink() or path.resolve() == self.db_path:
+            if not path.is_file() or path.is_symlink() or path.resolve() == self.database.sqlite_path:
                 continue
             if path.suffix.lower() not in self.extensions:
                 continue

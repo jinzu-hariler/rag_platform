@@ -7,8 +7,9 @@ from datetime import date
 from pathlib import Path
 
 from .catalog import DocumentNotFoundError, LocalDocumentCatalog
-from .llm import ModelConfigurationError, ModelRequestError, OpenAICompatibleClient
+from .llm import ModelConfigurationError, ModelRequestError, OpenAICompatibleClient, load_env_file
 from .maintenance import MaintenancePipeline, MaintenanceStore, ranked_claim_json
+from .migration import migrate_sqlite
 
 
 def _catalog(args: argparse.Namespace) -> LocalDocumentCatalog:
@@ -22,7 +23,7 @@ def _record_json(record: object) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Maintain local RAG source documents")
     parser.add_argument("--root", type=Path, required=True, help="local document directory")
-    parser.add_argument("--db", type=Path, help="SQLite catalog path")
+    parser.add_argument("--db", help="SQLite path or PostgreSQL URL; defaults to RAG_DATABASE_URL or local SQLite")
     parser.add_argument("--env-file", type=Path, default=Path(".env"), help="model API environment file")
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -101,6 +102,10 @@ def build_parser() -> argparse.ArgumentParser:
     expire = commands.add_parser("expire", help="mark claims past valid_to as historical")
     expire.add_argument("--as-of", type=date.fromisoformat)
     expire.set_defaults(handler=_expire)
+
+    migration = commands.add_parser("migrate-sqlite", help="copy an SQLite catalog into an empty PostgreSQL database")
+    migration.add_argument("--source", type=Path, required=True, help="source SQLite database file")
+    migration.set_defaults(handler=_migrate_sqlite)
     return parser
 
 
@@ -150,7 +155,7 @@ def _delete(args: argparse.Namespace) -> int:
 
 def _maintenance_store(args: argparse.Namespace) -> MaintenanceStore:
     catalog = _catalog(args)
-    return MaintenanceStore(catalog.db_path)
+    return MaintenanceStore(catalog.database)
 
 
 def _llm_test(args: argparse.Namespace) -> int:
@@ -162,7 +167,7 @@ def _llm_test(args: argparse.Namespace) -> int:
 
 def _claims_extract(args: argparse.Namespace) -> int:
     catalog = _catalog(args)
-    store = MaintenanceStore(catalog.db_path)
+    store = MaintenanceStore(catalog.database)
     agent = OpenAICompatibleClient.from_environment(args.env_file)
     result = MaintenancePipeline(catalog, store, agent).extract_document(args.doc_id)
     print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -173,7 +178,7 @@ def _claims_extract_all(args: argparse.Namespace) -> int:
     if args.limit < 1:
         raise ValueError("--limit must be positive")
     catalog = _catalog(args)
-    store = MaintenanceStore(catalog.db_path)
+    store = MaintenanceStore(catalog.database)
     agent = OpenAICompatibleClient.from_environment(args.env_file)
     pipeline = MaintenancePipeline(catalog, store, agent)
     results = [
@@ -243,10 +248,20 @@ def _expire(args: argparse.Namespace) -> int:
     return 0
 
 
+def _migrate_sqlite(args: argparse.Namespace) -> int:
+    catalog = _catalog(args)
+    if catalog.database.dialect != "postgresql":
+        raise ValueError("set RAG_DATABASE_URL or pass --db with a PostgreSQL URL as the migration target")
+    counts = migrate_sqlite(args.source, catalog.database, args.root)
+    print(json.dumps({"migrated": counts, "total_rows": sum(counts.values())}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     try:
+        load_env_file(args.env_file)
         return args.handler(args)
     except (DocumentNotFoundError, FileNotFoundError, ModelConfigurationError,
             ModelRequestError, KeyError, ValueError, OSError, RuntimeError) as exc:

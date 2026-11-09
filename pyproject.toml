@@ -7,6 +7,9 @@ name = "aimedia-rag-agent"
 version = "0.1.0"
 description = "Local document catalog and synchronization planning for the AIMedia knowledge base"
 requires-python = ">=3.10"
+dependencies = [
+    "psycopg[binary]>=3.2,<4",
+]
 
 [project.scripts]
 rag-agent = "rag_agent.cli:main"

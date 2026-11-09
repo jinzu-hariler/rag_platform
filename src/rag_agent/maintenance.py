@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import hashlib
 import re
-import sqlite3
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .catalog import LocalDocumentCatalog, utc_now
+from .database import Database, DatabaseConnection
 
 
 RELATIONS = {"supports", "contradicts", "supersedes", "qualifies", "duplicate", "none"}
@@ -151,20 +151,17 @@ def _similarity(left: str, right: str) -> float:
 
 
 class MaintenanceStore:
-    """SQLite-backed claim ledger and review queue sharing the document catalog DB."""
+    """Claim ledger and review queue sharing the document catalog database."""
 
-    def __init__(self, db_path: str | Path) -> None:
-        self.db_path = Path(db_path).expanduser().resolve()
+    def __init__(self, db_path: str | Path | Database) -> None:
+        self.database = db_path if isinstance(db_path, Database) else Database(db_path)
+        self.db_path = self.database.location
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA busy_timeout = 30000")
-        return connection
+    def _connect(self) -> DatabaseConnection:
+        return self.database.connect()
 
     @staticmethod
-    def _claim(row: sqlite3.Row) -> ClaimRecord:
+    def _claim(row: Any) -> ClaimRecord:
         data = dict(row)
         try:
             data["scope"] = json.loads(data.pop("scope_json"))
@@ -173,7 +170,7 @@ class MaintenanceStore:
         return ClaimRecord(**data)
 
     @staticmethod
-    def _review(row: sqlite3.Row) -> ReviewTask:
+    def _review(row: Any) -> ReviewTask:
         return ReviewTask(**dict(row))
 
     def has_claims(self, version_id: str) -> bool:
@@ -339,12 +336,13 @@ class MaintenanceStore:
         )
         with self._connect() as connection:
             connection.execute(
-                """INSERT OR IGNORE INTO claims
+                """INSERT INTO claims
                 (claim_id, doc_id, version_id, source_chunk_id, quote, subject, predicate, object,
                  scope_json, market, platform, objective, valid_from, valid_to, published_at,
                  observed_at, decay_anchor, decay_anchor_source, authority_level, extraction_confidence, lifecycle_status,
                  verification_status, review_at, notes, extracted_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT DO NOTHING""",
                 values,
             )
             row = connection.execute(
@@ -381,10 +379,11 @@ class MaintenanceStore:
         created_at = utc_now()
         with self._connect() as connection:
             connection.execute(
-                """INSERT OR IGNORE INTO review_tasks
+                """INSERT INTO review_tasks
                 (task_id, task_type, claim_id, other_claim_id, proposed_relation, effective_at,
                  confidence, reason, status, resolution, created_at, resolved_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)""",
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL)
+                ON CONFLICT DO NOTHING""",
                 (task_id, task_type, claim_id, other_claim_id, proposed_relation, effective_at,
                  confidence, reason, created_at),
             )
@@ -414,9 +413,10 @@ class MaintenanceStore:
             raise ValueError("invalid relation")
         with self._connect() as connection:
             connection.execute(
-                """INSERT OR IGNORE INTO claim_relations
+                """INSERT INTO claim_relations
                 (relation_id, source_claim_id, target_claim_id, relation_type, confidence, reason, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT DO NOTHING""",
                 ("rel_" + uuid.uuid4().hex, source_claim_id, target_claim_id, relation,
                  confidence, reason, utc_now()),
             )
@@ -498,9 +498,10 @@ class MaintenanceStore:
                 if decision == "confirm":
                     relation = task["proposed_relation"]
                     connection.execute(
-                        """INSERT OR IGNORE INTO claim_relations
+                        """INSERT INTO claim_relations
                         (relation_id, source_claim_id, target_claim_id, relation_type, confidence, reason, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT DO NOTHING""",
                         ("rel_" + uuid.uuid4().hex, task["claim_id"], task["other_claim_id"], relation,
                          task["confidence"], task["reason"], now),
                     )

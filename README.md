@@ -1,6 +1,6 @@
 # RAG Agent 本地知识维护器
 
-这个项目维护 `original_knowledge` 的本地文档、文档版本和事实声明台账。当前阶段使用 SQLite；声明抽取通过项目 `.env` 中配置的 OpenAI 兼容模型 API 完成。维护流程不会调用火山方舟 API。
+这个项目维护 `original_knowledge` 的本地文档、文档版本和事实声明台账。默认使用 SQLite；配置 `RAG_DATABASE_URL` 后使用 PostgreSQL。声明抽取通过项目 `.env` 中配置的 OpenAI 兼容模型 API 完成。维护流程不会调用火山方舟 API。
 
 ## 已实现
 
@@ -13,6 +13,8 @@
 - 时间衰减锚点独立记录来源：优先使用文档明确的观察/发布时间，其次识别文件名中的 `YY-MM-DD`，再使用文件修改日期；该锚点不改变声明有效期。
 - 明确过期日期可通过 `expire` 转成 `historical`。旧声明和旧文档版本会保留。
 - `.env`、SQLite 数据库和运行缓存均被 Git 忽略。
+- 支持 SQLite 与 PostgreSQL；SQLite 保留为本地测试后端，PostgreSQL DSN 只从环境变量或 `--db` 参数读取。
+- 提供 `migrate-sqlite`，仅向空 PostgreSQL 数据库复制台账，目标已有记录时停止。
 
 ## 准备
 
@@ -28,13 +30,23 @@ python -m pip install -e .
 OPENAI_BASE_URL=...
 OPENAI_API_KEY=...
 OPENAI_MODEL=...
+RAG_DATABASE_URL=postgresql://postgres:<password>@192.168.100.10:5432/postgres
 ```
 
 命令支持 `--env-file` 指定配置文件；进程中已经设置的环境变量优先于文件值。
+配置了 `RAG_DATABASE_URL` 后，扫描、声明、审核和查询命令都会连接 PostgreSQL；未配置时使用 SQLite。
 
 ## 操作示例
 
-下面的 `--root` 和 `--db` 可以按实际目录调整。默认数据库放在源目录的 `.rag-agent-catalog.sqlite3`。
+下面的 `--root` 和 `--db` 可以按实际目录调整。配置了 `RAG_DATABASE_URL` 时使用 PostgreSQL；否则数据库放在源目录的 `.rag-agent-catalog.sqlite3`。
+
+迁移一份现存 SQLite 台账到空 PostgreSQL 数据库：
+
+```bash
+rag-agent --root /home/kali/app/original_knowledge migrate-sqlite --source /path/to/catalog.sqlite3
+```
+
+迁移命令保留 SQLite 源文件。若目标表已有任意记录，命令会中止，不会覆盖或合并数据。
 
 先检查文档，再测试模型服务连通性：
 
@@ -98,7 +110,7 @@ PYTHONPATH=src python -m rag_agent --root /home/kali/app/original_knowledge clai
 - 只有来源原文包含的精确引句才会保存，模型补不出的时间和范围保持为空。
 - 当前相似候选使用本地词项重叠生成，再让模型分类；候选召回率和误报率需要用真实文章验收后调节。
 - `claims query` 是声明台账的本地检索验收接口，不代表 SearchKnowledge 已接入。火山调用和线上召回过滤留待公司权限开通后联调。
-- 目前版本快照和声明关系都在 SQLite。后续迁移 PostgreSQL/Neo4j 时，`document_versions`、`claims`、`claim_relations`、`review_tasks` 是可迁移的数据边界。
+- 当前使用 PostgreSQL 或 SQLite 保存版本快照和声明台账；Neo4j 尚未接入。数据表为 `documents`、`document_versions`、`claims`、`claim_extractions`、`claim_relations`、`review_tasks`。
 
 ## 火山方舟接口依据
 
