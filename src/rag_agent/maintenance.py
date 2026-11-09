@@ -465,8 +465,9 @@ class MaintenanceStore:
             ).fetchall()
         ids: set[str] = set()
         for row in (*relation_rows, *task_rows):
-            ids.add(row[0])
-            ids.add(row[1])
+            keys = set(row.keys())
+            ids.add(row["source_claim_id"] if "source_claim_id" in keys else row["claim_id"])
+            ids.add(row["target_claim_id"] if "target_claim_id" in keys else row["other_claim_id"])
         return ids
 
     def decide_review(self, task_id: str, decision: str) -> ReviewTask:

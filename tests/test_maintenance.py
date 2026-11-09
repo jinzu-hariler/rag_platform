@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+import shutil
 
 import pytest
 
 from rag_agent.catalog import LocalDocumentCatalog
+from rag_agent.acceptance import run_acceptance
 from rag_agent.maintenance import MaintenancePipeline, MaintenanceStore
 
 
@@ -250,6 +252,15 @@ def test_manual_review_can_verify_an_extracted_claim(tmp_path: Path) -> None:
     assert store.pending_review_details()[0]["new_quote"] == claim.quote
     store.decide_review(task.task_id, "verify")
     assert store.list_claims()[0].verification_status == "verified"
+
+
+def test_deterministic_acceptance_report_covers_end_to_end_lifecycle() -> None:
+    root, results = run_acceptance()
+    try:
+        assert len(results) == 6
+        assert all(result.passed for result in results)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def test_deleted_source_is_not_returned_by_current_query(tmp_path: Path) -> None:

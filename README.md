@@ -114,6 +114,8 @@ PYTHONPATH=src python -m rag_agent --root /home/kali/app/original_knowledge clai
 
 ## 火山方舟接口依据
 
+人工验收步骤见 [维护系统验收手册](docs/维护系统验收手册.md)，一键确定性演示命令为 `acceptance-demo`。
+
 后续知识库连接会沿用官方 Viking 文档接口：
 
 - [add_doc_v2](https://docs.volcengine.com/docs/zh/vector-database-vikingdb/add-doc-v2-1.md)：以 `doc_id`、`uri` 导入文档；Markdown 类型为 `markdown`。

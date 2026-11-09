@@ -6,6 +6,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
+from .acceptance import format_report, run_acceptance
 from .catalog import DocumentNotFoundError, LocalDocumentCatalog
 from .llm import ModelConfigurationError, ModelRequestError, OpenAICompatibleClient, load_env_file
 from .maintenance import MaintenancePipeline, MaintenanceStore, ranked_claim_json
@@ -106,6 +107,9 @@ def build_parser() -> argparse.ArgumentParser:
     migration = commands.add_parser("migrate-sqlite", help="copy an SQLite catalog into an empty PostgreSQL database")
     migration.add_argument("--source", type=Path, required=True, help="source SQLite database file")
     migration.set_defaults(handler=_migrate_sqlite)
+
+    acceptance = commands.add_parser("acceptance-demo", help="run deterministic maintenance acceptance scenarios")
+    acceptance.set_defaults(handler=_acceptance_demo)
     return parser
 
 
@@ -255,6 +259,12 @@ def _migrate_sqlite(args: argparse.Namespace) -> int:
     counts = migrate_sqlite(args.source, catalog.database, args.root)
     print(json.dumps({"migrated": counts, "total_rows": sum(counts.values())}, ensure_ascii=False, indent=2))
     return 0
+
+
+def _acceptance_demo(args: argparse.Namespace) -> int:
+    root, results = run_acceptance(args.db)
+    print(format_report(root, results))
+    return 0 if all(result.passed for result in results) else 1
 
 
 def main() -> int:
