@@ -12,4 +12,7 @@ __pycache__/
 *.sqlite3-wal
 build/
 dist/
+!src/web/dist/
+!src/web/dist/**
+node_modules/
 *.egg-info/
