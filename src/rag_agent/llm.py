@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -178,7 +179,16 @@ class OpenAICompatibleClient:
             "document_metadata": metadata,
             "source_text": chunk,
         }, ensure_ascii=False)
-        parsed = self._json_object(self.complete(system, user))
+        parsed = None
+        for attempt in range(3):
+            try:
+                parsed = self._json_object(self.complete(system, user))
+                break
+            except ModelRequestError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.8 * (attempt + 1))
+        assert parsed is not None
         claims = parsed.get("claims")
         if not isinstance(claims, list):
             raise ModelRequestError("claim extraction response has no claims array")
@@ -207,7 +217,16 @@ class OpenAICompatibleClient:
                 }]
             },
         }, ensure_ascii=False)
-        parsed = self._json_object(self.complete(system, user, max_tokens=3000))
+        parsed = None
+        for attempt in range(3):
+            try:
+                parsed = self._json_object(self.complete(system, user, max_tokens=3000))
+                break
+            except ModelRequestError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.8 * (attempt + 1))
+        assert parsed is not None
         results = parsed.get("results")
         if not isinstance(results, list):
             raise ModelRequestError("relation classification response has no results array")

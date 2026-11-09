@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 from .catalog import LocalDocumentCatalog
@@ -23,7 +25,7 @@ def _document_labels(
         for detail in store.pending_review_details(limit=10000)
         if detail["claim_id"] in claim_ids or detail.get("other_claim_id") in claim_ids
     ]
-    labels = ["new" if change_type == "added" else "updated"]
+    labels: list[str] = []
     for task in pending:
         relation = task.get("proposed_relation")
         if task["task_type"] == "claim":
@@ -62,6 +64,8 @@ def _document_labels(
     if any(label in labels for label in ("conflict", "supersession_candidate", "claim_review")):
         if "pending_review" not in labels and pending:
             labels.append("pending_review")
+    if not any(label in labels for label in ("pending_review", "conflict", "contested", "superseded", "scan_error")):
+        labels.insert(0, "normal")
     return labels, claim_summaries, pending
 
 
@@ -70,6 +74,8 @@ def process_changed_documents(
     store: MaintenanceStore,
     agent: Any,
     planner: KnowledgeBaseOperationPlanner | None = None,
+    *,
+    force_all: bool = False,
 ) -> dict[str, Any]:
     """Process changed source files and emit explicit provider operations.
 
@@ -81,13 +87,49 @@ def process_changed_documents(
 
     planner = planner or KnowledgeBaseOperationPlanner()
     reconciliation = catalog.reconcile()
-    changed = [(record, "added") for record in reconciliation.added]
-    changed.extend((record, "modified") for record in reconciliation.modified)
+    if force_all:
+        changed = [(record, "full_scan") for record in catalog.list(lifecycle="active")]
+    else:
+        changed = [(record, "added") for record in reconciliation.added]
+        changed.extend((record, "modified") for record in reconciliation.modified)
     pipeline = MaintenancePipeline(catalog, store, agent)
+    extraction_results: dict[str, dict[str, Any]] = {}
+    if force_all and changed:
+        workers = max(1, min(12, int(os.environ.get("RAG_FULL_SCAN_WORKERS", "2"))))
+        def extract_one(record: Any) -> tuple[str, dict[str, Any]]:
+            try:
+                return record.doc_id, pipeline.extract_document(record.doc_id, skip_relations=True)
+            except Exception as exc:
+                return record.doc_id, {
+                    "doc_id": record.doc_id,
+                    "version_id": f"{record.doc_id}:v{record.version}",
+                    "created": 0,
+                    "skipped": False,
+                    "error": str(exc),
+                }
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="screen-full-scan") as executor:
+            futures = [executor.submit(extract_one, record) for record, _ in changed]
+            for future in as_completed(futures):
+                doc_id, result = future.result()
+                extraction_results[doc_id] = result
     documents: list[dict[str, Any]] = []
     for record, change_type in changed:
-        extraction = pipeline.extract_document(record.doc_id)
-        labels, claim_summaries, pending = _document_labels(store, record.doc_id, change_type)
+        try:
+            extraction = extraction_results.get(record.doc_id) if force_all else None
+            if extraction is None:
+                extraction = pipeline.extract_document(record.doc_id)
+            if force_all and "error" not in extraction:
+                pipeline.reconcile_document_relations(record.doc_id)
+            labels, claim_summaries, pending = _document_labels(store, record.doc_id, change_type)
+        except Exception as exc:
+            extraction = {
+                "doc_id": record.doc_id,
+                "version_id": f"{record.doc_id}:v{record.version}",
+                "created": 0,
+                "skipped": False,
+                "error": str(exc),
+            }
+            labels, claim_summaries, pending = ["scan_error", "pending_review"], [], []
         reasons = []
         if "conflict" in labels:
             reasons.append("发现同范围声明冲突")
@@ -95,16 +137,24 @@ def process_changed_documents(
             reasons.append("发现可能的替代关系")
         if "claim_review" in labels:
             reasons.append("声明抽取置信度不足")
+        if "scan_error" in labels:
+            reasons.append(f"扫描失败：{extraction.get('error', '未知错误')}")
         if not reasons:
             reasons.append("未发现需要人工审批的关系")
-        maintenance_gate = "pending_review" if pending else "ready"
+        maintenance_gate = "pending_review" if pending or "scan_error" in labels else "ready"
         metadata = {
             **record.metadata,
             "maintenance_labels": labels,
             "maintenance_gate": maintenance_gate,
+            "maintenance_status": "pending_review" if pending or "scan_error" in labels else "normal",
             "maintenance_version": record.version,
+            "maintenance_scanned_at": extraction.get("extracted_at"),
             "pending_review_count": len(pending),
         }
+        if extraction.get("error"):
+            metadata["maintenance_error"] = extraction["error"]
+        else:
+            metadata.pop("maintenance_error", None)
         record = catalog.update_metadata(record.doc_id, metadata)
         operation = planner.plan_add_or_replace(
             record,
@@ -139,15 +189,16 @@ def process_changed_documents(
         })
 
     return {
-        "mode": "plan",
+        "mode": "full_scan" if force_all else "plan",
         "knowledge_base_request_sent": False,
-        "message": "维护层已完成；每个变更文档都已生成明确的火山知识库操作计划。",
+        "message": "维护层已完成；每个处理文档都已生成明确的火山知识库操作计划。",
         "reconcile": {
             "added": len(reconciliation.added),
             "modified": len(reconciliation.modified),
             "unchanged": len(reconciliation.unchanged),
             "missing": len(reconciliation.missing),
             "processed": len(documents),
+            "failed": sum(1 for item in documents if "error" in item["extraction"]),
         },
         "documents": documents,
     }
@@ -162,7 +213,7 @@ def refresh_document_labels(
 
     for doc_id in sorted(doc_ids):
         record = catalog.get(doc_id)
-        change_type = "added" if "new" in record.metadata.get("maintenance_labels", []) else "modified"
+        change_type = "full_scan"
         labels, _, pending = _document_labels(store, doc_id, change_type)
         catalog.update_metadata(
             doc_id,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import threading
@@ -24,6 +25,20 @@ from rag_agent.workflow import process_changed_documents, refresh_document_label
 
 WEB_ROOT = Path(__file__).resolve().parent
 DEFAULT_ROOT = Path("/home/kali/app/original_knowledge")
+DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
+LABEL_ZH = {
+    "normal": "正常",
+    "new": "新增",
+    "updated": "已更新",
+    "pending_review": "待人工审批",
+    "conflict": "冲突",
+    "contested": "已争议",
+    "supersession_candidate": "待确认替代",
+    "superseded": "已被替代",
+    "claim_review": "声明待核验",
+    "duplicate": "重复候选",
+    "scan_error": "扫描失败",
+}
 
 
 class DocumentPayload(BaseModel):
@@ -39,6 +54,10 @@ class DocumentUpdate(BaseModel):
 
 class ReviewDecision(BaseModel):
     decision: str
+
+
+class RollbackPayload(BaseModel):
+    version: int = Field(ge=1)
 
 
 def category_for(name: str) -> str:
@@ -58,6 +77,16 @@ def category_for(name: str) -> str:
 
 def _document_json(record: Any, *, content: str | None = None) -> dict[str, Any]:
     metadata = dict(record.metadata)
+    label_keys = list(metadata.get("maintenance_labels", []))
+    metadata["maintenance_label_keys"] = label_keys
+    metadata["maintenance_labels"] = [LABEL_ZH.get(label, label) for label in label_keys]
+    metadata["maintenance_status_display"] = {
+        "normal": "正常",
+        "pending_review": "待人工审批",
+        "unscanned": "未扫描",
+        "queued": "待后台维护",
+        "scan_error": "扫描失败",
+    }.get(metadata.get("maintenance_status", "unscanned"), metadata.get("maintenance_status", "未扫描"))
     return {
         "doc_id": record.doc_id,
         "relative_path": record.relative_path,
@@ -127,6 +156,62 @@ class ScreenContext:
         self._reconcile_lock = threading.RLock()
         self._last_reconcile_at = 0.0
         self._last_reconcile: Any | None = None
+        self.cache = RedisCache(
+            os.environ.get("SCREEN_REDIS_URL", DEFAULT_REDIS_URL),
+            int(os.environ.get("SCREEN_CACHE_TTL_SECONDS", "30")),
+        )
+        self.scan_lock = threading.Lock()
+        self.scan_running = False
+        self.scan_started_at: str | None = None
+        self.scan_result: dict[str, Any] | None = None
+
+    def initialize_labels(self) -> int:
+        """为全库文档建立可见初始状态，避免列表出现空标签。"""
+
+        count = 0
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        for record in self.catalog.list(lifecycle="active"):
+            labels = list(record.metadata.get("maintenance_labels", [])) or ["normal"]
+            self.catalog.update_metadata(record.doc_id, {
+                **record.metadata,
+                "maintenance_labels": labels,
+                "maintenance_status": record.metadata.get("maintenance_status", "queued"),
+                "maintenance_gate": record.metadata.get("maintenance_gate", "ready"),
+                "maintenance_scanned_at": record.metadata.get("maintenance_scanned_at") or now,
+                "maintenance_initial": True,
+            })
+            count += 1
+        return count
+
+    def queue_full_scan(self) -> dict[str, Any]:
+        queued = self.initialize_labels()
+        if self.scan_running:
+            return {"mode": "full_scan_running", "queued": queued}
+        self.scan_running = True
+        self.scan_started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        def run() -> None:
+            try:
+                agent = OpenAICompatibleClient.from_environment(self.env_file)
+                config = KnowledgeBaseConfig(
+                    project=os.environ.get("VIKING_PROJECT", "FS_RAG"),
+                    collection=os.environ.get("VIKING_COLLECTION", "FS_RAG"),
+                    tos_bucket=os.environ.get("TOS_BUCKET", "<TODO_TOS_BUCKET>"),
+                    tos_prefix=os.environ.get("TOS_PREFIX", "<TODO_TOS_PREFIX>"),
+                )
+                self.scan_result = process_changed_documents(
+                    self.catalog, self.store, agent,
+                    KnowledgeBaseOperationPlanner(config), force_all=True,
+                )
+            except Exception as exc:
+                self.scan_result = {"mode": "full_scan_failed", "error": str(exc)}
+            finally:
+                self.scan_running = False
+                self.invalidate_reconcile()
+                self.cache.clear()
+
+        threading.Thread(target=run, name="screen-full-scan", daemon=True).start()
+        return {"mode": "full_scan_queued", "queued": queued, "started_at": self.scan_started_at}
 
     def invalidate_reconcile(self) -> None:
         with self._reconcile_lock:
@@ -140,6 +225,64 @@ class ScreenContext:
             self._last_reconcile = self.catalog.reconcile()
             self._last_reconcile_at = now
             return self._last_reconcile
+
+
+class RedisCache:
+    """可选 Redis 缓存；Redis 不可用时自动退回 PostgreSQL。"""
+
+    def __init__(self, url: str, ttl_seconds: int) -> None:
+        self.url = url
+        self.ttl_seconds = max(1, ttl_seconds)
+        self.prefix = "screen:v1:"
+        self.client: Any | None = None
+        try:
+            import redis
+            client = redis.Redis.from_url(
+                url,
+                decode_responses=True,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.5,
+            )
+            client.ping()
+            self.client = client
+        except Exception:
+            self.client = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.client is not None
+
+    def _key(self, name: str, params: dict[str, Any] | None = None) -> str:
+        encoded = json.dumps(params or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
+        return f"{self.prefix}{name}:{digest}"
+
+    def get(self, name: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        if not self.client:
+            return None
+        try:
+            value = self.client.get(self._key(name, params))
+            return json.loads(value) if value else None
+        except Exception:
+            return None
+
+    def set(self, name: str, value: dict[str, Any], params: dict[str, Any] | None = None) -> None:
+        if not self.client:
+            return
+        try:
+            self.client.setex(self._key(name, params), self.ttl_seconds, json.dumps(value, ensure_ascii=False))
+        except Exception:
+            return
+
+    def clear(self) -> None:
+        if not self.client:
+            return
+        try:
+            keys = list(self.client.scan_iter(match=f"{self.prefix}*"))
+            if keys:
+                self.client.delete(*keys)
+        except Exception:
+            return
 
 
 def create_app(
@@ -162,10 +305,22 @@ def create_app(
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "service": "screen", "root": str(ctx().root), "database": str(ctx().db)}
+        return {
+            "ok": True,
+            "service": "screen",
+            "root": str(ctx().root),
+            "database": str(ctx().db),
+            "redis_enabled": ctx().cache.enabled,
+            "redis_url": ctx().cache.url,
+            "cache_ttl_seconds": ctx().cache.ttl_seconds,
+            "scan_running": ctx().scan_running,
+        }
 
     @app.get("/api/dashboard")
     def dashboard() -> dict[str, Any]:
+        cached = ctx().cache.get("dashboard")
+        if cached is not None:
+            return cached
         reconciliation = ctx().reconcile()
         documents = ctx().catalog.list()
         claims = ctx().store.list_claims(limit=100000)
@@ -180,7 +335,7 @@ def create_app(
         label_counts: Counter[str] = Counter()
         for record in documents:
             label_counts.update(record.metadata.get("maintenance_labels", []))
-        return {
+        response = {
             "documents_total": len(documents),
             "active_documents": lifecycle_counts.get("active", 0),
             "missing_documents": lifecycle_counts.get("missing", 0),
@@ -191,14 +346,21 @@ def create_app(
             "contested_claims": claim_status_counts.get("contested", 0),
             "unverified_claims": claim_status_counts.get("unverified", 0),
             "categories": [{"name": key, "value": value} for key, value in category_counts.most_common()],
-            "labels": [{"name": key, "value": value} for key, value in label_counts.most_common()],
+            "labels": [{"name": key, "label": LABEL_ZH.get(key, key), "value": value} for key, value in label_counts.most_common()],
             "reconcile": {
                 "added": len(reconciliation.added),
                 "modified": len(reconciliation.modified),
                 "unchanged": len(reconciliation.unchanged),
                 "missing": len(reconciliation.missing),
             },
+            "scan": {
+                "running": ctx().scan_running,
+                "started_at": ctx().scan_started_at,
+                "last_result": ctx().scan_result,
+            },
         }
+        ctx().cache.set("dashboard", response)
+        return response
 
     @app.get("/api/documents")
     def documents(
@@ -209,6 +371,10 @@ def create_app(
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=20, ge=1, le=100),
     ) -> dict[str, Any]:
+        params = {"search": search, "lifecycle": lifecycle, "label": label, "category": category, "page": page, "page_size": page_size}
+        cached = ctx().cache.get("documents", params)
+        if cached is not None:
+            return cached
         ctx().reconcile()
         records = ctx().catalog.list(lifecycle=lifecycle, label=label)
         search_lower = search.strip().casefold()
@@ -226,12 +392,14 @@ def create_app(
             ]
         total = len(records)
         start = (page - 1) * page_size
-        return {
+        response = {
             "items": [_document_json(record) for record in records[start:start + page_size]],
             "total": total,
             "page": page,
             "page_size": page_size,
         }
+        ctx().cache.set("documents", response, params)
+        return response
 
     @app.post("/api/documents", status_code=201)
     def create_document(payload: DocumentPayload) -> dict[str, Any]:
@@ -240,6 +408,7 @@ def create_app(
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         ctx().invalidate_reconcile()
+        ctx().cache.clear()
         return _document_json(record, content=payload.content)
 
     @app.get("/api/documents/{doc_id}")
@@ -251,6 +420,42 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return _document_json(record, content=content)
 
+    @app.get("/api/documents/{doc_id}/versions")
+    def document_versions(doc_id: str) -> dict[str, Any]:
+        try:
+            return {"items": ctx().catalog.list_versions(doc_id)}
+        except (DocumentNotFoundError, KeyError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/documents/{doc_id}/rollback")
+    def rollback_document(doc_id: str, payload: RollbackPayload) -> dict[str, Any]:
+        try:
+            record = ctx().catalog.rollback(doc_id, payload.version)
+        except (DocumentNotFoundError, KeyError, FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        ctx().invalidate_reconcile()
+        ctx().cache.clear()
+        return _document_json(record, content=ctx().catalog.read(record.doc_id))
+
+    @app.post("/api/documents/{doc_id}/restore")
+    def restore_document(doc_id: str) -> dict[str, Any]:
+        try:
+            record = ctx().catalog.restore(doc_id)
+        except (DocumentNotFoundError, FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        ctx().invalidate_reconcile()
+        ctx().cache.clear()
+        return _document_json(record)
+
+    @app.post("/api/maintenance/purge")
+    def purge_deleted(ttl_days: int | None = Query(default=None, ge=1, le=3650)) -> dict[str, Any]:
+        configured_ttl = int(os.environ.get("SCREEN_SOFT_DELETE_TTL_DAYS", "30"))
+        days = ttl_days or configured_ttl
+        deleted = ctx().catalog.purge_deleted(days)
+        ctx().invalidate_reconcile()
+        ctx().cache.clear()
+        return {"purged": deleted, "ttl_days": days}
+
     @app.put("/api/documents/{doc_id}")
     def update_document(doc_id: str, payload: DocumentUpdate) -> dict[str, Any]:
         try:
@@ -258,15 +463,17 @@ def create_app(
         except (DocumentNotFoundError, ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         ctx().invalidate_reconcile()
+        ctx().cache.clear()
         return _document_json(record, content=payload.content)
 
     @app.delete("/api/documents/{doc_id}")
     def delete_document(doc_id: str) -> dict[str, Any]:
         try:
-            record = ctx().catalog.delete(doc_id)
+            record = ctx().catalog.soft_delete(doc_id)
         except (DocumentNotFoundError, OSError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         ctx().invalidate_reconcile()
+        ctx().cache.clear()
         return {
             "document": _document_json(record),
             "remote_operation": {
@@ -287,6 +494,10 @@ def create_app(
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=20, ge=1, le=100),
     ) -> dict[str, Any]:
+        params = {"search": search, "lifecycle_status": lifecycle_status, "verification_status": verification_status, "category": category, "page": page, "page_size": page_size}
+        cached = ctx().cache.get("claims", params)
+        if cached is not None:
+            return cached
         records = ctx().catalog.list()
         doc_map = {record.doc_id: record for record in records}
         items = ctx().store.list_claims(
@@ -308,10 +519,16 @@ def create_app(
             filtered.append(_claim_json(claim, category=doc_category))
         total = len(filtered)
         start = (page - 1) * page_size
-        return {"items": filtered[start:start + page_size], "total": total, "page": page, "page_size": page_size}
+        response = {"items": filtered[start:start + page_size], "total": total, "page": page, "page_size": page_size}
+        ctx().cache.set("claims", response, params)
+        return response
 
     @app.get("/api/reviews")
     def reviews(search: str = "", status: str = "pending") -> dict[str, Any]:
+        params = {"search": search, "status": status}
+        cached = ctx().cache.get("reviews", params)
+        if cached is not None:
+            return cached
         details = ctx().store.pending_review_details(limit=100000) if status == "pending" else []
         if search.strip():
             needle = search.casefold()
@@ -319,7 +536,9 @@ def create_app(
                 detail for detail in details
                 if needle in json.dumps(detail, ensure_ascii=False).casefold()
             ]
-        return {"items": [_review_json(detail) for detail in details], "total": len(details)}
+        response = {"items": [_review_json(detail) for detail in details], "total": len(details)}
+        ctx().cache.set("reviews", response, params)
+        return response
 
     @app.post("/api/reviews/{task_id}/decision")
     def review_decision(task_id: str, payload: ReviewDecision) -> dict[str, Any]:
@@ -331,11 +550,16 @@ def create_app(
         if task.other_claim_id:
             claim_ids.add(task.other_claim_id)
         refresh_document_labels(ctx().catalog, ctx().store, ctx().store.document_ids_for_claims(claim_ids))
+        ctx().cache.clear()
         return {"task_id": task.task_id, "status": task.status, "resolution": task.resolution}
 
     @app.post("/api/process")
-    def process() -> dict[str, Any]:
+    def process(full_scan: bool = False) -> dict[str, Any]:
         try:
+            if full_scan:
+                result = ctx().queue_full_scan()
+                ctx().cache.clear()
+                return result
             ctx().invalidate_reconcile()
             agent = OpenAICompatibleClient.from_environment(ctx().env_file)
             config = KnowledgeBaseConfig(
@@ -344,12 +568,14 @@ def create_app(
                 tos_bucket=os.environ.get("TOS_BUCKET", "<TODO_TOS_BUCKET>"),
                 tos_prefix=os.environ.get("TOS_PREFIX", "<TODO_TOS_PREFIX>"),
             )
-            return process_changed_documents(
+            result = process_changed_documents(
                 ctx().catalog,
                 ctx().store,
                 agent,
                 KnowledgeBaseOperationPlanner(config),
             )
+            ctx().cache.clear()
+            return result
         except (ModelConfigurationError, RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

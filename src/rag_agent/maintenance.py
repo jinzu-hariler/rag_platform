@@ -678,7 +678,7 @@ class MaintenancePipeline:
         self.store = store
         self.agent = agent
 
-    def extract_document(self, doc_id: str) -> dict[str, Any]:
+    def extract_document(self, doc_id: str, *, skip_relations: bool = False) -> dict[str, Any]:
         version_id = self.catalog.current_version_id(doc_id)
         record = self.catalog.get(doc_id)
         if self.store.has_claims(version_id):
@@ -730,7 +730,7 @@ class MaintenancePipeline:
                     extracted_at=extracted_at,
                 ))
 
-        existing = [claim for claim in self.store.list_claims(limit=100000)
+        existing = [] if skip_relations else [claim for claim in self.store.list_claims(limit=100000)
                     if claim.lifecycle_status == "active"
                     and claim.document_lifecycle != "deleted"
                     and claim.extraction_complete]
@@ -759,66 +759,7 @@ class MaintenancePipeline:
                     "existing": self._claim_payload(old),
                 })
 
-        pending_count = 0
-        uncertain_claims: dict[str, str] = {}
-        if pairs:
-            results: list[dict[str, Any]] = []
-            for start in range(0, len(pairs), 20):
-                results.extend(self.agent.classify_relations(pairs[start:start + 20]))
-            pair_by_id = {pair["pair_id"]: pair for pair in pairs}
-            classified_pair_ids: set[str] = set()
-            for result in results:
-                pair = pair_by_id.get(result.get("pair_id"))
-                relation = result.get("relation")
-                confidence = result.get("confidence", 0)
-                if pair is None:
-                    continue
-                new_id = pair["new"]["claim_id"]
-                if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
-                    uncertain_claims[new_id] = "关系分类置信度无效，需要人工确认"
-                    continue
-                if relation not in RELATIONS:
-                    uncertain_claims[new_id] = "关系分类没有得到确定结论"
-                    continue
-                classified_pair_ids.add(pair["pair_id"])
-                if relation == "none":
-                    continue
-                reason = str(result.get("reason") or "")
-                old_id = pair["existing"]["claim_id"]
-                effective_at = _normalize_date(result.get("effective_at"), "effective_at")
-                explicit = result.get("explicit_supersession") is True
-                if relation == "supersedes" and explicit and confidence >= 0.9 and effective_at:
-                    self.store.add_relation(new_id, old_id, relation, float(confidence), reason)
-                    with self.store._connect() as connection:
-                        old_end = (date.fromisoformat(effective_at) - timedelta(days=1)).isoformat()
-                        connection.execute(
-                            """UPDATE claims SET lifecycle_status = 'superseded',
-                               valid_to = CASE WHEN valid_to IS NULL OR valid_to > ? THEN ? ELSE valid_to END
-                               WHERE claim_id = ?""",
-                            (old_end, old_end, old_id),
-                        )
-                        connection.execute(
-                            "UPDATE claims SET valid_from = COALESCE(valid_from, ?), verification_status = 'verified' WHERE claim_id = ?",
-                            (effective_at, new_id),
-                        )
-                elif relation in {"contradicts", "supersedes"}:
-                    self.store._create_review(
-                        task_type="relation", claim_id=new_id, other_claim_id=old_id,
-                        proposed_relation=relation, effective_at=effective_at,
-                        confidence=float(confidence),
-                        reason=reason or "关系需要人工确认",
-                    )
-                    pending_count += 1
-                elif relation in {"duplicate", "supports", "qualifies"} and confidence >= AUTO_RELATION_THRESHOLD:
-                    self.store.add_relation(new_id, old_id, relation, float(confidence), reason)
-                else:
-                    uncertain_claims[new_id] = "关系分类置信度不足，需要人工确认"
-
-            for pair in pairs:
-                if pair["pair_id"] not in classified_pair_ids:
-                    uncertain_claims.setdefault(
-                        pair["new"]["claim_id"], "关系分类没有返回有效结果，需要人工确认"
-                    )
+        pending_count, uncertain_claims = self._classify_pairs(pairs)
 
         for claim in new_claims:
             review_reason = uncertain_claims.get(claim.claim_id)
@@ -842,6 +783,108 @@ class MaintenancePipeline:
             "candidate_pairs": len(pairs),
             "pending_reviews": pending_count,
         }
+
+    def reconcile_document_relations(self, doc_id: str) -> dict[str, int]:
+        """Recheck relations after a full scan has inserted all current claims."""
+
+        new_claims = [claim for claim in self.store.list_claims(doc_id=doc_id, limit=100000)
+                      if claim.lifecycle_status == "active" and claim.document_lifecycle != "deleted"]
+        existing = [claim for claim in self.store.list_claims(limit=100000)
+                    if claim.lifecycle_status == "active"
+                    and claim.document_lifecycle != "deleted"
+                    and claim.extraction_complete]
+        pairs: list[dict[str, Any]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        for claim in new_claims:
+            scored: list[tuple[float, ClaimRecord]] = []
+            new_text = f"{claim.subject} {claim.predicate} {claim.object} {claim.market or ''} {claim.platform or ''} {claim.objective or ''}"
+            for old in existing:
+                if old.claim_id == claim.claim_id:
+                    continue
+                if claim.claim_id > old.claim_id:
+                    continue
+                pair_key = tuple(sorted((claim.claim_id, old.claim_id)))
+                if pair_key in seen_pairs:
+                    continue
+                old_text = f"{old.subject} {old.predicate} {old.object} {old.market or ''} {old.platform or ''} {old.objective or ''}"
+                score = _similarity(new_text, old_text)
+                if score >= 0.10:
+                    scored.append((score, old))
+            for score, old in sorted(scored, key=lambda row: (-row[0], row[1].claim_id))[:5]:
+                seen_pairs.add(tuple(sorted((claim.claim_id, old.claim_id))))
+                pairs.append({
+                    "pair_id": f"pair_{len(pairs) + 1}",
+                    "candidate_score": round(score, 4),
+                    "new": self._claim_payload(claim),
+                    "existing": self._claim_payload(old),
+                })
+        pending, uncertain = self._classify_pairs(pairs)
+        for claim_id, reason in uncertain.items():
+            claim = next((item for item in new_claims if item.claim_id == claim_id), None)
+            if claim is not None:
+                self.store.enqueue_claim_review(claim.claim_id, reason)
+                pending += 1
+        return {"candidate_pairs": len(pairs), "pending_reviews": pending}
+
+    def _classify_pairs(self, pairs: list[dict[str, Any]]) -> tuple[int, dict[str, str]]:
+        pending_count = 0
+        uncertain_claims: dict[str, str] = {}
+        if not pairs:
+            return pending_count, uncertain_claims
+        results: list[dict[str, Any]] = []
+        for start in range(0, len(pairs), 20):
+            results.extend(self.agent.classify_relations(pairs[start:start + 20]))
+        pair_by_id = {pair["pair_id"]: pair for pair in pairs}
+        classified_pair_ids: set[str] = set()
+        for result in results:
+            pair = pair_by_id.get(result.get("pair_id"))
+            relation = result.get("relation")
+            confidence = result.get("confidence", 0)
+            if pair is None:
+                continue
+            new_id = pair["new"]["claim_id"]
+            if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+                uncertain_claims[new_id] = "关系分类置信度无效，需要人工确认"
+                continue
+            if relation not in RELATIONS:
+                uncertain_claims[new_id] = "关系分类没有得到确定结论"
+                continue
+            classified_pair_ids.add(pair["pair_id"])
+            if relation == "none":
+                continue
+            reason = str(result.get("reason") or "")
+            old_id = pair["existing"]["claim_id"]
+            effective_at = _normalize_date(result.get("effective_at"), "effective_at")
+            explicit = result.get("explicit_supersession") is True
+            if relation == "supersedes" and explicit and confidence >= 0.9 and effective_at:
+                self.store.add_relation(new_id, old_id, relation, float(confidence), reason)
+                with self.store._connect() as connection:
+                    old_end = (date.fromisoformat(effective_at) - timedelta(days=1)).isoformat()
+                    connection.execute(
+                        """UPDATE claims SET lifecycle_status = 'superseded',
+                           valid_to = CASE WHEN valid_to IS NULL OR valid_to > ? THEN ? ELSE valid_to END
+                           WHERE claim_id = ?""",
+                        (old_end, old_end, old_id),
+                    )
+                    connection.execute(
+                        "UPDATE claims SET valid_from = COALESCE(valid_from, ?), verification_status = 'verified' WHERE claim_id = ?",
+                        (effective_at, new_id),
+                    )
+            elif relation in {"contradicts", "supersedes"}:
+                self.store._create_review(
+                    task_type="relation", claim_id=new_id, other_claim_id=old_id,
+                    proposed_relation=relation, effective_at=effective_at,
+                    confidence=float(confidence), reason=reason or "关系需要人工确认",
+                )
+                pending_count += 1
+            elif relation in {"duplicate", "supports", "qualifies"} and confidence >= AUTO_RELATION_THRESHOLD:
+                self.store.add_relation(new_id, old_id, relation, float(confidence), reason)
+            else:
+                uncertain_claims[new_id] = "关系分类置信度不足，需要人工确认"
+        for pair in pairs:
+            if pair["pair_id"] not in classified_pair_ids:
+                uncertain_claims.setdefault(pair["new"]["claim_id"], "关系分类没有返回有效结果，需要人工确认")
+        return pending_count, uncertain_claims
 
     @staticmethod
     def _claim_payload(claim: ClaimRecord) -> dict[str, Any]:

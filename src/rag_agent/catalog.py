@@ -6,7 +6,7 @@ import os
 import tempfile
 import threading
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -471,6 +471,105 @@ class LocalDocumentCatalog:
         assert row is not None
         return self._record(row)
 
+    def soft_delete(self, doc_id: str) -> DocumentRecord:
+        """Mark a document deleted while retaining its source and versions."""
+
+        return self.delete(doc_id, remove_file=False)
+
+    def restore(self, doc_id: str) -> DocumentRecord:
+        """Restore a soft-deleted document without creating a new version."""
+
+        record = self.get(doc_id)
+        if record.lifecycle != "deleted":
+            return record
+        path = self._path(record.relative_path)
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        timestamp = utc_now()
+        with _WRITE_LOCK, self._connect() as connection:
+            connection.execute(
+                """UPDATE documents SET lifecycle = 'active', updated_at = ?,
+                   last_seen_at = ?, deleted_at = NULL WHERE doc_id = ?""",
+                (timestamp, timestamp, doc_id),
+            )
+            connection.execute(
+                """UPDATE claims SET lifecycle_status = 'active'
+                   WHERE doc_id = ? AND lifecycle_status = 'historical'""",
+                (doc_id,),
+            )
+            row = connection.execute("SELECT * FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
+        assert row is not None
+        return self._record(row)
+
+    def list_versions(self, doc_id: str) -> list[dict[str, Any]]:
+        self.get(doc_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT version_id, doc_id, version, content_hash, length(content) AS size_bytes,
+                          metadata_json, created_at
+                   FROM document_versions WHERE doc_id = ? ORDER BY version DESC""",
+                (doc_id,),
+            ).fetchall()
+        versions: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["metadata"] = json.loads(item.pop("metadata_json") or "{}")
+            except (TypeError, ValueError):
+                item["metadata"] = {}
+                item.pop("metadata_json", None)
+            versions.append(item)
+        return versions
+
+    def rollback(self, doc_id: str, version: int) -> DocumentRecord:
+        record = self.get(doc_id)
+        if record.lifecycle == "deleted":
+            record = self.restore(doc_id)
+        version_id = f"{doc_id}:v{version}"
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT content FROM document_versions WHERE version_id = ? AND doc_id = ?",
+                (version_id, doc_id),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"document version not found: {version_id}")
+        return self.update(doc_id, row["content"], metadata=record.metadata)
+
+    def purge_deleted(self, ttl_days: int = 30, *, now: datetime | None = None) -> int:
+        """Physically remove soft-deleted records older than the configured TTL."""
+
+        if ttl_days < 1:
+            raise ValueError("ttl_days must be positive")
+        current = now or datetime.now(timezone.utc)
+        threshold = (current - timedelta(days=ttl_days)).isoformat(timespec="seconds")
+        with _WRITE_LOCK, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT doc_id, relative_path FROM documents WHERE lifecycle = 'deleted' AND deleted_at < ?",
+                (threshold,),
+            ).fetchall()
+            for row in rows:
+                doc_id = row["doc_id"]
+                connection.execute(
+                    "DELETE FROM review_tasks WHERE claim_id IN (SELECT claim_id FROM claims WHERE doc_id = ?) "
+                    "OR other_claim_id IN (SELECT claim_id FROM claims WHERE doc_id = ?)",
+                    (doc_id, doc_id),
+                )
+                connection.execute(
+                    "DELETE FROM claim_relations WHERE source_claim_id IN (SELECT claim_id FROM claims WHERE doc_id = ?) "
+                    "OR target_claim_id IN (SELECT claim_id FROM claims WHERE doc_id = ?)",
+                    (doc_id, doc_id),
+                )
+                connection.execute(
+                    "DELETE FROM claim_extractions WHERE version_id IN (SELECT version_id FROM document_versions WHERE doc_id = ?)",
+                    (doc_id,),
+                )
+                connection.execute("DELETE FROM claims WHERE doc_id = ?", (doc_id,))
+                connection.execute("DELETE FROM document_versions WHERE doc_id = ?", (doc_id,))
+                connection.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
+                path = self._path(row["relative_path"])
+                path.unlink(missing_ok=True)
+            return len(rows)
+
     def reconcile(self) -> ReconcileReport:
         """Hash the source tree and update the catalog without remote side effects."""
 
@@ -496,6 +595,10 @@ class LocalDocumentCatalog:
             if record is None:
                 current, _ = self._upsert_file(relative, now=timestamp)
                 added.append(current)
+            elif record.lifecycle == "deleted":
+                # A soft-deleted source remains on disk until its TTL expires.
+                # It must not be silently resurrected by a routine scan.
+                continue
             elif record.content_hash != digest or record.lifecycle != "active":
                 current, _ = self._upsert_file(relative, now=timestamp)
                 modified.append(current)

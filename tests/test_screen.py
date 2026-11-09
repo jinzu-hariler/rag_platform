@@ -39,6 +39,13 @@ def test_screen_exposes_document_crud_and_dashboard(tmp_path: Path) -> None:
     deleted = client.delete(f"/api/documents/{doc_id}")
     assert deleted.status_code == 200
     assert deleted.json()["remote_operation"]["operation"] == "delete_doc"
+    assert client.get(f"/api/documents/{doc_id}").json()["lifecycle"] == "deleted"
+    versions = client.get(f"/api/documents/{doc_id}/versions")
+    assert versions.status_code == 200
+    assert len(versions.json()["items"]) == 2
+    restored = client.post(f"/api/documents/{doc_id}/restore")
+    assert restored.status_code == 200
+    assert restored.json()["lifecycle"] == "active"
 
 
 def test_screen_only_returns_curated_claim_and_review_fields(tmp_path: Path) -> None:

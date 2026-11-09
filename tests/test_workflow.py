@@ -65,15 +65,15 @@ def test_clean_new_document_reaches_explicit_add_operation(tmp_path: Path) -> No
     operation = item["knowledge_base_operation"]
     assert report["knowledge_base_request_sent"] is False
     assert item["maintenance_gate"] == "ready"
-    assert item["labels"] == ["new"]
+    assert item["labels"] == ["normal"]
     assert operation["reached_provider_boundary"] is True
     assert operation["action"] == "add_or_replace"
     assert operation["status"] == "planned"
     assert operation["payload"]["operation"] == "add_doc_v2"
     assert operation["payload"]["doc_type"] == "markdown"
     assert operation["payload"]["uri"] == "tos://demo-bucket/knowledge/article_x.md"
-    assert catalog.get(item["doc_id"]).metadata["maintenance_labels"] == ["new"]
-    assert [record.doc_id for record in catalog.list(label="new")] == [item["doc_id"]]
+    assert catalog.get(item["doc_id"]).metadata["maintenance_labels"] == ["normal"]
+    assert [record.doc_id for record in catalog.list(label="normal")] == [item["doc_id"]]
 
 
 def test_conflicting_new_document_is_planned_with_review_labels(tmp_path: Path) -> None:
@@ -120,3 +120,16 @@ def test_low_confidence_relation_is_still_sent_to_manual_review(tmp_path: Path) 
     assert "conflict" in item["labels"]
     assert item["pending_reviews"][0]["proposed_relation"] == "contradicts"
     assert item["pending_reviews"][0]["confidence"] == 0.2
+
+
+def test_full_scan_processes_unchanged_documents_and_marks_normal(tmp_path: Path) -> None:
+    catalog, store, planner = _run(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    (catalog.root / "one.md").write_text("没有结构化声明的说明。", encoding="utf-8")
+    (catalog.root / "two.md").write_text("另一篇没有结构化声明的说明。", encoding="utf-8")
+    catalog.reconcile()
+
+    report = process_changed_documents(catalog, store, WorkflowAgent(), planner, force_all=True)
+
+    assert report["mode"] == "full_scan"
+    assert report["reconcile"]["processed"] == 2
+    assert all(item["labels"] == ["normal"] for item in report["documents"])

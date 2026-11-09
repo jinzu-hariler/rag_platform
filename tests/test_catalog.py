@@ -53,6 +53,28 @@ def test_missing_is_not_implicitly_deleted(tmp_path: Path) -> None:
     assert catalog.get(record.doc_id).lifecycle == "missing"
 
 
+def test_soft_delete_keeps_source_restore_and_purge_after_ttl(tmp_path: Path) -> None:
+    catalog = LocalDocumentCatalog(tmp_path / "knowledge", tmp_path / "catalog.sqlite3")
+    record = catalog.create("article.md", "hello")
+    deleted = catalog.soft_delete(record.doc_id)
+    assert deleted.lifecycle == "deleted"
+    assert (tmp_path / "knowledge" / "article.md").exists()
+    assert catalog.reconcile().added == ()
+    restored = catalog.restore(record.doc_id)
+    assert restored.lifecycle == "active"
+    assert catalog.get(record.doc_id).version == 1
+    catalog.soft_delete(record.doc_id)
+    import sqlite3
+    with catalog._connect() as connection:
+        connection.execute(
+            "UPDATE documents SET deleted_at = '2020-01-01T00:00:00+00:00' WHERE doc_id = ?",
+            (record.doc_id,),
+        )
+    assert catalog.purge_deleted(30) == 1
+    assert not (tmp_path / "knowledge" / "article.md").exists()
+    assert catalog.list() == []
+
+
 def test_path_id_is_stable_and_ark_compatible() -> None:
     doc_id = stable_doc_id("中文目录/文章.md")
     assert doc_id.startswith("doc_")

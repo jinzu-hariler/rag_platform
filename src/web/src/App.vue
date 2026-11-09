@@ -13,6 +13,8 @@ const categories = computed(() => dashboard.value.categories || [])
 
 const documentFilters = reactive({ search: '', lifecycle: '', label: '', category: '', page: 1, page_size: 12 })
 const claimFilters = reactive({ search: '', lifecycle_status: '', verification_status: '', category: '', page: 1, page_size: 12 })
+const documentDraft = reactive({ search: '', lifecycle: '', label: '', category: '' })
+const claimDraft = reactive({ search: '', lifecycle_status: '', verification_status: '', category: '' })
 const reviewSearch = ref('')
 const documentDialog = ref(false)
 const documentDialogTitle = ref('新增原始文档')
@@ -22,6 +24,9 @@ const reviewDrawer = ref(false)
 const selectedReview = ref(null)
 const processRunning = ref(false)
 const lastProcess = ref(null)
+const versionDialog = ref(false)
+const versionRows = ref([])
+const versionDocument = ref(null)
 
 const navItems = [
   { key: 'dashboard', label: '总览', icon: 'Odometer', hint: '维护健康度' },
@@ -32,6 +37,12 @@ const navItems = [
 
 const viewMeta = computed(() => navItems.find((item) => item.key === activeView.value) || navItems[0])
 const pendingCount = computed(() => dashboard.value.pending_reviews || 0)
+const labelOptions = computed(() => {
+  const keys = new Set(['normal', 'pending_review', 'conflict', 'contested', 'supersession_candidate', 'superseded', 'claim_review', 'scan_error', 'duplicate'])
+  for (const item of (dashboard.value.labels || [])) keys.add(item.name)
+  const labels = { normal: '正常', pending_review: '待人工审批', conflict: '冲突', contested: '已争议', supersession_candidate: '待确认替代', superseded: '已被替代', claim_review: '声明待核验', scan_error: '扫描失败', duplicate: '重复候选' }
+  return [...keys].map((key) => ({ key, label: labels[key] || key }))
+})
 const categoryTotal = computed(() => categories.value.reduce((sum, item) => sum + item.value, 0))
 const categoryGradient = computed(() => {
   const colors = ['#2c6e91', '#d48b4a', '#879b5a', '#8b6d9b', '#4f8f88', '#d26761', '#b7a276']
@@ -80,11 +91,20 @@ function formatBytes(bytes) {
 function statusType(status) {
   return { active: 'success', historical: 'info', superseded: 'warning', retracted: 'danger', verified: 'success', contested: 'danger', unverified: 'warning', pending_review: 'warning' }[status] || 'info'
 }
-function labelType(label) { return label === 'conflict' || label === 'contested' ? 'danger' : label === 'pending_review' ? 'warning' : 'info' }
+function labelType(label) { return ['冲突', '已争议', '扫描失败'].includes(label) ? 'danger' : ['待人工审批', '声明待核验', '待确认替代'].includes(label) ? 'warning' : 'info' }
+function displayStatus(status) { return { active: '活跃', missing: '缺失', deleted: '已软删除', historical: '历史', superseded: '已被替代', retracted: '已撤回', verified: '已核验', contested: '已争议', unverified: '未核验' }[status] || status }
 function editDocument(record) {
   documentDialogTitle.value = '编辑原始文档'
   Object.assign(documentForm, { doc_id: record.doc_id, relative_path: record.relative_path, content: '', metadata: record.metadata || {} })
-  api(`/api/documents/${record.doc_id}`).then((item) => { documentForm.content = item.content; documentDialog.value = true }).catch((err) => { ElMessage.error(err.message) })
+  api(`/api/documents/${record.doc_id}`).then((item) => {
+    const metadata = { ...(item.metadata || {}) }
+    if (metadata.maintenance_label_keys) metadata.maintenance_labels = metadata.maintenance_label_keys
+    delete metadata.maintenance_label_keys
+    delete metadata.maintenance_labels_display
+    delete metadata.maintenance_status_display
+    Object.assign(documentForm, { content: item.content, metadata })
+    documentDialog.value = true
+  }).catch((err) => { ElMessage.error(err.message) })
 }
 function createDocument() {
   documentDialogTitle.value = '新增原始文档'
@@ -101,7 +121,7 @@ async function saveDocument() {
 }
 async function deleteDocument(record) {
   try {
-    await ElMessageBox.confirm(`确定删除“${record.name}”？本地原文件会被删除。`, '删除文档', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' })
+    await ElMessageBox.confirm(`确定软删除“${record.name}”？原文件和版本会保留 30 天。`, '删除文档', { type: 'warning', confirmButtonText: '软删除', cancelButtonText: '取消' })
     await api(`/api/documents/${record.doc_id}`, { method: 'DELETE' }); ElMessage.success('文档已删除'); await refreshAll()
   } catch (err) { if (err !== 'cancel') ElMessage.error(err.message || '删除失败') }
 }
@@ -112,15 +132,45 @@ async function decideReview(item, decision) {
     ElMessage.success(decision === 'confirm' ? '已确认关系' : '已驳回任务'); reviewDrawer.value = false; await refreshAll()
   } catch (err) { ElMessage.error(err.message) }
 }
-async function runProcess() {
+async function runProcess(fullScan = false) {
+  if (fullScan) {
+    try { await ElMessageBox.confirm('全量扫描会逐篇调用维护 Agent，可能需要较长时间。确定继续吗？', '全量维护扫描', { type: 'warning', confirmButtonText: '开始扫描', cancelButtonText: '取消' }) }
+    catch { return }
+  }
   processRunning.value = true
-  try { lastProcess.value = await api('/api/process', { method: 'POST' }); ElMessage.success('维护扫描完成'); await refreshAll() }
+  try {
+    lastProcess.value = await api(`/api/process?full_scan=${fullScan}`, { method: 'POST' })
+    ElMessage.success(fullScan ? `全量扫描已加入后台（${lastProcess.value.queued || 0} 篇）` : '增量维护扫描完成')
+    await refreshAll()
+  }
   catch (err) { ElMessage.error(err.message) }
   finally { processRunning.value = false }
 }
-function applyDocumentFilters() { documentFilters.page = 1; loadDocuments() }
-function applyClaimFilters() { claimFilters.page = 1; loadClaims() }
+function applyDocumentFilters() { Object.assign(documentFilters, documentDraft, { page: 1 }); loadDocuments() }
+function applyClaimFilters() { Object.assign(claimFilters, claimDraft, { page: 1 }); loadClaims() }
 function goToReviews() { activeView.value = 'reviews'; loadReviews() }
+async function showVersions(record) {
+  try { versionDocument.value = record; versionRows.value = (await api(`/api/documents/${record.doc_id}/versions`)).items; versionDialog.value = true }
+  catch (err) { ElMessage.error(err.message) }
+}
+async function rollbackVersion(version) {
+  try {
+    await ElMessageBox.confirm(`将当前文档回滚到 v${version.version}，系统会创建一个新的版本快照。`, '版本回滚', { type: 'warning', confirmButtonText: '确认回滚', cancelButtonText: '取消' })
+    await api(`/api/documents/${versionDocument.value.doc_id}/rollback`, { method: 'POST', body: JSON.stringify({ version: version.version }) })
+    ElMessage.success('已创建回滚版本'); versionDialog.value = false; await refreshAll()
+  } catch (err) { if (err !== 'cancel') ElMessage.error(err.message || '回滚失败') }
+}
+async function restoreDocument(record) {
+  try { await api(`/api/documents/${record.doc_id}/restore`, { method: 'POST' }); ElMessage.success('文档已恢复'); await refreshAll() }
+  catch (err) { ElMessage.error(err.message) }
+}
+async function purgeDeleted() {
+  try {
+    await ElMessageBox.confirm('只会物理删除软删除超过 30 天的文档，操作不可恢复。', '清理过期文档', { type: 'warning', confirmButtonText: '清理', cancelButtonText: '取消' })
+    const result = await api('/api/maintenance/purge', { method: 'POST' })
+    ElMessage.success(`已清理 ${result.purged} 篇过期文档`); await refreshAll()
+  } catch (err) { if (err !== 'cancel') ElMessage.error(err.message || '清理失败') }
+}
 onMounted(refreshAll)
 </script>
 
@@ -136,7 +186,7 @@ onMounted(refreshAll)
     </aside>
 
     <main class="main-stage">
-      <header class="topbar"><div><div class="eyebrow">SCREEN / KNOWLEDGE OPS</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }}</p></div><div class="top-actions"><el-button circle text @click="refreshAll" title="刷新"><el-icon><Refresh /></el-icon></el-button><el-button type="primary" :loading="processRunning" @click="runProcess"><el-icon><VideoPlay /></el-icon>运行维护扫描</el-button></div></header>
+      <header class="topbar"><div><div class="eyebrow">SCREEN / KNOWLEDGE OPS</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台全量扫描中</el-tag></p></div><div class="top-actions"><el-button circle text @click="refreshAll" title="刷新"><el-icon><Refresh /></el-icon></el-button><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></div></header>
       <el-alert v-if="error" :title="error" type="error" show-icon closable @close="error = ''" class="page-alert" />
 
       <section v-if="activeView === 'dashboard'" class="view-content dashboard-view">
@@ -153,14 +203,15 @@ onMounted(refreshAll)
         <section class="content-panel activity-panel"><div class="panel-heading"><div><h2>本次扫描</h2><p>文件系统与维护台账的最新同步结果</p></div><el-tag type="success" effect="plain">已连接</el-tag></div><div class="scan-grid"><div><span>新增</span><strong>{{ dashboard.reconcile?.added || 0 }}</strong></div><div><span>修改</span><strong>{{ dashboard.reconcile?.modified || 0 }}</strong></div><div><span>未变化</span><strong>{{ dashboard.reconcile?.unchanged || 0 }}</strong></div><div><span>缺失</span><strong>{{ dashboard.reconcile?.missing || 0 }}</strong></div></div></section>
       </section>
 
-      <section v-else-if="activeView === 'documents'" class="view-content"><div class="toolbar"><div class="filter-group"><el-input v-model="documentFilters.search" clearable placeholder="搜索文件名、路径或 ID" @keyup.enter="applyDocumentFilters"><template #prefix><el-icon><Search /></el-icon></template></el-input><el-select v-model="documentFilters.lifecycle" clearable placeholder="生命周期" @change="applyDocumentFilters"><el-option label="活跃" value="active" /><el-option label="缺失" value="missing" /><el-option label="已删除" value="deleted" /></el-select><el-select v-model="documentFilters.label" clearable placeholder="维护标签" @change="applyDocumentFilters"><el-option label="待人工审批" value="pending_review" /><el-option label="冲突" value="conflict" /><el-option label="已争议" value="contested" /></el-select></div><el-button type="primary" @click="createDocument"><el-icon><Plus /></el-icon>新增文档</el-button></div><div class="table-panel"><el-table :data="documents.items" row-key="doc_id" empty-text="没有匹配的原始文档"><el-table-column label="文档" min-width="350"><template #default="{ row }"><div class="doc-cell"><div class="file-icon"><el-icon><Document /></el-icon></div><div><b>{{ row.name }}</b><small>{{ row.relative_path }} · v{{ row.version }}</small></div></div></template></el-table-column><el-table-column label="分类" width="150"><template #default="{ row }"><el-tag effect="plain" size="small">{{ row.category }}</el-tag></template></el-table-column><el-table-column label="维护标签" min-width="190"><template #default="{ row }"><div class="tag-stack"><el-tag v-for="label in (row.metadata.maintenance_labels || [])" :key="label" :type="labelType(label)" size="small" effect="light">{{ label }}</el-tag><span v-if="!(row.metadata.maintenance_labels || []).length" class="muted">未处理</span></div></template></el-table-column><el-table-column label="状态" width="100"><template #default="{ row }"><el-tag :type="statusType(row.lifecycle)" size="small">{{ row.lifecycle }}</el-tag></template></el-table-column><el-table-column label="大小" width="100"><template #default="{ row }">{{ formatBytes(row.size_bytes) }}</template></el-table-column><el-table-column label="操作" width="150" fixed="right"><template #default="{ row }"><el-button text type="primary" @click="editDocument(row)">编辑</el-button><el-button text type="danger" @click="deleteDocument(row)">删除</el-button></template></el-table-column></el-table><div class="table-footer"><span>共 {{ documents.total }} 篇</span><el-pagination v-model:current-page="documentFilters.page" :page-size="documentFilters.page_size" :total="documents.total" layout="prev, pager, next" @current-change="loadDocuments" /></div></div></section>
+      <section v-else-if="activeView === 'documents'" class="view-content"><div class="toolbar"><div class="filter-group"><el-input v-model="documentDraft.search" clearable placeholder="搜索文件名、路径或 ID"><template #prefix><el-icon><Search /></el-icon></template></el-input><el-select v-model="documentDraft.lifecycle" clearable placeholder="生命周期"><el-option label="活跃" value="active" /><el-option label="缺失" value="missing" /><el-option label="已软删除" value="deleted" /></el-select><el-select v-model="documentDraft.label" clearable placeholder="维护标签"><el-option v-for="item in labelOptions" :key="item.key" :label="item.label" :value="item.key" /></el-select><el-select v-model="documentDraft.category" clearable placeholder="文档分类"><el-option v-for="item in categories" :key="item.name" :label="item.name" :value="item.name" /></el-select><el-button type="primary" @click="applyDocumentFilters"><el-icon><Search /></el-icon>搜索</el-button></div><div class="toolbar-actions"><el-button plain @click="purgeDeleted"><el-icon><Delete /></el-icon>清理过期软删除</el-button><el-button type="primary" @click="createDocument"><el-icon><Plus /></el-icon>新增文档</el-button></div></div><div class="table-panel"><el-table :data="documents.items" row-key="doc_id" empty-text="没有匹配的原始文档"><el-table-column label="文档" min-width="350"><template #default="{ row }"><div class="doc-cell"><div class="file-icon"><el-icon><Document /></el-icon></div><div><b>{{ row.name }}</b><small>{{ row.relative_path }} · v{{ row.version }}</small></div></div></template></el-table-column><el-table-column label="分类" width="150"><template #default="{ row }"><el-tag effect="plain" size="small">{{ row.category }}</el-tag></template></el-table-column><el-table-column label="维护标签" min-width="190"><template #default="{ row }"><div class="tag-stack"><el-tag v-for="label in (row.metadata.maintenance_labels || [])" :key="label" :type="labelType(label)" size="small" effect="light">{{ label }}</el-tag><span v-if="!(row.metadata.maintenance_labels || []).length" class="muted">未扫描</span></div></template></el-table-column><el-table-column label="状态" width="100"><template #default="{ row }"><el-tag :type="statusType(row.lifecycle)" size="small">{{ displayStatus(row.lifecycle) }}</el-tag></template></el-table-column><el-table-column label="大小" width="100"><template #default="{ row }">{{ formatBytes(row.size_bytes) }}</template></el-table-column><el-table-column label="操作" width="220" fixed="right"><template #default="{ row }"><el-button text type="primary" @click="showVersions(row)">版本</el-button><el-button text type="primary" @click="editDocument(row)">编辑</el-button><el-button v-if="row.lifecycle === 'deleted'" text type="success" @click="restoreDocument(row)">恢复</el-button><el-button v-else text type="danger" @click="deleteDocument(row)">删除</el-button></template></el-table-column></el-table><div class="table-footer"><span>共 {{ documents.total }} 篇</span><el-pagination v-model:current-page="documentFilters.page" :page-size="documentFilters.page_size" :total="documents.total" layout="prev, pager, next" @current-change="loadDocuments" /></div></div></section>
 
-      <section v-else-if="activeView === 'claims'" class="view-content"><div class="toolbar"><div class="filter-group"><el-input v-model="claimFilters.search" clearable placeholder="搜索主体、关系、结论或原文" @keyup.enter="applyClaimFilters"><template #prefix><el-icon><Search /></el-icon></template></el-input><el-select v-model="claimFilters.verification_status" clearable placeholder="核验状态" @change="applyClaimFilters"><el-option label="已核验" value="verified" /><el-option label="未核验" value="unverified" /><el-option label="存在争议" value="contested" /></el-select><el-select v-model="claimFilters.lifecycle_status" clearable placeholder="生命周期" @change="applyClaimFilters"><el-option label="当前有效" value="active" /><el-option label="历史" value="historical" /><el-option label="已替代" value="superseded" /><el-option label="已撤回" value="retracted" /></el-select></div><el-button text @click="loadClaims"><el-icon><Refresh /></el-icon>刷新台账</el-button></div><div class="table-panel"><el-table :data="claims.items" row-key="claim_id" empty-text="还没有抽取声明"><el-table-column label="声明" min-width="430"><template #default="{ row }"><div class="claim-cell"><b>{{ row.subject }} · {{ row.predicate }} · {{ row.object }}</b><p>“{{ row.quote }}”</p></div></template></el-table-column><el-table-column label="适用范围" width="170"><template #default="{ row }"><span>{{ row.market || '未限定' }}</span><small class="block-muted">{{ row.platform || '平台未限定' }}</small></template></el-table-column><el-table-column label="有效期" width="160"><template #default="{ row }"><span>{{ row.valid_from || '—' }}</span><small class="block-muted">至 {{ row.valid_to || '长期' }}</small></template></el-table-column><el-table-column label="状态" width="150"><template #default="{ row }"><el-tag :type="statusType(row.verification_status)" size="small">{{ row.verification_status }}</el-tag><el-tag :type="statusType(row.lifecycle_status)" size="small" effect="plain">{{ row.lifecycle_status }}</el-tag></template></el-table-column><el-table-column label="来源" min-width="180"><template #default="{ row }"><span>{{ row.doc_id }}</span><small class="block-muted">{{ row.version_id }}</small></template></el-table-column></el-table><div class="table-footer"><span>共 {{ claims.total }} 条</span><el-pagination v-model:current-page="claimFilters.page" :page-size="claimFilters.page_size" :total="claims.total" layout="prev, pager, next" @current-change="loadClaims" /></div></div></section>
+      <section v-else-if="activeView === 'claims'" class="view-content"><div class="toolbar"><div class="filter-group"><el-input v-model="claimDraft.search" clearable placeholder="搜索主体、关系、结论或原文"><template #prefix><el-icon><Search /></el-icon></template></el-input><el-select v-model="claimDraft.verification_status" clearable placeholder="核验状态"><el-option label="已核验" value="verified" /><el-option label="未核验" value="unverified" /><el-option label="存在争议" value="contested" /></el-select><el-select v-model="claimDraft.lifecycle_status" clearable placeholder="生命周期"><el-option label="当前有效" value="active" /><el-option label="历史" value="historical" /><el-option label="已替代" value="superseded" /><el-option label="已撤回" value="retracted" /></el-select><el-button type="primary" @click="applyClaimFilters"><el-icon><Search /></el-icon>搜索</el-button></div><el-button text @click="loadClaims"><el-icon><Refresh /></el-icon>刷新台账</el-button></div><div class="table-panel"><el-table :data="claims.items" row-key="claim_id" empty-text="还没有抽取声明"><el-table-column label="声明" min-width="430"><template #default="{ row }"><div class="claim-cell"><b>{{ row.subject }} · {{ row.predicate }} · {{ row.object }}</b><p>“{{ row.quote }}”</p></div></template></el-table-column><el-table-column label="适用范围" width="170"><template #default="{ row }"><span>{{ row.market || '未限定' }}</span><small class="block-muted">{{ row.platform || '平台未限定' }}</small></template></el-table-column><el-table-column label="有效期" width="160"><template #default="{ row }"><span>{{ row.valid_from || '—' }}</span><small class="block-muted">至 {{ row.valid_to || '长期' }}</small></template></el-table-column><el-table-column label="状态" width="150"><template #default="{ row }"><el-tag :type="statusType(row.verification_status)" size="small">{{ displayStatus(row.verification_status) }}</el-tag><el-tag :type="statusType(row.lifecycle_status)" size="small" effect="plain">{{ displayStatus(row.lifecycle_status) }}</el-tag></template></el-table-column><el-table-column label="来源" min-width="180"><template #default="{ row }"><span>{{ row.doc_id }}</span><small class="block-muted">{{ row.version_id }}</small></template></el-table-column></el-table><div class="table-footer"><span>共 {{ claims.total }} 条</span><el-pagination v-model:current-page="claimFilters.page" :page-size="claimFilters.page_size" :total="claims.total" layout="prev, pager, next" @current-change="loadClaims" /></div></div></section>
 
-      <section v-else class="view-content"><div class="toolbar"><div class="filter-group"><el-input v-model="reviewSearch" clearable placeholder="搜索冲突、文档或原文" @keyup.enter="loadReviews"><template #prefix><el-icon><Search /></el-icon></template></el-input><el-button type="primary" plain @click="loadReviews"><el-icon><Refresh /></el-icon>刷新队列</el-button></div><div class="queue-summary"><span>待处理</span><strong>{{ reviews.total }}</strong></div></div><div class="review-layout"><div class="review-list"><div v-for="item in reviews.items" :key="item.task_id" class="review-item" @click="openReview(item)"><div class="review-item-top"><el-tag type="danger" size="small">{{ item.proposed_relation || 'claim_review' }}</el-tag><span>{{ item.created_at }}</span></div><h3>{{ item.new_subject }} · {{ item.new_predicate }}</h3><div class="evidence-pair"><div><small>新声明</small><p>{{ item.new_quote }}</p></div><div v-if="item.old_quote"><small>已有声明</small><p>{{ item.old_quote }}</p></div></div><div class="review-item-foot"><span>{{ item.new_doc_id }}</span><el-button text type="primary">查看并处理 <el-icon><ArrowRight /></el-icon></el-button></div></div><el-empty v-if="!reviews.items.length" description="当前没有待人工审批任务" /></div><aside class="review-aside"><div class="aside-kicker">人工审批工作台</div><h2>先看证据，再改状态</h2><p>每个任务都保留新旧声明的原文引句、来源文档和候选关系。处理结果会同步回文档标签和声明台账。</p><div class="aside-rule"></div><div class="aside-stat"><strong>{{ reviews.total }}</strong><span>待处理任务</span></div><el-button type="primary" plain @click="loadReviews">刷新队列</el-button></aside></div></section>
+      <section v-else class="view-content"><div class="toolbar"><div class="filter-group"><el-input v-model="reviewSearch" clearable placeholder="搜索冲突、文档或原文"><template #prefix><el-icon><Search /></el-icon></template></el-input><el-button type="primary" plain @click="loadReviews"><el-icon><Search /></el-icon>搜索</el-button></div><div class="queue-summary"><span>待处理</span><strong>{{ reviews.total }}</strong></div></div><div class="review-layout"><div class="review-list"><div v-for="item in reviews.items" :key="item.task_id" class="review-item" @click="openReview(item)"><div class="review-item-top"><el-tag type="danger" size="small">{{ item.proposed_relation || '声明待核验' }}</el-tag><span>{{ item.created_at }}</span></div><h3>{{ item.new_subject }} · {{ item.new_predicate }}</h3><div class="evidence-pair"><div><small>新声明</small><p>{{ item.new_quote }}</p></div><div v-if="item.old_quote"><small>已有声明</small><p>{{ item.old_quote }}</p></div></div><div class="review-item-foot"><span>{{ item.new_doc_id }}</span><el-button text type="primary">查看并处理 <el-icon><ArrowRight /></el-icon></el-button></div></div><el-empty v-if="!reviews.items.length" description="当前没有待人工审批任务" /></div><aside class="review-aside"><div class="aside-kicker">人工审批工作台</div><h2>先看证据，再改状态</h2><p>每个任务都保留新旧声明的原文引句、来源文档和候选关系。处理结果会同步回文档标签和声明台账。</p><div class="aside-rule"></div><div class="aside-stat"><strong>{{ reviews.total }}</strong><span>待处理任务</span></div><el-button type="primary" plain @click="loadReviews">刷新队列</el-button></aside></div></section>
     </main>
 
     <el-dialog v-model="documentDialog" :title="documentDialogTitle" width="720px" destroy-on-close><el-form ref="documentFormRef" label-position="top"><el-form-item label="相对路径" required><el-input v-model="documentForm.relative_path" :disabled="Boolean(documentForm.doc_id)" placeholder="例如：行业新闻_文章标题.md" /></el-form-item><el-form-item label="正文" required><el-input v-model="documentForm.content" type="textarea" :rows="16" placeholder="粘贴或输入 Markdown 原文" /></el-form-item></el-form><template #footer><el-button @click="documentDialog = false">取消</el-button><el-button type="primary" @click="saveDocument">保存文档</el-button></template></el-dialog>
+    <el-dialog v-model="versionDialog" :title="`${versionDocument?.name || ''} · 版本历史`" width="680px"><el-table :data="versionRows" empty-text="没有版本记录"><el-table-column prop="version" label="版本" width="90"><template #default="{ row }"><el-tag :type="row.version === versionDocument?.version ? 'success' : 'info'">v{{ row.version }}{{ row.version === versionDocument?.version ? ' 当前' : '' }}</el-tag></template></el-table-column><el-table-column prop="created_at" label="创建时间" min-width="190" /><el-table-column prop="size_bytes" label="正文大小" width="110" /><el-table-column label="操作" width="110"><template #default="{ row }"><el-button text type="primary" :disabled="row.version === versionDocument?.version" @click="rollbackVersion(row)">回滚</el-button></template></el-table-column></el-table></el-dialog>
     <el-drawer v-model="reviewDrawer" title="人工审批" size="560px"><template v-if="selectedReview"><div class="drawer-kicker">{{ selectedReview.proposed_relation || 'claim_review' }} · 置信度 {{ Math.round((selectedReview.confidence || 0) * 100) }}%</div><h2>{{ selectedReview.new_subject }} · {{ selectedReview.new_predicate }}</h2><div class="drawer-section"><label>新声明</label><blockquote>{{ selectedReview.new_quote }}</blockquote><p class="source-line">{{ selectedReview.new_doc_id }} · {{ selectedReview.new_authority_level || '未标注来源级别' }}</p></div><div v-if="selectedReview.old_quote" class="drawer-section"><label>已有声明</label><blockquote>{{ selectedReview.old_quote }}</blockquote><p class="source-line">{{ selectedReview.old_doc_id }} · {{ selectedReview.old_authority_level || '未标注来源级别' }}</p></div><div class="drawer-section"><label>模型判断</label><p>{{ selectedReview.reason || '模型没有提供说明' }}</p></div><div class="drawer-actions"><el-button type="danger" @click="decideReview(selectedReview, 'confirm')">确认关系</el-button><el-button @click="decideReview(selectedReview, 'dismiss')">暂不认定</el-button></div></template></el-drawer>
   </div>
 </template>
