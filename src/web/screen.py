@@ -135,7 +135,7 @@ class ScreenContext:
     def reconcile(self, *, force: bool = False) -> Any:
         with self._reconcile_lock:
             now = time.monotonic()
-            if not force and self._last_reconcile is not None and now - self._last_reconcile_at < 3:
+            if not force and self._last_reconcile is not None and now - self._last_reconcile_at < 30:
                 return self._last_reconcile
             self._last_reconcile = self.catalog.reconcile()
             self._last_reconcile_at = now
