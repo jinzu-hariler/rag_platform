@@ -62,6 +62,30 @@ rag-agent --root /home/kali/app/original_knowledge claims extract doc_<id>
 rag-agent --root /home/kali/app/original_knowledge claims list --doc-id doc_<id>
 ```
 
+## 直观验收：新增文章 X
+
+现在可以直接运行 `process` 验收“本地新增文件 → 维护判断 → 火山操作边界”。当前默认是计划模式，不发送网络请求，但输出会明确给出后续的 `add_doc_v2` 或 `delete_doc` 操作、文档标签和审核任务。
+
+```bash
+rag-agent --root /home/kali/app/original_knowledge \
+  --db "$RAG_DATABASE_URL" process
+```
+
+在 `original_knowledge` 新增一篇文章 X 后再次运行：
+
+- 没有相似冲突时，文档会标为 `new`，`maintenance_gate` 为 `ready`，并输出 `action=add_or_replace`、`operation=add_doc_v2`、`doc_id`、Markdown 类型和待上传的 TOS URI。这证明流程已经到达火山知识库边界。
+- 发现同范围矛盾时，文档仍会输出 `add_or_replace` 计划，同时标为 `conflict`、`pending_review`，并在 `pending_reviews` 中展示新旧声明、原文引句和 `proposed_relation=contradicts`。这证明文章没有被静默丢弃，后续可按标签筛选人工审批。
+- 发现可能替代但无法自动确认时，标签为 `supersession_candidate`、`pending_review`，不会自动下线旧文章。
+
+处理后可以直接筛选需要人工审批的文档：
+
+```bash
+rag-agent --root /home/kali/app/original_knowledge \
+  --db "$RAG_DATABASE_URL" list --label pending_review
+```
+
+输出中的 `knowledge_base_request_sent=false` 是当前权限未开通时的诚实状态；模型 API 仍可能已经被调用。拿到对象存储参数和火山权限后，只需替换知识库网关，前面的扫描、抽取、冲突判断和标签逻辑不变。
+
 先小批量验收多篇文章（每篇可能产生模型 API 调用）：
 
 ```bash

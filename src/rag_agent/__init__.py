@@ -18,9 +18,12 @@ from .maintenance import (
 from .models import DocumentRecord, ReconcileReport
 from .volcengine import (
     KnowledgeBaseConfig,
+    KnowledgeBaseOperation,
+    KnowledgeBaseOperationPlanner,
     PlaceholderKnowledgeBaseGateway,
     TosNotConfigured,
 )
+from .workflow import process_changed_documents, refresh_document_labels
 
 __all__ = [
     "DocumentRecord",
@@ -35,6 +38,8 @@ __all__ = [
     "ModelSettings",
     "OpenAICompatibleClient",
     "KnowledgeBaseConfig",
+    "KnowledgeBaseOperation",
+    "KnowledgeBaseOperationPlanner",
     "LocalDocumentCatalog",
     "PlaceholderKnowledgeBaseGateway",
     "ReconcileReport",
@@ -42,4 +47,6 @@ __all__ = [
     "ReviewTask",
     "stable_doc_id",
     "TosNotConfigured",
+    "process_changed_documents",
+    "refresh_document_labels",
 ]

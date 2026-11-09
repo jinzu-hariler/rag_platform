@@ -231,6 +231,17 @@ class MaintenanceStore:
             rows = connection.execute(sql, values).fetchall()
         return [self._claim(row) for row in rows]
 
+    def document_ids_for_claims(self, claim_ids: set[str]) -> set[str]:
+        if not claim_ids:
+            return set()
+        placeholders = ", ".join("?" for _ in claim_ids)
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"SELECT DISTINCT doc_id FROM claims WHERE claim_id IN ({placeholders})",
+                tuple(claim_ids),
+            ).fetchall()
+        return {row["doc_id"] for row in rows}
+
     def pending_reviews(self, *, limit: int = 1000) -> list[ReviewTask]:
         with self._connect() as connection:
             rows = connection.execute(
@@ -749,21 +760,30 @@ class MaintenancePipeline:
                 })
 
         pending_count = 0
+        uncertain_claims: dict[str, str] = {}
         if pairs:
             results: list[dict[str, Any]] = []
             for start in range(0, len(pairs), 20):
                 results.extend(self.agent.classify_relations(pairs[start:start + 20]))
             pair_by_id = {pair["pair_id"]: pair for pair in pairs}
+            classified_pair_ids: set[str] = set()
             for result in results:
                 pair = pair_by_id.get(result.get("pair_id"))
                 relation = result.get("relation")
                 confidence = result.get("confidence", 0)
-                if pair is None or relation not in RELATIONS or relation == "none":
+                if pair is None:
                     continue
+                new_id = pair["new"]["claim_id"]
                 if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+                    uncertain_claims[new_id] = "关系分类置信度无效，需要人工确认"
+                    continue
+                if relation not in RELATIONS:
+                    uncertain_claims[new_id] = "关系分类没有得到确定结论"
+                    continue
+                classified_pair_ids.add(pair["pair_id"])
+                if relation == "none":
                     continue
                 reason = str(result.get("reason") or "")
-                new_id = pair["new"]["claim_id"]
                 old_id = pair["existing"]["claim_id"]
                 effective_at = _normalize_date(result.get("effective_at"), "effective_at")
                 explicit = result.get("explicit_supersession") is True
@@ -781,23 +801,35 @@ class MaintenancePipeline:
                             "UPDATE claims SET valid_from = COALESCE(valid_from, ?), verification_status = 'verified' WHERE claim_id = ?",
                             (effective_at, new_id),
                         )
-                elif relation in {"contradicts", "supersedes"} and confidence >= REVIEW_THRESHOLD:
+                elif relation in {"contradicts", "supersedes"}:
                     self.store._create_review(
                         task_type="relation", claim_id=new_id, other_claim_id=old_id,
                         proposed_relation=relation, effective_at=effective_at,
-                        confidence=float(confidence), reason=reason,
+                        confidence=float(confidence),
+                        reason=reason or "关系需要人工确认",
                     )
                     pending_count += 1
                 elif relation in {"duplicate", "supports", "qualifies"} and confidence >= AUTO_RELATION_THRESHOLD:
                     self.store.add_relation(new_id, old_id, relation, float(confidence), reason)
+                else:
+                    uncertain_claims[new_id] = "关系分类置信度不足，需要人工确认"
+
+            for pair in pairs:
+                if pair["pair_id"] not in classified_pair_ids:
+                    uncertain_claims.setdefault(
+                        pair["new"]["claim_id"], "关系分类没有返回有效结果，需要人工确认"
+                    )
 
         for claim in new_claims:
+            review_reason = uncertain_claims.get(claim.claim_id)
             if claim.extraction_confidence < REVIEW_THRESHOLD:
+                review_reason = review_reason or "extraction confidence is below the review threshold"
+            if review_reason:
                 self.store._create_review(
                     task_type="claim", claim_id=claim.claim_id, other_claim_id=None,
                     proposed_relation=None, effective_at=None,
                     confidence=claim.extraction_confidence,
-                    reason="extraction confidence is below the review threshold",
+                    reason=review_reason,
                 )
                 pending_count += 1
         self.store.mark_extracted(version_id, len(new_claims), extracted_at)

@@ -11,6 +11,8 @@ from .catalog import DocumentNotFoundError, LocalDocumentCatalog
 from .llm import ModelConfigurationError, ModelRequestError, OpenAICompatibleClient, load_env_file
 from .maintenance import MaintenancePipeline, MaintenanceStore, ranked_claim_json
 from .migration import migrate_sqlite
+from .volcengine import KnowledgeBaseConfig, KnowledgeBaseOperationPlanner
+from .workflow import process_changed_documents, refresh_document_labels
 
 
 def _catalog(args: argparse.Namespace) -> LocalDocumentCatalog:
@@ -33,6 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     listing = commands.add_parser("list", help="list catalog entries")
     listing.add_argument("--lifecycle", choices=("active", "missing", "deleted"))
+    listing.add_argument("--label", help="filter persisted maintenance labels")
     listing.set_defaults(handler=_list)
 
     get = commands.add_parser("get", help="show one document")
@@ -110,6 +113,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     acceptance = commands.add_parser("acceptance-demo", help="run deterministic maintenance acceptance scenarios")
     acceptance.set_defaults(handler=_acceptance_demo)
+
+    process = commands.add_parser(
+        "process", aliases=("ingest", "sync"),
+        help="scan changed documents, maintain claims, and plan knowledge-base operations",
+    )
+    process.add_argument("--kb-project", default=None)
+    process.add_argument("--kb-collection", default=None)
+    process.add_argument("--tos-bucket", default=None)
+    process.add_argument("--tos-prefix", default=None)
+    process.set_defaults(handler=_process)
     return parser
 
 
@@ -125,7 +138,7 @@ def _scan(args: argparse.Namespace) -> int:
 
 
 def _list(args: argparse.Namespace) -> int:
-    for record in _catalog(args).list(lifecycle=args.lifecycle):
+    for record in _catalog(args).list(lifecycle=args.lifecycle, label=args.label):
         print(_record_json(record))
     return 0
 
@@ -153,7 +166,13 @@ def _update(args: argparse.Namespace) -> int:
 
 
 def _delete(args: argparse.Namespace) -> int:
-    print(_record_json(_catalog(args).delete(args.doc_id, remove_file=not args.keep_file)))
+    catalog = _catalog(args)
+    deleted = catalog.delete(args.doc_id, remove_file=not args.keep_file)
+    operation = KnowledgeBaseOperationPlanner().plan_delete(deleted)
+    print(json.dumps({
+        "local_document": deleted.__dict__,
+        "knowledge_base_operation": operation.as_dict(),
+    }, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -239,8 +258,13 @@ def _review_enqueue(args: argparse.Namespace) -> int:
 
 
 def _review_decide(args: argparse.Namespace) -> int:
-    store = _maintenance_store(args)
+    catalog = _catalog(args)
+    store = MaintenanceStore(catalog.database)
     task = store.decide_review(args.task_id, args.decision)
+    claim_ids = {task.claim_id}
+    if task.other_claim_id:
+        claim_ids.add(task.other_claim_id)
+    refresh_document_labels(catalog, store, store.document_ids_for_claims(claim_ids))
     print(json.dumps(task.__dict__, ensure_ascii=False, indent=2))
     return 0
 
@@ -265,6 +289,29 @@ def _acceptance_demo(args: argparse.Namespace) -> int:
     root, results = run_acceptance(args.db)
     print(format_report(root, results))
     return 0 if all(result.passed for result in results) else 1
+
+
+def _process(args: argparse.Namespace) -> int:
+    catalog = _catalog(args)
+    store = MaintenanceStore(catalog.database)
+    agent = OpenAICompatibleClient.from_environment(args.env_file)
+    defaults = KnowledgeBaseConfig()
+    config = KnowledgeBaseConfig(
+        project=args.kb_project or defaults.project,
+        collection=args.kb_collection or defaults.collection,
+        endpoint=defaults.endpoint,
+        tos_bucket=args.tos_bucket or defaults.tos_bucket,
+        tos_prefix=args.tos_prefix or defaults.tos_prefix,
+        api_key_env=defaults.api_key_env,
+    )
+    report = process_changed_documents(
+        catalog,
+        store,
+        agent,
+        KnowledgeBaseOperationPlanner(config),
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
 
 
 def main() -> int:

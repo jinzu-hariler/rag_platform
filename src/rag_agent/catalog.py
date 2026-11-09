@@ -294,7 +294,7 @@ class LocalDocumentCatalog:
             raise DocumentNotFoundError(doc_id)
         return self._record(row)
 
-    def list(self, *, lifecycle: str | None = None) -> list[DocumentRecord]:
+    def list(self, *, lifecycle: str | None = None, label: str | None = None) -> list[DocumentRecord]:
         query = "SELECT * FROM documents"
         params: tuple[str, ...] = ()
         if lifecycle is not None:
@@ -305,7 +305,13 @@ class LocalDocumentCatalog:
         query += " ORDER BY relative_path"
         with self._connect() as connection:
             rows = connection.execute(query, params).fetchall()
-        return [self._record(row) for row in rows]
+        records = [self._record(row) for row in rows]
+        if label is not None:
+            records = [
+                record for record in records
+                if label in record.metadata.get("maintenance_labels", [])
+            ]
+        return records
 
     def read(self, doc_id: str) -> str:
         record = self.get(doc_id)
