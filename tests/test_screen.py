@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+import web.screen as screen_module
 from web.screen import create_app
 
 
@@ -57,3 +58,89 @@ def test_screen_only_returns_curated_claim_and_review_fields(tmp_path: Path) -> 
     reviews = client.get("/api/reviews")
     assert reviews.status_code == 200
     assert reviews.json() == {"items": [], "total": 0}
+
+
+def test_listing_and_dashboard_do_not_reconcile_the_filesystem(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    context = app.state.context
+
+    def fail_if_reconciled() -> None:
+        raise AssertionError("GET requests must not hash the source tree")
+
+    context.catalog.reconcile = fail_if_reconciled
+    client = TestClient(app)
+
+    assert client.get("/api/documents?page=2&page_size=12").status_code == 200
+    assert client.get("/api/dashboard").status_code == 200
+
+
+def test_unscanned_documents_show_explicit_label(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    client = TestClient(app)
+    client.post("/api/documents", json={
+        "relative_path": "new.md",
+        "content": "一篇尚未扫描的文档。",
+    })
+
+    response = client.get("/api/documents").json()
+    assert response["items"][0]["metadata"]["maintenance_labels"] == ["未扫描"]
+
+
+def test_health_does_not_expose_database_credentials(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    app.state.context.db = "postgresql://postgres:secret-password@db.example/postgres"
+    app.state.context.cache.url = "redis://:secret-redis-password@cache.example/0"
+
+    payload = TestClient(app).get("/api/health").json()
+
+    assert payload["database"] == "sqlite"
+    assert "secret-password" not in str(payload)
+    assert "secret-redis-password" not in str(payload)
+
+
+def test_counting_full_scan_candidates_does_not_relabel_documents(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    client = TestClient(app)
+    client.post("/api/documents", json={
+        "relative_path": "new.md",
+        "content": "一篇等待扫描的文档。",
+    })
+    context = app.state.context
+
+    result = context.count_active_documents()
+    record = context.catalog.list()[0]
+
+    assert result == 1
+    assert record.metadata["maintenance_status"] == "unscanned"
+    assert "maintenance_scanned_at" not in record.metadata
+    assert record.metadata["maintenance_labels"] == ["unscanned"]
+
+
+def test_full_scan_checks_model_before_processing_documents(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    client = TestClient(app)
+    client.post("/api/documents", json={
+        "relative_path": "new.md",
+        "content": "一篇尚未扫描的文档。",
+    })
+
+    class UnavailableModel:
+        def test_connection(self) -> None:
+            raise RuntimeError("model endpoint returned HTTP 403: error code: 1010")
+
+    monkeypatch.setattr(
+        screen_module.OpenAICompatibleClient,
+        "from_environment",
+        classmethod(lambda cls, env_file: UnavailableModel()),
+    )
+
+    response = client.post("/api/process?full_scan=true")
+    record = app.state.context.catalog.list()[0]
+
+    assert response.status_code == 400
+    assert "error code: 1010" in response.json()["detail"]
+    assert app.state.context.scan_running is False
+    assert record.metadata["maintenance_status"] == "unscanned"

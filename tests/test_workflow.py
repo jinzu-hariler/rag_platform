@@ -43,6 +43,14 @@ class UncertainWorkflowAgent(WorkflowAgent):
         } for pair in pairs]
 
 
+class FailedWorkflowAgent:
+    def extract_claims(self, chunk: str, metadata: dict[str, object]) -> list[dict[str, object]]:
+        raise RuntimeError("model endpoint returned HTTP 403: error code: 1010")
+
+    def classify_relations(self, pairs: list[dict[str, object]]) -> list[dict[str, object]]:
+        return []
+
+
 def _run(root: Path, db: Path) -> tuple[LocalDocumentCatalog, MaintenanceStore, KnowledgeBaseOperationPlanner]:
     catalog = LocalDocumentCatalog(root, db)
     store = MaintenanceStore(catalog.database)
@@ -133,3 +141,17 @@ def test_full_scan_processes_unchanged_documents_and_marks_normal(tmp_path: Path
     assert report["mode"] == "full_scan"
     assert report["reconcile"]["processed"] == 2
     assert all(item["labels"] == ["normal"] for item in report["documents"])
+
+
+def test_failed_scan_is_not_labeled_as_normal_or_pending_approval(tmp_path: Path) -> None:
+    catalog, store, planner = _run(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    (catalog.root / "new.md").write_text("待扫描的来源文档。", encoding="utf-8")
+
+    report = process_changed_documents(catalog, store, FailedWorkflowAgent(), planner)
+
+    item = report["documents"][0]
+    record = catalog.get(item["doc_id"])
+    assert item["labels"] == ["scan_error"]
+    assert item["maintenance_gate"] == "blocked"
+    assert record.metadata["maintenance_status"] == "scan_error"
+    assert record.metadata["maintenance_error"].endswith("error code: 1010")

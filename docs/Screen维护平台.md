@@ -53,6 +53,21 @@ screen-service --root /home/kali/app/original_knowledge --port 9663
 
 ## 使用 GNU Screen 后台运行
 
+项目提供了一键管理脚本：
+
+```bash
+cd /home/kali/app/rag_agent
+./script/screen.sh start
+./script/screen.sh restart
+./script/screen.sh stop
+./script/screen.sh status
+./script/screen.sh logs
+```
+
+脚本会使用固定会话名 `rag-agent-screen`，读取项目 `.env`，并通过健康检查确认服务状态。`logs` 会进入 Screen 会话；按 `Ctrl-A` 再按 `D` 可离开并保持服务运行。脚本只管理维护服务，不会停止 Redis。
+
+文档列表和总览只读取台账，不会在页面请求期间遍历、哈希整个原始文件目录。直接在文件管理器里新增或修改文件后，点击“增量扫描”把变化同步进台账；这样翻页不会被目录扫描拖慢。
+
 `screen -ls` 查看的是 GNU Screen 会话，不会列出普通 Python 进程。要让维护服务出现在 `screen -ls` 中，请使用：
 
 ```bash

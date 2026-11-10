@@ -38,6 +38,8 @@ LABEL_ZH = {
     "claim_review": "声明待核验",
     "duplicate": "重复候选",
     "scan_error": "扫描失败",
+    "unscanned": "未扫描",
+    "queued": "等待扫描",
 }
 
 
@@ -78,13 +80,20 @@ def category_for(name: str) -> str:
 def _document_json(record: Any, *, content: str | None = None) -> dict[str, Any]:
     metadata = dict(record.metadata)
     label_keys = list(metadata.get("maintenance_labels", []))
+    if not label_keys:
+        label_keys = {
+            "normal": ["normal"],
+            "pending_review": ["pending_review"],
+            "queued": ["queued"],
+            "scan_error": ["scan_error"],
+        }.get(metadata.get("maintenance_status"), ["unscanned"])
     metadata["maintenance_label_keys"] = label_keys
     metadata["maintenance_labels"] = [LABEL_ZH.get(label, label) for label in label_keys]
     metadata["maintenance_status_display"] = {
         "normal": "正常",
         "pending_review": "待人工审批",
         "unscanned": "未扫描",
-        "queued": "待后台维护",
+        "queued": "等待扫描",
         "scan_error": "扫描失败",
     }.get(metadata.get("maintenance_status", "unscanned"), metadata.get("maintenance_status", "未扫描"))
     return {
@@ -153,9 +162,7 @@ class ScreenContext:
         self.env_file = env_file
         self.catalog = LocalDocumentCatalog(self.root, self.db)
         self.store = MaintenanceStore(self.catalog.database)
-        self._reconcile_lock = threading.RLock()
-        self._last_reconcile_at = 0.0
-        self._last_reconcile: Any | None = None
+        self.reconcile_summary: dict[str, Any] | None = None
         self.cache = RedisCache(
             os.environ.get("SCREEN_REDIS_URL", DEFAULT_REDIS_URL),
             int(os.environ.get("SCREEN_CACHE_TTL_SECONDS", "30")),
@@ -165,34 +172,23 @@ class ScreenContext:
         self.scan_started_at: str | None = None
         self.scan_result: dict[str, Any] | None = None
 
-    def initialize_labels(self) -> int:
-        """为全库文档建立可见初始状态，避免列表出现空标签。"""
+    def count_active_documents(self) -> int:
+        """Count scan candidates without writing a misleading queued result."""
 
-        count = 0
-        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        for record in self.catalog.list(lifecycle="active"):
-            labels = list(record.metadata.get("maintenance_labels", [])) or ["normal"]
-            self.catalog.update_metadata(record.doc_id, {
-                **record.metadata,
-                "maintenance_labels": labels,
-                "maintenance_status": record.metadata.get("maintenance_status", "queued"),
-                "maintenance_gate": record.metadata.get("maintenance_gate", "ready"),
-                "maintenance_scanned_at": record.metadata.get("maintenance_scanned_at") or now,
-                "maintenance_initial": True,
-            })
-            count += 1
-        return count
+        return len(self.catalog.list(lifecycle="active"))
 
     def queue_full_scan(self) -> dict[str, Any]:
-        queued = self.initialize_labels()
-        if self.scan_running:
-            return {"mode": "full_scan_running", "queued": queued}
-        self.scan_running = True
-        self.scan_started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        agent = OpenAICompatibleClient.from_environment(self.env_file)
+        agent.test_connection()
+        with self.scan_lock:
+            if self.scan_running:
+                return {"mode": "full_scan_running", "queued": 0}
+            queued = self.count_active_documents()
+            self.scan_running = True
+            self.scan_started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
         def run() -> None:
             try:
-                agent = OpenAICompatibleClient.from_environment(self.env_file)
                 config = KnowledgeBaseConfig(
                     project=os.environ.get("VIKING_PROJECT", "FS_RAG"),
                     collection=os.environ.get("VIKING_COLLECTION", "FS_RAG"),
@@ -203,29 +199,25 @@ class ScreenContext:
                     self.catalog, self.store, agent,
                     KnowledgeBaseOperationPlanner(config), force_all=True,
                 )
+                self.reconcile_summary = self.scan_result.get("reconcile")
             except Exception as exc:
                 self.scan_result = {"mode": "full_scan_failed", "error": str(exc)}
+                for record in self.catalog.list(lifecycle="active"):
+                    if record.metadata.get("maintenance_status") != "queued":
+                        continue
+                    self.catalog.update_metadata(record.doc_id, {
+                        **record.metadata,
+                        "maintenance_labels": ["scan_error"],
+                        "maintenance_status": "scan_error",
+                        "maintenance_gate": "blocked",
+                        "maintenance_error": str(exc),
+                    })
             finally:
                 self.scan_running = False
-                self.invalidate_reconcile()
                 self.cache.clear()
 
         threading.Thread(target=run, name="screen-full-scan", daemon=True).start()
         return {"mode": "full_scan_queued", "queued": queued, "started_at": self.scan_started_at}
-
-    def invalidate_reconcile(self) -> None:
-        with self._reconcile_lock:
-            self._last_reconcile_at = 0.0
-
-    def reconcile(self, *, force: bool = False) -> Any:
-        with self._reconcile_lock:
-            now = time.monotonic()
-            if not force and self._last_reconcile is not None and now - self._last_reconcile_at < 30:
-                return self._last_reconcile
-            self._last_reconcile = self.catalog.reconcile()
-            self._last_reconcile_at = now
-            return self._last_reconcile
-
 
 class RedisCache:
     """可选 Redis 缓存；Redis 不可用时自动退回 PostgreSQL。"""
@@ -233,7 +225,7 @@ class RedisCache:
     def __init__(self, url: str, ttl_seconds: int) -> None:
         self.url = url
         self.ttl_seconds = max(1, ttl_seconds)
-        self.prefix = "screen:v1:"
+        self.prefix = "screen:v2:"
         self.client: Any | None = None
         try:
             import redis
@@ -309,9 +301,8 @@ def create_app(
             "ok": True,
             "service": "screen",
             "root": str(ctx().root),
-            "database": str(ctx().db),
+            "database": ctx().catalog.database.dialect,
             "redis_enabled": ctx().cache.enabled,
-            "redis_url": ctx().cache.url,
             "cache_ttl_seconds": ctx().cache.ttl_seconds,
             "scan_running": ctx().scan_running,
         }
@@ -321,7 +312,6 @@ def create_app(
         cached = ctx().cache.get("dashboard")
         if cached is not None:
             return cached
-        reconciliation = ctx().reconcile()
         documents = ctx().catalog.list()
         claims = ctx().store.list_claims(limit=100000)
         pending = ctx().store.pending_reviews(limit=100000)
@@ -347,12 +337,7 @@ def create_app(
             "unverified_claims": claim_status_counts.get("unverified", 0),
             "categories": [{"name": key, "value": value} for key, value in category_counts.most_common()],
             "labels": [{"name": key, "label": LABEL_ZH.get(key, key), "value": value} for key, value in label_counts.most_common()],
-            "reconcile": {
-                "added": len(reconciliation.added),
-                "modified": len(reconciliation.modified),
-                "unchanged": len(reconciliation.unchanged),
-                "missing": len(reconciliation.missing),
-            },
+            "reconcile": ctx().reconcile_summary,
             "scan": {
                 "running": ctx().scan_running,
                 "started_at": ctx().scan_started_at,
@@ -375,7 +360,6 @@ def create_app(
         cached = ctx().cache.get("documents", params)
         if cached is not None:
             return cached
-        ctx().reconcile()
         records = ctx().catalog.list(lifecycle=lifecycle, label=label)
         search_lower = search.strip().casefold()
         if search_lower:
@@ -404,10 +388,13 @@ def create_app(
     @app.post("/api/documents", status_code=201)
     def create_document(payload: DocumentPayload) -> dict[str, Any]:
         try:
-            record = ctx().catalog.create(payload.relative_path, payload.content, metadata=payload.metadata)
+            metadata = dict(payload.metadata)
+            metadata.setdefault("maintenance_labels", ["unscanned"])
+            metadata.setdefault("maintenance_status", "unscanned")
+            metadata.setdefault("maintenance_gate", "blocked")
+            record = ctx().catalog.create(payload.relative_path, payload.content, metadata=metadata)
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        ctx().invalidate_reconcile()
         ctx().cache.clear()
         return _document_json(record, content=payload.content)
 
@@ -433,7 +420,6 @@ def create_app(
             record = ctx().catalog.rollback(doc_id, payload.version)
         except (DocumentNotFoundError, KeyError, FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        ctx().invalidate_reconcile()
         ctx().cache.clear()
         return _document_json(record, content=ctx().catalog.read(record.doc_id))
 
@@ -443,7 +429,6 @@ def create_app(
             record = ctx().catalog.restore(doc_id)
         except (DocumentNotFoundError, FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        ctx().invalidate_reconcile()
         ctx().cache.clear()
         return _document_json(record)
 
@@ -452,7 +437,6 @@ def create_app(
         configured_ttl = int(os.environ.get("SCREEN_SOFT_DELETE_TTL_DAYS", "30"))
         days = ttl_days or configured_ttl
         deleted = ctx().catalog.purge_deleted(days)
-        ctx().invalidate_reconcile()
         ctx().cache.clear()
         return {"purged": deleted, "ttl_days": days}
 
@@ -462,7 +446,6 @@ def create_app(
             record = ctx().catalog.update(doc_id, payload.content, metadata=payload.metadata)
         except (DocumentNotFoundError, ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        ctx().invalidate_reconcile()
         ctx().cache.clear()
         return _document_json(record, content=payload.content)
 
@@ -472,7 +455,6 @@ def create_app(
             record = ctx().catalog.soft_delete(doc_id)
         except (DocumentNotFoundError, OSError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        ctx().invalidate_reconcile()
         ctx().cache.clear()
         return {
             "document": _document_json(record),
@@ -560,7 +542,6 @@ def create_app(
                 result = ctx().queue_full_scan()
                 ctx().cache.clear()
                 return result
-            ctx().invalidate_reconcile()
             agent = OpenAICompatibleClient.from_environment(ctx().env_file)
             config = KnowledgeBaseConfig(
                 project=os.environ.get("VIKING_PROJECT", "FS_RAG"),
@@ -574,6 +555,8 @@ def create_app(
                 agent,
                 KnowledgeBaseOperationPlanner(config),
             )
+            ctx().reconcile_summary = result.get("reconcile")
+            ctx().scan_result = result
             ctx().cache.clear()
             return result
         except (ModelConfigurationError, RuntimeError, ValueError) as exc:

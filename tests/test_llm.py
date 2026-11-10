@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import io
+import json
+import urllib.error
+
 import pytest
 
-from rag_agent.llm import ModelRequestError, OpenAICompatibleClient
+from rag_agent.llm import ModelRequestError, ModelSettings, OpenAICompatibleClient
 
 
 def test_json_object_accepts_fenced_or_prefaced_model_output() -> None:
@@ -13,3 +17,57 @@ def test_json_object_accepts_fenced_or_prefaced_model_output() -> None:
 def test_json_object_rejects_output_without_object() -> None:
     with pytest.raises(ModelRequestError):
         OpenAICompatibleClient._json_object("No structured response")
+
+
+def test_gpt6_uses_completion_token_parameter(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    class Response(io.BytesIO):
+        def __enter__(self) -> "Response":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    def fake_urlopen(request: object, timeout: int) -> Response:
+        captured.update(json.loads(request.data))
+        return Response(b'{"choices":[{"message":{"content":"{\\"ok\\":true}"}}]}')
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    client = OpenAICompatibleClient(ModelSettings(
+        base_url="https://relay.example/v1",
+        api_key="secret-test-key",
+        model="gpt-6-sol",
+    ))
+
+    assert client.complete("system", "user", max_tokens=120) == '{"ok":true}'
+    assert captured["max_completion_tokens"] == 120
+    assert "max_tokens" not in captured
+    assert "temperature" not in captured
+
+
+def test_http_error_includes_provider_detail_without_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    secret = "secret-test-key"
+    error = urllib.error.HTTPError(
+        "https://relay.example/v1/chat/completions",
+        403,
+        "Forbidden",
+        {},
+        io.BytesIO(b'{"error":{"message":"denied secret-test-key"}}'),
+    )
+
+    def fake_urlopen(*args: object, **kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    client = OpenAICompatibleClient(ModelSettings(
+        base_url="https://relay.example/v1",
+        api_key=secret,
+        model="gpt-6-sol",
+    ))
+
+    with pytest.raises(ModelRequestError) as caught:
+        client.complete("system", "user")
+    assert "HTTP 403" in str(caught.value)
+    assert "denied" in str(caught.value)
+    assert secret not in str(caught.value)

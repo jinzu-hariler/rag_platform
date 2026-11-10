@@ -86,16 +86,21 @@ class OpenAICompatibleClient:
         return base + "/v1/chat/completions"
 
     def complete(self, system: str, user: str, *, max_tokens: int = 3000) -> str:
-        body = json.dumps({
+        model = self.settings.model.casefold()
+        request_body: dict[str, Any] = {
             "model": self.settings.model,
-            "temperature": 0,
-            "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-        }).encode("utf-8")
+        }
+        if model.startswith(("gpt-5", "gpt-6")):
+            request_body["max_completion_tokens"] = max_tokens
+        else:
+            request_body["temperature"] = 0
+            request_body["max_tokens"] = max_tokens
+        body = json.dumps(request_body).encode("utf-8")
         request = urllib.request.Request(
             self._endpoint(),
             data=body,
@@ -109,7 +114,8 @@ class OpenAICompatibleClient:
             with urllib.request.urlopen(request, timeout=self.settings.timeout_seconds) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            raise ModelRequestError(f"model endpoint returned HTTP {exc.code}") from None
+            detail = self._http_error_detail(exc)
+            raise ModelRequestError(f"model endpoint returned HTTP {exc.code}: {detail}") from None
         except urllib.error.URLError as exc:
             raise ModelRequestError(f"model endpoint connection failed: {exc.reason}") from None
         except (TimeoutError, json.JSONDecodeError) as exc:
@@ -121,6 +127,30 @@ class OpenAICompatibleClient:
         if not isinstance(content, str):
             raise ModelRequestError("model response content was not text")
         return content.strip()
+
+    def _http_error_detail(self, error: urllib.error.HTTPError) -> str:
+        raw = error.read(2048).decode("utf-8", "replace").strip()
+        if not raw:
+            return "empty error response"
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            detail = re.sub(r"<[^>]*>", " ", raw)
+            detail = re.sub(r"\s+", " ", detail).strip()
+        else:
+            if isinstance(payload, dict):
+                error_value = payload.get("error", payload)
+                if isinstance(error_value, dict):
+                    detail = str(error_value.get("message") or error_value.get("code") or error_value)
+                else:
+                    detail = str(error_value)
+            else:
+                detail = str(payload)
+        if self.settings.api_key:
+            detail = detail.replace(self.settings.api_key, "[REDACTED]")
+        detail = re.sub(r"(?i)bearer\s+[^\s,;]+", "Bearer [REDACTED]", detail)
+        detail = re.sub(r"\s+", " ", detail).strip()
+        return detail[:300] or "unspecified provider error"
 
     @staticmethod
     def _json_object(text: str) -> dict[str, Any]:

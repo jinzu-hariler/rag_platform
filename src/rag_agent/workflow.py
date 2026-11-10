@@ -4,7 +4,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
-from .catalog import LocalDocumentCatalog
+from .catalog import LocalDocumentCatalog, utc_now
 from .maintenance import MaintenancePipeline, MaintenanceStore
 from .volcengine import KnowledgeBaseOperationPlanner
 
@@ -121,6 +121,10 @@ def process_changed_documents(
             if force_all and "error" not in extraction:
                 pipeline.reconcile_document_relations(record.doc_id)
             labels, claim_summaries, pending = _document_labels(store, record.doc_id, change_type)
+            if extraction.get("error"):
+                labels = [label for label in labels if label != "normal"]
+                if "scan_error" not in labels:
+                    labels.append("scan_error")
         except Exception as exc:
             extraction = {
                 "doc_id": record.doc_id,
@@ -129,7 +133,7 @@ def process_changed_documents(
                 "skipped": False,
                 "error": str(exc),
             }
-            labels, claim_summaries, pending = ["scan_error", "pending_review"], [], []
+            labels, claim_summaries, pending = ["scan_error"], [], []
         reasons = []
         if "conflict" in labels:
             reasons.append("发现同范围声明冲突")
@@ -141,20 +145,31 @@ def process_changed_documents(
             reasons.append(f"扫描失败：{extraction.get('error', '未知错误')}")
         if not reasons:
             reasons.append("未发现需要人工审批的关系")
-        maintenance_gate = "pending_review" if pending or "scan_error" in labels else "ready"
+        scan_failed = bool(extraction.get("error"))
+        maintenance_gate = (
+            "blocked" if scan_failed
+            else "pending_review" if pending
+            else "ready"
+        )
         metadata = {
             **record.metadata,
             "maintenance_labels": labels,
             "maintenance_gate": maintenance_gate,
-            "maintenance_status": "pending_review" if pending or "scan_error" in labels else "normal",
-            "maintenance_version": record.version,
-            "maintenance_scanned_at": extraction.get("extracted_at"),
+            "maintenance_status": (
+                "scan_error" if scan_failed
+                else "pending_review" if pending
+                else "normal"
+            ),
+            "maintenance_attempted_version": record.version,
+            "maintenance_attempted_at": extraction.get("extracted_at") or utc_now(),
             "pending_review_count": len(pending),
         }
         if extraction.get("error"):
             metadata["maintenance_error"] = extraction["error"]
         else:
             metadata.pop("maintenance_error", None)
+            metadata["maintenance_version"] = record.version
+            metadata["maintenance_scanned_at"] = extraction.get("extracted_at") or utc_now()
         record = catalog.update_metadata(record.doc_id, metadata)
         operation = planner.plan_add_or_replace(
             record,
@@ -215,12 +230,25 @@ def refresh_document_labels(
         record = catalog.get(doc_id)
         change_type = "full_scan"
         labels, _, pending = _document_labels(store, doc_id, change_type)
+        if record.metadata.get("maintenance_error"):
+            labels = [label for label in labels if label != "normal"]
+            if "scan_error" not in labels:
+                labels.append("scan_error")
         catalog.update_metadata(
             doc_id,
             {
                 **record.metadata,
                 "maintenance_labels": labels,
-                "maintenance_gate": "pending_review" if pending else "ready",
+                "maintenance_gate": (
+                    "blocked" if record.metadata.get("maintenance_error")
+                    else "pending_review" if pending
+                    else "ready"
+                ),
+                "maintenance_status": (
+                    "scan_error" if record.metadata.get("maintenance_error")
+                    else "pending_review" if pending
+                    else "normal"
+                ),
                 "pending_review_count": len(pending),
             },
         )
