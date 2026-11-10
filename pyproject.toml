@@ -16,7 +16,7 @@ dependencies = [
 
 [project.scripts]
 rag-agent = "rag_agent.cli:main"
-screen = "web.screen:main"
+screen-service = "web.screen:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

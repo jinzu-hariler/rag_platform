@@ -45,10 +45,40 @@ PYTHONPATH=src python -m web.screen \
 http://localhost:9663
 ```
 
-安装项目后也可以使用入口命令：
+安装项目后也可以使用项目入口命令：
 
 ```bash
-screen --root /home/kali/app/original_knowledge --port 9663
+screen-service --root /home/kali/app/original_knowledge --port 9663
+```
+
+## 使用 GNU Screen 后台运行
+
+`screen -ls` 查看的是 GNU Screen 会话，不会列出普通 Python 进程。要让维护服务出现在 `screen -ls` 中，请使用：
+
+```bash
+screen -dmS rag-agent-screen /usr/bin/zsh -lc \
+  'cd /home/kali/app/rag_agent && \
+   set -a && source .env && set +a && \
+   exec env PYTHONPATH=src python -m web.screen \
+   --root /home/kali/app/original_knowledge --port 9663'
+```
+
+查看会话：
+
+```bash
+screen -ls
+```
+
+进入服务终端查看日志：
+
+```bash
+screen -r rag-agent-screen
+```
+
+退出会话但保持服务运行：按 `Ctrl-A`，再按 `D`。停止服务：
+
+```bash
+screen -S rag-agent-screen -X quit
 ```
 
 数据库默认读取 `RAG_DATABASE_URL`，未配置时使用 `original_knowledge/.rag-agent-catalog.sqlite3`。服务只会把已约束的台账字段返回给浏览器，不返回 `claim_extractions`、`claim_relations` 等中间表的完整内容。
