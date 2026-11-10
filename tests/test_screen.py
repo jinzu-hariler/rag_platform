@@ -49,6 +49,25 @@ def test_screen_exposes_document_crud_and_dashboard(tmp_path: Path) -> None:
     assert restored.json()["lifecycle"] == "active"
 
 
+def test_cleared_filter_sentinels_are_treated_as_empty(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    client = TestClient(app)
+    client.post("/api/documents", json={
+        "relative_path": "article.md",
+        "content": "正文",
+    })
+
+    listing = client.get("/api/documents", params={
+        "search": "null",
+        "lifecycle": "null",
+        "label": "undefined",
+        "category": "null",
+    })
+
+    assert listing.status_code == 200
+    assert listing.json()["total"] == 1
+
+
 def test_screen_only_returns_curated_claim_and_review_fields(tmp_path: Path) -> None:
     app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
     client = TestClient(app)

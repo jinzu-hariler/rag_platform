@@ -65,11 +65,11 @@ async function api(path, options = {}) {
 
 async function loadDashboard() { dashboard.value = await api('/api/dashboard') }
 async function loadDocuments() {
-  const query = new URLSearchParams(Object.entries(documentFilters).filter(([, value]) => value !== ''))
+  const query = new URLSearchParams(Object.entries(documentFilters).filter(([, value]) => value !== null && value !== undefined && value !== ''))
   documents.value = await api(`/api/documents?${query}`)
 }
 async function loadClaims() {
-  const query = new URLSearchParams(Object.entries(claimFilters).filter(([, value]) => value !== ''))
+  const query = new URLSearchParams(Object.entries(claimFilters).filter(([, value]) => value !== null && value !== undefined && value !== ''))
   claims.value = await api(`/api/claims?${query}`)
 }
 async function loadReviews() {
@@ -146,8 +146,8 @@ async function runProcess(fullScan = false) {
   catch (err) { ElMessage.error(err.message) }
   finally { processRunning.value = false }
 }
-function applyDocumentFilters() { Object.assign(documentFilters, documentDraft, { page: 1 }); loadDocuments() }
-function applyClaimFilters() { Object.assign(claimFilters, claimDraft, { page: 1 }); loadClaims() }
+function applyDocumentFilters() { Object.assign(documentFilters, { search: documentDraft.search || '', lifecycle: documentDraft.lifecycle || '', label: documentDraft.label || '', category: documentDraft.category || '', page: 1 }); loadDocuments() }
+function applyClaimFilters() { Object.assign(claimFilters, { search: claimDraft.search || '', lifecycle_status: claimDraft.lifecycle_status || '', verification_status: claimDraft.verification_status || '', category: claimDraft.category || '', page: 1 }); loadClaims() }
 function goToReviews() { activeView.value = 'reviews'; loadReviews() }
 async function showVersions(record) {
   try { versionDocument.value = record; versionRows.value = (await api(`/api/documents/${record.doc_id}/versions`)).items; versionDialog.value = true }

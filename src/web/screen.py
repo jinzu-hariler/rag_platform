@@ -43,6 +43,14 @@ LABEL_ZH = {
 }
 
 
+def _clean_filter(value: str | None) -> str | None:
+    """Treat browser clearable-control sentinels as an empty filter."""
+
+    if value is None or value.strip().casefold() in {"", "null", "undefined"}:
+        return None
+    return value
+
+
 class DocumentPayload(BaseModel):
     relative_path: str = Field(min_length=1, max_length=500)
     content: str = Field(default="")
@@ -356,6 +364,10 @@ def create_app(
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=20, ge=1, le=100),
     ) -> dict[str, Any]:
+        search = search if search.strip().casefold() not in {"null", "undefined"} else ""
+        lifecycle = _clean_filter(lifecycle)
+        label = _clean_filter(label)
+        category = _clean_filter(category)
         params = {"search": search, "lifecycle": lifecycle, "label": label, "category": category, "page": page, "page_size": page_size}
         cached = ctx().cache.get("documents", params)
         if cached is not None:
@@ -476,6 +488,10 @@ def create_app(
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=20, ge=1, le=100),
     ) -> dict[str, Any]:
+        search = search if search.strip().casefold() not in {"null", "undefined"} else ""
+        lifecycle_status = _clean_filter(lifecycle_status)
+        verification_status = _clean_filter(verification_status)
+        category = _clean_filter(category)
         params = {"search": search, "lifecycle_status": lifecycle_status, "verification_status": verification_status, "category": category, "page": page, "page_size": page_size}
         cached = ctx().cache.get("claims", params)
         if cached is not None:

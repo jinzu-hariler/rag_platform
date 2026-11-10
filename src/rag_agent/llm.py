@@ -47,6 +47,7 @@ class ModelSettings:
     base_url: str
     api_key: str
     model: str
+    wire_api: str = "auto"
     timeout_seconds: int = 90
 
     @classmethod
@@ -64,6 +65,7 @@ class ModelSettings:
             base_url=os.environ["OPENAI_BASE_URL"].rstrip("/"),
             api_key=os.environ["OPENAI_API_KEY"],
             model=os.environ["OPENAI_MODEL"],
+            wire_api=os.environ.get("OPENAI_WIRE_API", "auto").strip().casefold(),
         )
 
 
@@ -79,27 +81,54 @@ class OpenAICompatibleClient:
 
     def _endpoint(self) -> str:
         base = self.settings.base_url
+        if self._wire_api() == "responses":
+            if base.endswith("/responses"):
+                return base
+            if base.endswith("/v1"):
+                return base + "/responses"
+            return base + "/v1/responses"
         if base.endswith("/chat/completions"):
             return base
         if base.endswith("/v1"):
             return base + "/chat/completions"
         return base + "/v1/chat/completions"
 
+    def _wire_api(self) -> str:
+        configured = self.settings.wire_api
+        if configured in {"responses", "chat", "chat_completions", "chat-completions"}:
+            return "responses" if configured == "responses" else "chat_completions"
+        return "responses" if self.settings.model.casefold().startswith(("gpt-5", "gpt-6")) else "chat_completions"
+
+    @staticmethod
+    def _responses_input(system: str, user: str) -> list[dict[str, Any]]:
+        return [
+            {"role": "system", "content": [{"type": "input_text", "text": system}]},
+            {"role": "user", "content": [{"type": "input_text", "text": user}]},
+        ]
+
     def complete(self, system: str, user: str, *, max_tokens: int = 3000) -> str:
         model = self.settings.model.casefold()
-        request_body: dict[str, Any] = {
-            "model": self.settings.model,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-        }
-        if model.startswith(("gpt-5", "gpt-6")):
-            request_body["max_completion_tokens"] = max_tokens
+        if self._wire_api() == "responses":
+            request_body: dict[str, Any] = {
+                "model": self.settings.model,
+                "input": self._responses_input(system, user),
+                "max_output_tokens": max_tokens,
+                "text": {"format": {"type": "json_object"}},
+            }
         else:
-            request_body["temperature"] = 0
-            request_body["max_tokens"] = max_tokens
+            request_body = {
+                "model": self.settings.model,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+            }
+            if model.startswith(("gpt-5", "gpt-6")):
+                request_body["max_completion_tokens"] = max_tokens
+            else:
+                request_body["temperature"] = 0
+                request_body["max_tokens"] = max_tokens
         body = json.dumps(request_body).encode("utf-8")
         request = urllib.request.Request(
             self._endpoint(),
@@ -115,17 +144,29 @@ class OpenAICompatibleClient:
                 payload = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = self._http_error_detail(exc)
-            raise ModelRequestError(f"model endpoint returned HTTP {exc.code}: {detail}") from None
+            raise ModelRequestError(f"model endpoint {self._endpoint()} returned HTTP {exc.code}: {detail}") from None
         except urllib.error.URLError as exc:
             raise ModelRequestError(f"model endpoint connection failed: {exc.reason}") from None
         except (TimeoutError, json.JSONDecodeError) as exc:
             raise ModelRequestError(f"invalid model response: {type(exc).__name__}") from None
-        try:
-            content = payload["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
-            raise ModelRequestError("model response did not contain a chat completion") from None
+        if self._wire_api() == "responses":
+            content = payload.get("output_text")
+            if not isinstance(content, str):
+                output = payload.get("output")
+                if isinstance(output, list):
+                    parts = []
+                    for item in output:
+                        for content_item in item.get("content", []) if isinstance(item, dict) else []:
+                            if isinstance(content_item, dict) and isinstance(content_item.get("text"), str):
+                                parts.append(content_item["text"])
+                    content = "".join(parts)
+        else:
+            try:
+                content = payload["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError):
+                content = None
         if not isinstance(content, str):
-            raise ModelRequestError("model response content was not text")
+            raise ModelRequestError("model response did not contain usable response text")
         return content.strip()
 
     def _http_error_detail(self, error: urllib.error.HTTPError) -> str:

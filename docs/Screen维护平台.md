@@ -106,4 +106,6 @@ screen -S rag-agent-screen -X quit
 
 文档列表的维护标签使用中文展示：`正常`、`待人工审批`、`冲突`、`已争议`、`待确认替代`、`已被替代`、`声明待核验`、`扫描失败`。筛选项来自同一套标签字典，不再出现列表标签和筛选项不一致。
 
+维护 Agent 通过 `.env` 中的 `OPENAI_BASE_URL`、`OPENAI_API_KEY` 和 `OPENAI_MODEL` 连接中转站。GPT-5/GPT-6 模型默认使用官方 OpenAI Responses 格式；如中转站只提供 Chat Completions，可增加 `OPENAI_WIRE_API=chat_completions`。中转站给出的 `wire_api = "responses"` 配置对应 `OPENAI_WIRE_API=responses`。
+
 删除采用软删除：原文件、文档版本和声明历史会保留 30 天，列表中显示“已软删除”，可以恢复。版本按钮可以查看历史版本并回滚；“清理过期软删除”会执行 TTL 清理，默认 TTL 为 30 天，也可以通过 `SCREEN_SOFT_DELETE_TTL_DAYS` 配置。

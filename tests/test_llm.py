@@ -38,12 +38,44 @@ def test_gpt6_uses_completion_token_parameter(monkeypatch: pytest.MonkeyPatch) -
         base_url="https://relay.example/v1",
         api_key="secret-test-key",
         model="gpt-6-sol",
+        wire_api="chat_completions",
     ))
 
     assert client.complete("system", "user", max_tokens=120) == '{"ok":true}'
     assert captured["max_completion_tokens"] == 120
     assert "max_tokens" not in captured
     assert "temperature" not in captured
+
+
+def test_responses_api_uses_official_wire_format(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    class Response(io.BytesIO):
+        def __enter__(self) -> "Response":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    def fake_urlopen(request: object, timeout: int) -> Response:
+        captured["url"] = request.full_url
+        captured.update(json.loads(request.data))
+        return Response(b'{"output_text":"{\\"ok\\":true}"}')
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    client = OpenAICompatibleClient(ModelSettings(
+        base_url="https://relay.example",
+        api_key="secret-test-key",
+        model="gpt-5.5",
+        wire_api="responses",
+    ))
+
+    assert client.test_connection() == '{"ok":true}'
+    assert captured["url"] == "https://relay.example/v1/responses"
+    assert captured["max_output_tokens"] == 30
+    assert captured["input"][0]["role"] == "system"
+    assert captured["text"]["format"]["type"] == "json_object"
+    assert "messages" not in captured
 
 
 def test_http_error_includes_provider_detail_without_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
