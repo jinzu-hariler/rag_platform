@@ -113,6 +113,8 @@ class OpenAICompatibleClient:
                 "model": self.settings.model,
                 "input": self._responses_input(system, user),
                 "max_output_tokens": max_tokens,
+                "stream": True,
+                "store": False,
                 "text": {"format": {"type": "json_object"}},
             }
         else:
@@ -136,11 +138,15 @@ class OpenAICompatibleClient:
             headers={
                 "Authorization": f"Bearer {self.settings.api_key}",
                 "Content-Type": "application/json",
+                "Accept": "text/event-stream" if self._wire_api() == "responses" else "application/json",
+                "User-Agent": "rag-agent-maintenance/0.1",
             },
             method="POST",
         )
         try:
             with urllib.request.urlopen(request, timeout=self.settings.timeout_seconds) as response:
+                if self._wire_api() == "responses":
+                    return self._read_responses_stream(response)
                 payload = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = self._http_error_detail(exc)
@@ -167,6 +173,41 @@ class OpenAICompatibleClient:
                 content = None
         if not isinstance(content, str):
             raise ModelRequestError("model response did not contain usable response text")
+        return content.strip()
+
+    @staticmethod
+    def _read_responses_stream(response: Any) -> str:
+        """Read the provider's Server-Sent Events response into plain text."""
+
+        deltas: list[str] = []
+        completed_text: str | None = None
+        completed_error: str | None = None
+        for raw_line in response:
+            line = raw_line.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data or data == "[DONE]":
+                continue
+            try:
+                event = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            event_type = event.get("type")
+            if event_type == "response.output_text.delta" and isinstance(event.get("delta"), str):
+                deltas.append(event["delta"])
+            elif event_type == "response.output_text.done" and isinstance(event.get("text"), str):
+                completed_text = event["text"]
+            elif event_type == "response.completed":
+                response_data = event.get("response") or {}
+                error = response_data.get("error") if isinstance(response_data, dict) else None
+                if error:
+                    completed_error = str(error.get("message") if isinstance(error, dict) else error)
+        content = completed_text or "".join(deltas)
+        if not content:
+            if completed_error:
+                raise ModelRequestError(f"model response completed with an error: {completed_error[:300]}")
+            raise ModelRequestError("model stream did not contain response text")
         return content.strip()
 
     def _http_error_detail(self, error: urllib.error.HTTPError) -> str:

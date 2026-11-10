@@ -59,8 +59,17 @@ def test_responses_api_uses_official_wire_format(monkeypatch: pytest.MonkeyPatch
 
     def fake_urlopen(request: object, timeout: int) -> Response:
         captured["url"] = request.full_url
+        captured["accept"] = request.headers.get("Accept")
+        captured["user_agent"] = request.get_header("User-agent")
         captured.update(json.loads(request.data))
-        return Response(b'{"output_text":"{\\"ok\\":true}"}')
+        return Response(
+            b'event: response.output_text.delta\n'
+            b'data: {"type":"response.output_text.delta","delta":"{\\"ok\\":"}\n\n'
+            b'event: response.output_text.done\n'
+            b'data: {"type":"response.output_text.done","text":"{\\"ok\\":true}"}\n\n'
+            b'event: response.completed\n'
+            b'data: {"type":"response.completed","response":{"error":null}}\n\n'
+        )
 
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
     client = OpenAICompatibleClient(ModelSettings(
@@ -73,6 +82,10 @@ def test_responses_api_uses_official_wire_format(monkeypatch: pytest.MonkeyPatch
     assert client.test_connection() == '{"ok":true}'
     assert captured["url"] == "https://relay.example/v1/responses"
     assert captured["max_output_tokens"] == 30
+    assert captured["stream"] is True
+    assert captured["store"] is False
+    assert captured["accept"] == "text/event-stream"
+    assert captured["user_agent"] == "rag-agent-maintenance/0.1"
     assert captured["input"][0]["role"] == "system"
     assert captured["text"]["format"]["type"] == "json_object"
     assert "messages" not in captured
