@@ -265,6 +265,11 @@ class OpenAICompatibleClient:
         system = (
             "Extract explicit, independently checkable factual claims from the source. "
             "Do not decide whether they are true. Do not infer missing dates, scope, or facts. "
+            "Do not extract document wrapper metadata such as 日期、发布日期、来源、作者、标题、分类、"
+            "原文链接、URL or navigation/table headers as claims. "
+            "Do not extract slogans, lyrics, greetings, isolated fragments, or generic statements about '本文' or '该文档'. "
+            "The subject must be a concrete entity, the predicate must describe a meaningful relation, "
+            "and the object must be a concrete value or state. "
             "Return each fact once; do not emit both a broad summary and a detailed restatement "
             "of the same fact. Every quote must be copied exactly from the source text. Return JSON only."
         )

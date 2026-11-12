@@ -24,6 +24,24 @@ DEFAULT_DOMAIN_KEYWORDS = (
     "创意", "平台", "视频", "搜索", "户外", "市场", "行业", "传播", "程序化",
     "活动", "规则", "advertising", "media", "marketing", "campaign",
 )
+METADATA_FIELD_PATTERN = re.compile(
+    r"^(?:原文)?(?:发布日期|发布时间|日期|链接|来源|作者|标题|分类|更新时间|网址|url)$|"
+    r"^(?:原文)?(?:链接|来源|日期)(?:为|是|标注为)?$",
+    re.IGNORECASE,
+)
+METADATA_LINE_PATTERN = re.compile(
+    r"^\s*(?:[*#>-]\s*)?(?:原文)?(?:发布日期|发布时间|日期|链接|来源|作者|标题|分类|更新时间|网址|url)\s*[:：]",
+    re.IGNORECASE,
+)
+GENERIC_SUBJECTS = frozenset({
+    "本文", "该文", "该文章", "文章", "文档", "该文档", "文档内容", "本篇文章", "作者",
+    "原文", "该原文", "原文章", "这篇文章", "该声明", "该陈述", "该报告", "该广告",
+    "该短片", "该项目", "该案例", "该活动", "该指南", "该合作", "该方案", "该规则",
+})
+GENERIC_OBJECTS = frozenset({
+    "该影片", "该文档", "该文章", "该声明", "该报告", "该广告", "该项目", "该案例",
+    "该活动", "该指南", "该方案", "该规则", "其内容", "其结果", "相关内容",
+})
 
 
 class ClaimExtractionError(ValueError):
@@ -165,6 +183,76 @@ def _has_domain_signal(text: str, metadata: dict[str, Any]) -> bool:
     return any(keyword.casefold() in haystack for keyword in keywords)
 
 
+def _claim_quality_reason(item: dict[str, Any]) -> str | None:
+    """Reject wrapper metadata and non-atomic model output before persistence."""
+
+    subject = str(item.get("subject") or "").strip()
+    predicate = str(item.get("predicate") or "").strip()
+    object_ = str(item.get("object") or "").strip()
+    quote = str(item.get("quote") or "").strip()
+    if not subject or not predicate or not object_ or not quote:
+        return "声明字段不完整"
+    predicate_normalized = re.sub(r"[\s：:，,。；;]+", "", predicate).casefold()
+    subject_normalized = re.sub(r"[\s：:，,。；;]+", "", subject).casefold()
+    object_normalized = re.sub(r"[\s：:，,。；;]+", "", object_).casefold()
+    if predicate and (
+        METADATA_FIELD_PATTERN.match(predicate)
+        or predicate_normalized in {"发布于", "发布在", "修订于", "更新时间为", "来源为"}
+        or ("日期" in predicate_normalized and len(predicate_normalized) <= 12)
+    ):
+        return "文档元数据字段不作为知识声明"
+    if subject and METADATA_FIELD_PATTERN.match(subject):
+        return "文档元数据字段不作为知识声明"
+    if subject in GENERIC_SUBJECTS or subject_normalized in {"本文档", "该文档", "原文"}:
+        return "声明主体过于泛化"
+    if METADATA_LINE_PATTERN.match(quote) and (subject in GENERIC_SUBJECTS or predicate):
+        return "原文是文档元数据行"
+    if re.fullmatch(r"(?:https?://|www\.)\S+", object_, re.IGNORECASE):
+        return "原文链接不作为知识声明"
+    if object_normalized in {"日期", "发布日期", "来源", "原文链接", "链接", "网址", "url"}:
+        return "文档元数据字段不作为知识声明"
+    referential_object = object_.startswith(("该", "此", "上述")) or (
+        object_.startswith("其") and not object_.startswith(("其他", "其余", "其中"))
+    )
+    if object_ in GENERIC_OBJECTS or referential_object:
+        return "声明对象依赖上下文，无法独立检索"
+    if len(subject) > 200 or len(predicate) > 240 or len(object_) > 500:
+        return "声明字段过长，疑似未拆分原文"
+    if len(predicate) == 1 and len(object_) <= 2:
+        return "声明关系过短，疑似片段或口号"
+    return None
+
+
+def _relation_candidate(new: ClaimRecord, old: ClaimRecord) -> bool:
+    """Keep relation classification within comparable claims only."""
+
+    # Same-version claims are independent facts from one source and should not
+    # be compared. Different versions of the same document must be compared so
+    # an edited article can produce duplicate, conflict, or supersession edges.
+    if new.doc_id == old.doc_id and new.version_id == old.version_id:
+        return False
+    if _claim_quality_reason({
+        "subject": new.subject,
+        "predicate": new.predicate,
+        "object": new.object,
+        "quote": new.quote,
+    }) or _claim_quality_reason({
+        "subject": old.subject,
+        "predicate": old.predicate,
+        "object": old.object,
+        "quote": old.quote,
+    }):
+        return False
+    subject_score = _similarity(new.subject, old.subject)
+    predicate_score = _similarity(new.predicate, old.predicate)
+    if subject_score < 0.12 or predicate_score < 0.12:
+        return False
+    return _similarity(
+        f"{new.subject} {new.predicate} {new.object} {new.market or ''} {new.platform or ''} {new.objective or ''}",
+        f"{old.subject} {old.predicate} {old.object} {old.market or ''} {old.platform or ''} {old.objective or ''}",
+    ) >= 0.12
+
+
 class MaintenanceStore:
     """Claim ledger and review queue sharing the document catalog database."""
 
@@ -269,6 +357,10 @@ class MaintenanceStore:
                 raise ValueError("invalid verification status")
             conditions.append("c.verification_status = ?")
             values.append(verification_status)
+        elif lifecycle_status is None:
+            # Retracted extraction output remains in the audit history but is
+            # excluded from normal ledger and retrieval views.
+            conditions.append("c.lifecycle_status <> 'retracted'")
         sql = """SELECT c.*, v.created_at AS document_created_at,
                         d.lifecycle AS document_lifecycle,
                         EXISTS(SELECT 1 FROM claim_extractions x WHERE x.version_id = c.version_id)
@@ -282,6 +374,136 @@ class MaintenanceStore:
         with self._connect() as connection:
             rows = connection.execute(sql, values).fetchall()
         return [self._claim(row) for row in rows]
+
+    def audit_claim_quality(self, catalog: LocalDocumentCatalog | None = None) -> dict[str, Any]:
+        """Retract malformed historical claims and remove their review edges."""
+
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT c.*, d.name AS document_name, v.content AS version_content
+                   FROM claims c
+                   JOIN documents d ON d.doc_id = c.doc_id
+                   JOIN document_versions v ON v.version_id = c.version_id
+                   WHERE c.lifecycle_status <> 'retracted'"""
+            ).fetchall()
+        invalid: list[tuple[str, str, str]] = []
+        for row in rows:
+            item = dict(row)
+            if str(item.get("notes") or "").startswith("系统占位审核项："):
+                continue
+            reason = _claim_quality_reason(item)
+            if reason is None and catalog is not None and not _has_domain_signal(
+                str(item.get("version_content") or ""),
+                {"filename": item.get("document_name") or ""},
+            ):
+                reason = "文章不属于当前知识域，原声明不进入知识库"
+            if reason:
+                invalid.append((item["claim_id"], item["doc_id"], reason))
+
+        # Relations within one extracted version are never evidence of a
+        # cross-document conflict. They are usually duplicate fragments from
+        # the same paragraph and must not enter the human review queue.
+        with self._connect() as connection:
+            same_version_reviews = connection.execute(
+                """DELETE FROM review_tasks
+                   WHERE other_claim_id IS NOT NULL
+                     AND EXISTS (
+                         SELECT 1 FROM claims new_claim, claims old_claim
+                         WHERE new_claim.claim_id = review_tasks.claim_id
+                           AND old_claim.claim_id = review_tasks.other_claim_id
+                           AND new_claim.doc_id = old_claim.doc_id
+                           AND new_claim.version_id = old_claim.version_id
+                     )"""
+            ).rowcount
+            same_version_relations = connection.execute(
+                """DELETE FROM claim_relations
+                   WHERE EXISTS (
+                         SELECT 1 FROM claims source_claim, claims target_claim
+                         WHERE source_claim.claim_id = claim_relations.source_claim_id
+                           AND target_claim.claim_id = claim_relations.target_claim_id
+                           AND source_claim.doc_id = target_claim.doc_id
+                           AND source_claim.version_id = target_claim.version_id
+                     )"""
+            ).rowcount
+            stale_relation_review_rows = connection.execute(
+                """SELECT t.claim_id, c.doc_id
+                   FROM review_tasks t JOIN claims c ON c.claim_id = t.claim_id
+                   WHERE t.status = 'pending'
+                     AND t.task_type = 'claim'
+                     AND t.other_claim_id IS NULL
+                     AND t.reason = '关系分类置信度不足，需要人工确认'
+                     AND c.extraction_confidence >= ?""",
+                (REVIEW_THRESHOLD,),
+            ).fetchall()
+            stale_relation_review_ids = [row["claim_id"] for row in stale_relation_review_rows]
+            if stale_relation_review_ids:
+                placeholders = ", ".join("?" for _ in stale_relation_review_ids)
+                connection.execute(
+                    f"DELETE FROM review_tasks WHERE task_id IN "
+                    f"(SELECT task_id FROM review_tasks WHERE claim_id IN ({placeholders}) "
+                    "AND status = 'pending' AND task_type = 'claim')",
+                    stale_relation_review_ids,
+                )
+
+        if not invalid:
+            return {
+                "checked": len(rows),
+                "retracted": 0,
+                "documents": [],
+                "reprocess_versions": [],
+                "removed_same_version_reviews": same_version_reviews,
+                "removed_same_version_relations": same_version_relations,
+                "removed_stale_relation_reviews": len(stale_relation_review_ids),
+                "review_documents": sorted({row["doc_id"] for row in stale_relation_review_rows}),
+            }
+
+        claim_ids = [item[0] for item in invalid]
+        placeholders = ", ".join("?" for _ in claim_ids)
+        with self._connect() as connection:
+            connection.execute(
+                f"DELETE FROM review_tasks WHERE claim_id IN ({placeholders}) "
+                f"OR other_claim_id IN ({placeholders})",
+                [*claim_ids, *claim_ids],
+            )
+            connection.execute(
+                f"DELETE FROM claim_relations WHERE source_claim_id IN ({placeholders}) "
+                f"OR target_claim_id IN ({placeholders})",
+                [*claim_ids, *claim_ids],
+            )
+            for claim_id, _, reason in invalid:
+                connection.execute(
+                    """UPDATE claims SET lifecycle_status = 'retracted',
+                       verification_status = 'unverified', notes = ?
+                       WHERE claim_id = ?""",
+                    (f"系统质量审计撤回：{reason}", claim_id),
+                )
+
+            # A version containing a retracted claim must be extracted again,
+            # even if other claims from that version survived. Removing the
+            # completion marker makes the next incremental scan call the model
+            # instead of treating the old extraction as authoritative.
+            affected_versions = sorted({
+                row["version_id"]
+                for row in connection.execute(
+                    f"SELECT DISTINCT version_id FROM claims WHERE claim_id IN ({placeholders})",
+                    claim_ids,
+                ).fetchall()
+            })
+            if affected_versions:
+                connection.execute(
+                    f"DELETE FROM claim_extractions WHERE version_id IN ({', '.join('?' for _ in affected_versions)})",
+                    affected_versions,
+                )
+        return {
+            "checked": len(rows),
+            "retracted": len(invalid),
+            "documents": sorted({item[1] for item in invalid}),
+            "reprocess_versions": affected_versions,
+            "removed_same_version_reviews": same_version_reviews,
+            "removed_same_version_relations": same_version_relations,
+            "removed_stale_relation_reviews": len(stale_relation_review_ids),
+            "review_documents": sorted({row["doc_id"] for row in stale_relation_review_rows}),
+        }
 
     def document_ids_for_claims(self, claim_ids: set[str]) -> set[str]:
         if not claim_ids:
@@ -785,6 +1007,8 @@ class MaintenancePipeline:
             for raw in raw_claims:
                 if not isinstance(raw, dict):
                     continue
+                if _claim_quality_reason(raw):
+                    continue
                 if raw.get("observed_at"):
                     decay_anchor, decay_anchor_source = raw["observed_at"], "observed_at"
                 elif raw.get("published_at"):
@@ -857,8 +1081,10 @@ class MaintenancePipeline:
                 if pair_key in seen_pairs:
                     continue
                 old_text = f"{old.subject} {old.predicate} {old.object} {old.market or ''} {old.platform or ''} {old.objective or ''}"
+                if not _relation_candidate(claim, old):
+                    continue
                 score = _similarity(new_text, old_text)
-                if score >= 0.10:
+                if score >= 0.12:
                     scored.append((score, old))
             for score, old in sorted(scored, key=lambda row: (-row[0], row[1].claim_id))[:5]:
                 seen_pairs.add(tuple(sorted((claim.claim_id, old.claim_id))))
@@ -923,8 +1149,10 @@ class MaintenancePipeline:
                 if pair_key in seen_pairs:
                     continue
                 old_text = f"{old.subject} {old.predicate} {old.object} {old.market or ''} {old.platform or ''} {old.objective or ''}"
+                if not _relation_candidate(claim, old):
+                    continue
                 score = _similarity(new_text, old_text)
-                if score >= 0.10:
+                if score >= 0.12:
                     scored.append((score, old))
             for score, old in sorted(scored, key=lambda row: (-row[0], row[1].claim_id))[:5]:
                 seen_pairs.add(tuple(sorted((claim.claim_id, old.claim_id))))

@@ -210,6 +210,30 @@ class ScreenContext:
         self.env_file = env_file
         self.catalog = LocalDocumentCatalog(self.root, self.db)
         self.store = MaintenanceStore(self.catalog.database)
+        self.claim_quality_audit = self.store.audit_claim_quality(self.catalog)
+        stale_review_documents = set(self.claim_quality_audit.get("review_documents", []))
+        if stale_review_documents:
+            # Historical relation-classification placeholders must not leave
+            # the document list stuck on a pending label after cleanup.
+            refresh_document_labels(self.catalog, self.store, stale_review_documents)
+        for doc_id in self.claim_quality_audit.get("documents", []):
+            record = self.catalog.get(doc_id)
+            if record.metadata.get("maintenance_needs_scan") is True:
+                continue
+            # Any version containing a retracted claim has its extraction marker
+            # cleared by the audit and must be scanned again.
+            current_version_id = f"{doc_id}:v{record.version}"
+            if current_version_id in self.claim_quality_audit.get("reprocess_versions", []):
+                self.catalog.update_metadata(
+                    doc_id,
+                    {
+                        **record.metadata,
+                        "maintenance_needs_scan": True,
+                        "maintenance_labels": ["unscanned"],
+                        "maintenance_status": "unscanned",
+                        "maintenance_gate": "blocked",
+                    },
+                )
         self._scan_state_lock = threading.RLock()
         self._initialize_scan_runs()
         self.reconcile_summary: dict[str, Any] | None = None
