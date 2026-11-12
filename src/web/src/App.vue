@@ -148,7 +148,13 @@ async function decideReview(item) {
   } catch (err) { ElMessage.error(err.message) }
 }
 function labelText(label) { return ({ normal: '正常', conflict: '冲突', duplicate: '重复', superseded: '已被更替', to_delete: '待删除', scan_error: '扫描失败', unscanned: '未扫描' })[label] || label }
-function handleDocumentSelection(rows) { selectedDocuments.value = rows }
+function handleDocumentSelection(rows) {
+  const visibleIds = new Set(documents.value.items.map((item) => item.doc_id))
+  selectedDocuments.value = [
+    ...selectedDocuments.value.filter((item) => !visibleIds.has(item.doc_id)),
+    ...rows,
+  ]
+}
 async function openScanProgress() {
   scanProgressVisible.value = true
   await loadDashboard()
@@ -270,7 +276,7 @@ onUnmounted(() => { if (scanPollTimer) window.clearInterval(scanPollTimer) })
         </div>
         <div class="table-panel">
           <el-table :data="documents.items" row-key="doc_id" empty-text="没有匹配的原始文档" @selection-change="handleDocumentSelection">
-            <el-table-column type="selection" width="48" :selectable="(row) => row.lifecycle === 'active'" />
+            <el-table-column type="selection" width="48" reserve-selection :selectable="(row) => row.lifecycle === 'active'" />
             <el-table-column label="文档" min-width="350"><template #default="{ row }"><div class="doc-cell"><div class="file-icon"><el-icon><Document /></el-icon></div><div><b>{{ row.name }}</b><small>{{ row.relative_path }} · v{{ row.version }}</small></div></div></template></el-table-column>
             <el-table-column label="分类" width="150"><template #default="{ row }"><el-tag effect="plain" size="small">{{ row.category }}</el-tag></template></el-table-column>
             <el-table-column label="维护标签" min-width="210"><template #default="{ row }"><div class="tag-stack"><el-tag v-for="label in (row.metadata.maintenance_labels || [])" :key="label" :type="labelType(label)" size="small" effect="light">{{ label }}</el-tag><el-tooltip v-if="row.metadata.maintenance_error" :content="row.metadata.maintenance_error" placement="top"><el-tag type="danger" size="small">查看失败原因</el-tag></el-tooltip><span v-if="!(row.metadata.maintenance_labels || []).length" class="muted">未扫描</span></div></template></el-table-column>
