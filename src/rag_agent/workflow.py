@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any
+from typing import Any, Callable
 
 from .catalog import LocalDocumentCatalog, utc_now
 from .maintenance import MaintenancePipeline, MaintenanceStore
@@ -76,6 +76,9 @@ def process_changed_documents(
     planner: KnowledgeBaseOperationPlanner | None = None,
     *,
     force_all: bool = False,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    max_documents: int | None = None,
+    reconcile_relations: bool = True,
 ) -> dict[str, Any]:
     """Process changed source files and emit explicit provider operations.
 
@@ -89,13 +92,15 @@ def process_changed_documents(
     reconciliation = catalog.reconcile()
     if force_all:
         changed = [(record, "full_scan") for record in catalog.list(lifecycle="active")]
+        if max_documents is not None:
+            changed = changed[:max_documents]
     else:
         changed = [(record, "added") for record in reconciliation.added]
         changed.extend((record, "modified") for record in reconciliation.modified)
     pipeline = MaintenancePipeline(catalog, store, agent)
     extraction_results: dict[str, dict[str, Any]] = {}
     if force_all and changed:
-        workers = max(1, min(12, int(os.environ.get("RAG_FULL_SCAN_WORKERS", "2"))))
+        workers = max(1, min(12, int(os.environ.get("RAG_FULL_SCAN_WORKERS", "8"))))
         def extract_one(record: Any) -> tuple[str, dict[str, Any]]:
             try:
                 return record.doc_id, pipeline.extract_document(record.doc_id, skip_relations=True)
@@ -112,13 +117,17 @@ def process_changed_documents(
             for future in as_completed(futures):
                 doc_id, result = future.result()
                 extraction_results[doc_id] = result
+                if progress_callback is not None:
+                    progress_callback(result)
+        if progress_callback is not None:
+            progress_callback({"phase": "finalizing"})
     documents: list[dict[str, Any]] = []
     for record, change_type in changed:
         try:
             extraction = extraction_results.get(record.doc_id) if force_all else None
             if extraction is None:
                 extraction = pipeline.extract_document(record.doc_id)
-            if force_all and "error" not in extraction:
+            if force_all and reconcile_relations and "error" not in extraction:
                 pipeline.reconcile_document_relations(record.doc_id)
             labels, claim_summaries, pending = _document_labels(store, record.doc_id, change_type)
             if extraction.get("error"):

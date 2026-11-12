@@ -143,6 +143,20 @@ def test_full_scan_processes_unchanged_documents_and_marks_normal(tmp_path: Path
     assert all(item["labels"] == ["normal"] for item in report["documents"])
 
 
+def test_full_scan_can_limit_documents_for_a_connection_check(tmp_path: Path) -> None:
+    catalog, store, planner = _run(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    for name in ("one.md", "two.md", "three.md"):
+        (catalog.root / name).write_text("没有结构化声明的说明。", encoding="utf-8")
+
+    report = process_changed_documents(
+        catalog, store, WorkflowAgent(), planner,
+        force_all=True, max_documents=2,
+    )
+
+    assert report["reconcile"]["processed"] == 2
+    assert len(report["documents"]) == 2
+
+
 def test_failed_scan_is_not_labeled_as_normal_or_pending_approval(tmp_path: Path) -> None:
     catalog, store, planner = _run(tmp_path / "original", tmp_path / "catalog.sqlite3")
     (catalog.root / "new.md").write_text("待扫描的来源文档。", encoding="utf-8")

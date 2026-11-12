@@ -163,3 +163,52 @@ def test_full_scan_checks_model_before_processing_documents(
     assert "error code: 1010" in response.json()["detail"]
     assert app.state.context.scan_running is False
     assert record.metadata["maintenance_status"] == "unscanned"
+
+
+def test_claim_can_be_sent_to_manual_verification_queue(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    client = TestClient(app)
+    record = client.post("/api/documents", json={
+        "relative_path": "claim.md",
+        "content": "这是原文证据。",
+    }).json()
+    store = app.state.context.store
+    claim = store._insert_claim(
+        doc_id=record["doc_id"], version_id=f"{record['doc_id']}:v1",
+        chunk_id="chunk_0001",
+        item={"subject": "主体", "predicate": "关系", "object": "结论", "quote": "这是原文证据。", "_source_chunk": "这是原文证据。", "confidence": 0.9},
+        extracted_at="2026-01-01T00:00:00+00:00",
+    )
+
+    response = client.post(f"/api/claims/{claim.claim_id}/review", json={"reason": "请核对原文"})
+    assert response.status_code == 200
+    assert response.json()["claim_id"] == claim.claim_id
+    review = client.get("/api/reviews").json()
+    assert review["total"] == 1
+    assert review["items"][0]["task_type"] == "claim"
+
+
+def test_dashboard_reports_persistent_scan_progress(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    context = app.state.context
+    run_id = context._create_scan_run(10)
+    context._update_scan_run(run_id, completed=4, succeeded=3, failed=1)
+
+    payload = TestClient(app).get("/api/dashboard").json()
+    assert payload["scan"]["running"] is True
+    assert payload["scan"]["completed"] == 4
+    assert payload["scan"]["failed"] == 1
+    assert payload["scan"]["percent"] == 40
+
+
+def test_startup_interrupts_finalizing_scan(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    context = app.state.context
+    run_id = context._create_scan_run(10)
+    context._update_scan_run(run_id, completed=10, status="finalizing")
+
+    context._initialize_scan_runs()
+
+    payload = TestClient(app).get("/api/dashboard").json()
+    assert payload["scan"]["status"] == "interrupted"
+    assert payload["scan"]["running"] is False

@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,10 @@ class DocumentUpdate(BaseModel):
 
 class ReviewDecision(BaseModel):
     decision: str
+
+
+class ClaimReviewPayload(BaseModel):
+    reason: str = Field(default="人工核验请求", max_length=500)
 
 
 class RollbackPayload(BaseModel):
@@ -170,6 +175,8 @@ class ScreenContext:
         self.env_file = env_file
         self.catalog = LocalDocumentCatalog(self.root, self.db)
         self.store = MaintenanceStore(self.catalog.database)
+        self._scan_state_lock = threading.RLock()
+        self._initialize_scan_runs()
         self.reconcile_summary: dict[str, Any] | None = None
         self.cache = RedisCache(
             os.environ.get("SCREEN_REDIS_URL", DEFAULT_REDIS_URL),
@@ -180,23 +187,141 @@ class ScreenContext:
         self.scan_started_at: str | None = None
         self.scan_result: dict[str, Any] | None = None
 
+    def _initialize_scan_runs(self) -> None:
+        with self.catalog.database.connect() as connection:
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS maintenance_runs (
+                    run_id TEXT PRIMARY KEY,
+                    run_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    total INTEGER NOT NULL DEFAULT 0,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    succeeded INTEGER NOT NULL DEFAULT 0,
+                    failed INTEGER NOT NULL DEFAULT 0,
+                    started_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    error TEXT
+                )"""
+            )
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            connection.execute(
+                """UPDATE maintenance_runs
+                   SET status = 'interrupted', finished_at = ?, updated_at = ?,
+                       error = COALESCE(error, '维护服务重启，扫描任务被中断')
+                   WHERE status IN ('running', 'finalizing')""",
+                (now, now),
+            )
+
+    @staticmethod
+    def _scan_row_json(row: Any) -> dict[str, Any]:
+        if row is None:
+            return {
+                "run_id": None, "status": "idle", "running": False,
+                "total": 0, "completed": 0, "succeeded": 0, "failed": 0,
+                "percent": 0, "started_at": None, "updated_at": None,
+                "finished_at": None, "error": None,
+            }
+        data = dict(row)
+        total = int(data.get("total") or 0)
+        completed = int(data.get("completed") or 0)
+        data["percent"] = round(completed / total * 100, 1) if total else 0
+        data["running"] = data.get("status") in {"running", "finalizing"}
+        return data
+
+    def scan_state(self) -> dict[str, Any]:
+        with self.catalog.database.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM maintenance_runs ORDER BY started_at DESC, run_id DESC LIMIT 1"
+            ).fetchone()
+        return self._scan_row_json(row)
+
+    def _create_scan_run(self, total: int) -> str:
+        run_id = "run_" + uuid.uuid4().hex
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self.catalog.database.connect() as connection:
+            connection.execute(
+                """INSERT INTO maintenance_runs
+                   (run_id, run_type, status, total, completed, succeeded, failed,
+                    started_at, updated_at, finished_at, error)
+                   VALUES (?, 'full_scan', 'running', ?, 0, 0, 0, ?, ?, NULL, NULL)""",
+                (run_id, total, now, now),
+            )
+        return run_id
+
+    def _update_scan_run(
+        self,
+        run_id: str,
+        *,
+        completed: int | None = None,
+        succeeded: int | None = None,
+        failed: int | None = None,
+        status: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        assignments = ["updated_at = ?"]
+        values: list[Any] = [now]
+        for field, value in (("completed", completed), ("succeeded", succeeded), ("failed", failed), ("status", status)):
+            if value is not None:
+                assignments.append(f"{field} = ?")
+                values.append(value)
+        if status in {"completed", "failed", "interrupted"}:
+            assignments.append("finished_at = ?")
+            values.append(now)
+        if error is not None:
+            assignments.append("error = ?")
+            values.append(error[:1000])
+        values.append(run_id)
+        with self.catalog.database.connect() as connection:
+            connection.execute(
+                f"UPDATE maintenance_runs SET {', '.join(assignments)} WHERE run_id = ?",
+                values,
+            )
+
     def count_active_documents(self) -> int:
         """Count scan candidates without writing a misleading queued result."""
 
         return len(self.catalog.list(lifecycle="active"))
 
-    def queue_full_scan(self) -> dict[str, Any]:
+    def queue_full_scan(self, max_documents: int | None = None) -> dict[str, Any]:
         agent = OpenAICompatibleClient.from_environment(self.env_file)
         agent.test_connection()
         with self.scan_lock:
-            if self.scan_running:
-                return {"mode": "full_scan_running", "queued": 0}
             queued = self.count_active_documents()
+            if max_documents is not None:
+                queued = min(queued, max_documents)
+            current = self.scan_state()
+            if current["running"]:
+                return {"mode": "full_scan_running", "queued": 0, "run_id": current["run_id"]}
+            run_id = self._create_scan_run(queued)
             self.scan_running = True
-            self.scan_started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            self.scan_started_at = self.scan_state()["started_at"]
+            self.scan_run_id = run_id
+            self.scan_completed = 0
+            self.scan_succeeded = 0
+            self.scan_failed = 0
+
+        def on_progress(result: dict[str, Any]) -> None:
+            with self._scan_state_lock:
+                if result.get("phase") == "finalizing":
+                    self._update_scan_run(run_id, status="finalizing")
+                    return
+                self.scan_completed += 1
+                if result.get("error"):
+                    self.scan_failed += 1
+                else:
+                    self.scan_succeeded += 1
+                self._update_scan_run(
+                    run_id,
+                    completed=self.scan_completed,
+                    succeeded=self.scan_succeeded,
+                    failed=self.scan_failed,
+                )
 
         def run() -> None:
             try:
+                self.scan_result = {"mode": "full_scan", "phase": "extracting"}
                 config = KnowledgeBaseConfig(
                     project=os.environ.get("VIKING_PROJECT", "FS_RAG"),
                     collection=os.environ.get("VIKING_COLLECTION", "FS_RAG"),
@@ -206,26 +331,34 @@ class ScreenContext:
                 self.scan_result = process_changed_documents(
                     self.catalog, self.store, agent,
                     KnowledgeBaseOperationPlanner(config), force_all=True,
+                    progress_callback=on_progress,
+                    max_documents=max_documents,
+                    reconcile_relations=max_documents is None,
                 )
                 self.reconcile_summary = self.scan_result.get("reconcile")
+                self._update_scan_run(
+                    run_id,
+                    status="completed",
+                    completed=self.scan_completed,
+                    succeeded=self.scan_succeeded,
+                    failed=self.scan_failed,
+                )
             except Exception as exc:
                 self.scan_result = {"mode": "full_scan_failed", "error": str(exc)}
-                for record in self.catalog.list(lifecycle="active"):
-                    if record.metadata.get("maintenance_status") != "queued":
-                        continue
-                    self.catalog.update_metadata(record.doc_id, {
-                        **record.metadata,
-                        "maintenance_labels": ["scan_error"],
-                        "maintenance_status": "scan_error",
-                        "maintenance_gate": "blocked",
-                        "maintenance_error": str(exc),
-                    })
+                self._update_scan_run(
+                    run_id,
+                    status="failed",
+                    completed=self.scan_completed,
+                    succeeded=self.scan_succeeded,
+                    failed=self.scan_failed,
+                    error=str(exc),
+                )
             finally:
                 self.scan_running = False
                 self.cache.clear()
 
         threading.Thread(target=run, name="screen-full-scan", daemon=True).start()
-        return {"mode": "full_scan_queued", "queued": queued, "started_at": self.scan_started_at}
+        return {"mode": "full_scan_queued", "queued": queued, "started_at": self.scan_started_at, "run_id": run_id}
 
 class RedisCache:
     """可选 Redis 缓存；Redis 不可用时自动退回 PostgreSQL。"""
@@ -312,14 +445,16 @@ def create_app(
             "database": ctx().catalog.database.dialect,
             "redis_enabled": ctx().cache.enabled,
             "cache_ttl_seconds": ctx().cache.ttl_seconds,
-            "scan_running": ctx().scan_running,
+            "scan_running": ctx().scan_state()["running"],
         }
 
     @app.get("/api/dashboard")
     def dashboard() -> dict[str, Any]:
-        cached = ctx().cache.get("dashboard")
-        if cached is not None:
-            return cached
+        scan_state = ctx().scan_state()
+        if not scan_state["running"]:
+            cached = ctx().cache.get("dashboard")
+            if cached is not None:
+                return cached
         documents = ctx().catalog.list()
         claims = ctx().store.list_claims(limit=100000)
         pending = ctx().store.pending_reviews(limit=100000)
@@ -347,12 +482,15 @@ def create_app(
             "labels": [{"name": key, "label": LABEL_ZH.get(key, key), "value": value} for key, value in label_counts.most_common()],
             "reconcile": ctx().reconcile_summary,
             "scan": {
-                "running": ctx().scan_running,
-                "started_at": ctx().scan_started_at,
-                "last_result": ctx().scan_result,
+                **scan_state,
+                "last_result": (
+                    {"mode": ctx().scan_result.get("mode"), "reconcile": ctx().scan_result.get("reconcile")}
+                    if ctx().scan_result else None
+                ),
             },
         }
-        ctx().cache.set("dashboard", response)
+        if not scan_state["running"]:
+            ctx().cache.set("dashboard", response)
         return response
 
     @app.get("/api/documents")
@@ -521,6 +659,20 @@ def create_app(
         ctx().cache.set("claims", response, params)
         return response
 
+    @app.post("/api/claims/{claim_id}/review")
+    def claim_review(claim_id: str, payload: ClaimReviewPayload) -> dict[str, Any]:
+        try:
+            task = ctx().store.enqueue_claim_review(claim_id, payload.reason)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        ctx().cache.clear()
+        return {
+            "task_id": task.task_id,
+            "claim_id": task.claim_id,
+            "status": task.status,
+            "message": "已加入人工核验队列，请到人工审批页面查看原文并处理。",
+        }
+
     @app.get("/api/reviews")
     def reviews(search: str = "", status: str = "pending") -> dict[str, Any]:
         params = {"search": search, "status": status}
@@ -552,10 +704,13 @@ def create_app(
         return {"task_id": task.task_id, "status": task.status, "resolution": task.resolution}
 
     @app.post("/api/process")
-    def process(full_scan: bool = False) -> dict[str, Any]:
+    def process(
+        full_scan: bool = False,
+        limit: int | None = Query(default=None, ge=1, le=10000),
+    ) -> dict[str, Any]:
         try:
             if full_scan:
-                result = ctx().queue_full_scan()
+                result = ctx().queue_full_scan(limit)
                 ctx().cache.clear()
                 return result
             agent = OpenAICompatibleClient.from_environment(ctx().env_file)
