@@ -35,6 +35,8 @@ LABEL_ZH = {
     "scan_error": "扫描失败",
     "unscanned": "未扫描",
     "to_delete": "待删除",
+    "pending_review": "待人工审批",
+    "claim_review": "待人工审批",
 }
 
 
@@ -95,8 +97,8 @@ def _document_json(record: Any, *, content: str | None = None) -> dict[str, Any]
             "queued": ["queued"],
             "scan_error": ["scan_error"],
         }.get(metadata.get("maintenance_status"), ["unscanned"])
-    visible_labels = {"normal", "conflict", "duplicate", "superseded", "scan_error", "unscanned", "to_delete"}
-    visible_keys = [label for label in label_keys if label in visible_labels]
+    visible_labels = {"normal", "conflict", "duplicate", "superseded", "scan_error", "unscanned", "to_delete", "pending_review", "claim_review"}
+    visible_keys = ["pending_review" if label == "claim_review" else label for label in label_keys if label in visible_labels]
     if label_keys and not visible_keys:
         visible_keys = ["normal"]
     metadata["maintenance_label_keys"] = visible_keys
@@ -210,6 +212,7 @@ class ScreenContext:
         self.cache = RedisCache(
             os.environ.get("SCREEN_REDIS_URL", DEFAULT_REDIS_URL),
             int(os.environ.get("SCREEN_CACHE_TTL_SECONDS", "30")),
+            namespace=f"{self.root}:{self.db}",
         )
         self.scan_lock = threading.Lock()
         self.scan_running = False
@@ -230,9 +233,23 @@ class ScreenContext:
                     started_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     finished_at TEXT,
-                    error TEXT
+                    error TEXT,
+                    summary_json TEXT
                 )"""
             )
+            if connection.dialect == "sqlite":
+                columns = {
+                    row["name"] for row in connection.execute("PRAGMA table_info(maintenance_runs)")
+                }
+            else:
+                columns = {
+                    row["column_name"] for row in connection.execute(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND table_name = 'maintenance_runs'"
+                    )
+                }
+            if "summary_json" not in columns:
+                connection.execute("ALTER TABLE maintenance_runs ADD COLUMN summary_json TEXT")
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             connection.execute(
                 """UPDATE maintenance_runs
@@ -249,9 +266,14 @@ class ScreenContext:
                 "run_id": None, "status": "idle", "running": False,
                 "total": 0, "completed": 0, "succeeded": 0, "failed": 0,
                 "percent": 0, "started_at": None, "updated_at": None,
-                "finished_at": None, "error": None,
+                "finished_at": None, "error": None, "summary": None,
             }
         data = dict(row)
+        summary_json = data.pop("summary_json", None)
+        try:
+            data["summary"] = json.loads(summary_json) if summary_json else None
+        except (TypeError, ValueError):
+            data["summary"] = None
         total = int(data.get("total") or 0)
         completed = int(data.get("completed") or 0)
         data["percent"] = round(completed / total * 100, 1) if total else 0
@@ -265,7 +287,7 @@ class ScreenContext:
             ).fetchone()
         return self._scan_row_json(row)
 
-    def _create_scan_run(self, total: int) -> str:
+    def _create_scan_run(self, total: int, run_type: str = "full_scan") -> str:
         run_id = "run_" + uuid.uuid4().hex
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         with self.catalog.database.connect() as connection:
@@ -273,8 +295,8 @@ class ScreenContext:
                 """INSERT INTO maintenance_runs
                    (run_id, run_type, status, total, completed, succeeded, failed,
                     started_at, updated_at, finished_at, error)
-                   VALUES (?, 'full_scan', 'running', ?, 0, 0, 0, ?, ?, NULL, NULL)""",
-                (run_id, total, now, now),
+                   VALUES (?, ?, 'running', ?, 0, 0, 0, ?, ?, NULL, NULL)""",
+                (run_id, run_type, total, now, now),
             )
         return run_id
 
@@ -287,6 +309,7 @@ class ScreenContext:
         failed: int | None = None,
         status: str | None = None,
         error: str | None = None,
+        summary: dict[str, Any] | None = None,
     ) -> None:
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         assignments = ["updated_at = ?"]
@@ -301,6 +324,9 @@ class ScreenContext:
         if error is not None:
             assignments.append("error = ?")
             values.append(error[:1000])
+        if summary is not None:
+            assignments.append("summary_json = ?")
+            values.append(json.dumps(summary, ensure_ascii=False, sort_keys=True))
         values.append(run_id)
         with self.catalog.database.connect() as connection:
             connection.execute(
@@ -317,17 +343,40 @@ class ScreenContext:
         ttl_days = int(os.environ.get("SCREEN_SOFT_DELETE_TTL_DAYS", "30"))
         return self.catalog.purge_deleted(ttl_days)
 
-    def queue_full_scan(self, max_documents: int | None = None) -> dict[str, Any]:
+    def _queue_scan(
+        self,
+        *,
+        full_scan: bool,
+        max_documents: int | None = None,
+        document_id: str | None = None,
+    ) -> dict[str, Any]:
         agent = OpenAICompatibleClient.from_environment(self.env_file)
-        agent.test_connection()
+        if full_scan:
+            agent.test_connection()
         with self.scan_lock:
-            queued = self.count_active_documents()
+            reconciliation = self.catalog.reconcile()
+            if full_scan:
+                candidates = self.catalog.list(lifecycle="active")
+            else:
+                candidates = list(reconciliation.changed)
+                known_ids = {record.doc_id for record in candidates}
+                candidates.extend(
+                    record for record in self.catalog.list(lifecycle="active")
+                    if record.doc_id not in known_ids
+                    and record.metadata.get("maintenance_needs_scan") is True
+                )
+            if document_id is not None:
+                candidates = [record for record in candidates if record.doc_id == document_id]
+            queued = len(candidates)
             if max_documents is not None:
                 queued = min(queued, max_documents)
             current = self.scan_state()
             if current["running"]:
-                return {"mode": "full_scan_running", "queued": 0, "run_id": current["run_id"]}
-            run_id = self._create_scan_run(queued)
+                return {"mode": "scan_running", "queued": 0, "run_id": current["run_id"]}
+            run_id = self._create_scan_run(
+                queued,
+                "full_scan" if full_scan else "document_scan" if document_id else "incremental_scan",
+            )
             self.scan_running = True
             self.scan_started_at = self.scan_state()["started_at"]
             self.scan_run_id = run_id
@@ -355,7 +404,8 @@ class ScreenContext:
         def run() -> None:
             try:
                 self.purge_expired_documents()
-                self.scan_result = {"mode": "full_scan", "phase": "extracting"}
+                scan_mode = "full_scan" if full_scan else "document_scan" if document_id else "incremental_scan"
+                self.scan_result = {"mode": scan_mode, "phase": "extracting"}
                 config = KnowledgeBaseConfig(
                     project=os.environ.get("VIKING_PROJECT", "FS_RAG"),
                     collection=os.environ.get("VIKING_COLLECTION", "FS_RAG"),
@@ -364,10 +414,11 @@ class ScreenContext:
                 )
                 self.scan_result = process_changed_documents(
                     self.catalog, self.store, agent,
-                    KnowledgeBaseOperationPlanner(config), force_all=True,
+                    KnowledgeBaseOperationPlanner(config), force_all=full_scan,
                     progress_callback=on_progress,
                     max_documents=max_documents,
-                    reconcile_relations=max_documents is None,
+                    reconcile_relations=full_scan and max_documents is None,
+                    document_ids={document_id} if document_id else None,
                 )
                 self.reconcile_summary = self.scan_result.get("reconcile")
                 self._update_scan_run(
@@ -376,9 +427,13 @@ class ScreenContext:
                     completed=self.scan_completed,
                     succeeded=self.scan_succeeded,
                     failed=self.scan_failed,
+                    summary=self.reconcile_summary,
                 )
             except Exception as exc:
-                self.scan_result = {"mode": "full_scan_failed", "error": str(exc)}
+                self.scan_result = {
+                    "mode": "full_scan_failed" if full_scan else "incremental_scan_failed",
+                    "error": str(exc),
+                }
                 self._update_scan_run(
                     run_id,
                     status="failed",
@@ -391,16 +446,45 @@ class ScreenContext:
                 self.scan_running = False
                 self.cache.clear()
 
-        threading.Thread(target=run, name="screen-full-scan", daemon=True).start()
-        return {"mode": "full_scan_queued", "queued": queued, "started_at": self.scan_started_at, "run_id": run_id}
+        thread_name = "screen-full-scan" if full_scan else "screen-document-scan" if document_id else "screen-incremental-scan"
+        threading.Thread(target=run, name=thread_name, daemon=True).start()
+        mode = "full_scan_queued" if full_scan else "document_scan_queued" if document_id else "incremental_scan_queued"
+        result = {"mode": mode, "queued": queued, "started_at": self.scan_started_at, "run_id": run_id}
+        if document_id:
+            result["doc_id"] = document_id
+        return result
+
+    def queue_full_scan(self, max_documents: int | None = None) -> dict[str, Any]:
+        return self._queue_scan(full_scan=True, max_documents=max_documents)
+
+    def queue_incremental_scan(self) -> dict[str, Any]:
+        return self._queue_scan(full_scan=False)
+
+    def queue_document_scan(self, doc_id: str) -> dict[str, Any]:
+        record = self.catalog.get(doc_id)
+        if record.lifecycle != "active":
+            raise ValueError("只有活跃文档可以扫描")
+        self.catalog.update_metadata(
+            doc_id,
+            {
+                **record.metadata,
+                "maintenance_labels": ["unscanned"],
+                "maintenance_status": "unscanned",
+                "maintenance_gate": "blocked",
+                "maintenance_needs_scan": True,
+                "pending_review_count": 0,
+            },
+        )
+        return self._queue_scan(full_scan=False, document_id=doc_id)
 
 class RedisCache:
     """可选 Redis 缓存；Redis 不可用时自动退回 PostgreSQL。"""
 
-    def __init__(self, url: str, ttl_seconds: int) -> None:
+    def __init__(self, url: str, ttl_seconds: int, namespace: str = "default") -> None:
         self.url = url
         self.ttl_seconds = max(1, ttl_seconds)
-        self.prefix = "screen:v2:"
+        namespace_hash = hashlib.sha256(namespace.encode("utf-8")).hexdigest()[:16]
+        self.prefix = f"screen:v3:{namespace_hash}:"
         self.client: Any | None = None
         try:
             import redis
@@ -501,7 +585,10 @@ def create_app(
         claim_status_counts = Counter(claim.verification_status for claim in claims)
         label_counts: Counter[str] = Counter()
         for record in documents:
-            label_counts.update(record.metadata.get("maintenance_labels", []))
+            label_counts.update(
+                "pending_review" if label == "claim_review" else label
+                for label in record.metadata.get("maintenance_labels", [])
+            )
         response = {
             "documents_total": len(documents),
             "active_documents": lifecycle_counts.get("active", 0),
@@ -514,7 +601,7 @@ def create_app(
             "unverified_claims": claim_status_counts.get("unverified", 0),
             "categories": [{"name": key, "value": value} for key, value in category_counts.most_common()],
             "labels": [{"name": key, "label": LABEL_ZH.get(key, key), "value": value} for key, value in label_counts.most_common()],
-            "reconcile": ctx().reconcile_summary,
+            "reconcile": ctx().reconcile_summary or scan_state.get("summary"),
             "scan": {
                 **scan_state,
                 "last_result": (
@@ -590,6 +677,15 @@ def create_app(
         except (DocumentNotFoundError, KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return _document_json(record, content=content)
+
+    @app.post("/api/documents/{doc_id}/scan")
+    def scan_document(doc_id: str) -> dict[str, Any]:
+        try:
+            result = ctx().queue_document_scan(doc_id)
+        except (DocumentNotFoundError, ValueError, ModelConfigurationError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        ctx().cache.clear()
+        return result
 
     @app.get("/api/documents/{doc_id}/versions")
     def document_versions(doc_id: str) -> dict[str, Any]:
@@ -788,22 +884,7 @@ def create_app(
                 result = ctx().queue_full_scan(limit)
                 ctx().cache.clear()
                 return result
-            agent = OpenAICompatibleClient.from_environment(ctx().env_file)
-            config = KnowledgeBaseConfig(
-                project=os.environ.get("VIKING_PROJECT", "FS_RAG"),
-                collection=os.environ.get("VIKING_COLLECTION", "FS_RAG"),
-                tos_bucket=os.environ.get("TOS_BUCKET", "<TODO_TOS_BUCKET>"),
-                tos_prefix=os.environ.get("TOS_PREFIX", "<TODO_TOS_PREFIX>"),
-            )
-            result = process_changed_documents(
-                ctx().catalog,
-                ctx().store,
-                agent,
-                KnowledgeBaseOperationPlanner(config),
-            )
-            result["purged_deleted"] = ctx().purge_expired_documents()
-            ctx().reconcile_summary = result.get("reconcile")
-            ctx().scan_result = result
+            result = ctx().queue_incremental_scan()
             ctx().cache.clear()
             return result
         except (ModelConfigurationError, RuntimeError, ValueError) as exc:

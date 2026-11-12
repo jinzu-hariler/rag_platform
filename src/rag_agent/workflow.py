@@ -68,8 +68,8 @@ def _document_labels(
 
     labels = _unique_labels(labels)
     if not labels:
-        labels.insert(0, "normal")
-    if pending and "pending_review" not in labels:
+        labels.insert(0, "pending_review" if pending else "normal")
+    elif pending and "pending_review" not in labels:
         labels.append("pending_review")
     return labels, claim_summaries, pending
 
@@ -96,6 +96,7 @@ def process_changed_documents(
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     max_documents: int | None = None,
     reconcile_relations: bool = True,
+    document_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Process changed source files and emit explicit provider operations.
 
@@ -113,6 +114,7 @@ def process_changed_documents(
             catalog.soft_delete(record.doc_id)
             deferred_deleted.append(record.doc_id)
     maintenance_modified = 0
+    maintenance_modified_ids: set[str] = set()
     if force_all:
         changed = [(record, "full_scan") for record in catalog.list(lifecycle="active")]
         if max_documents is not None:
@@ -124,12 +126,12 @@ def process_changed_documents(
         for record in catalog.list(lifecycle="active"):
             if record.doc_id in known_ids:
                 continue
-            if (
-                record.metadata.get("maintenance_status") == "unscanned"
-                or record.metadata.get("maintenance_version") != record.version
-            ):
+            if record.metadata.get("maintenance_needs_scan") is True:
                 changed.append((record, "modified"))
                 maintenance_modified += 1
+                maintenance_modified_ids.add(record.doc_id)
+    if document_ids is not None:
+        changed = [item for item in changed if item[0].doc_id in document_ids]
     pipeline = MaintenancePipeline(catalog, store, agent)
     extraction_results: dict[str, dict[str, Any]] = {}
     if force_all and changed:
@@ -214,6 +216,7 @@ def process_changed_documents(
             metadata["maintenance_error"] = extraction["error"]
         else:
             metadata.pop("maintenance_error", None)
+            metadata.pop("maintenance_needs_scan", None)
             metadata["maintenance_version"] = record.version
             metadata["maintenance_scanned_at"] = extraction.get("extracted_at") or utc_now()
         record = catalog.update_metadata(record.doc_id, metadata)
@@ -248,16 +251,31 @@ def process_changed_documents(
             "maintenance_gate": maintenance_gate,
             "knowledge_base_operation": operation.as_dict(),
         })
+        if progress_callback is not None and not force_all:
+            progress_callback(extraction)
 
+    if document_ids is None:
+        summary = {
+            "added": len(reconciliation.added),
+            "modified": len(reconciliation.modified) + maintenance_modified,
+            "unchanged": len(reconciliation.unchanged),
+            "missing": len(reconciliation.missing),
+        }
+    else:
+        selected = document_ids
+        summary = {
+            "added": sum(record.doc_id in selected for record in reconciliation.added),
+            "modified": sum(record.doc_id in selected for record in reconciliation.modified)
+                + len(maintenance_modified_ids & selected),
+            "unchanged": sum(record.doc_id in selected for record in reconciliation.unchanged),
+            "missing": sum(record.doc_id in selected for record in reconciliation.missing),
+        }
     return {
         "mode": "full_scan" if force_all else "plan",
         "knowledge_base_request_sent": False,
         "message": "维护层已完成；每个处理文档都已生成明确的火山知识库操作计划。",
         "reconcile": {
-            "added": len(reconciliation.added),
-            "modified": len(reconciliation.modified) + maintenance_modified,
-            "unchanged": len(reconciliation.unchanged),
-            "missing": len(reconciliation.missing),
+            **summary,
             "processed": len(documents),
             "deferred_deleted": len(deferred_deleted),
             "failed": sum(1 for item in documents if "error" in item["extraction"]),

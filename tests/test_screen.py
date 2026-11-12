@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
 from fastapi.testclient import TestClient
 
@@ -226,6 +227,59 @@ def test_dashboard_reports_persistent_scan_progress(tmp_path: Path) -> None:
     assert payload["scan"]["percent"] == 40
 
 
+def test_dashboard_keeps_completed_reconcile_summary_after_context_restart(tmp_path: Path) -> None:
+    database = tmp_path / "catalog.sqlite3"
+    first_app = create_app(tmp_path / "original", database)
+    context = first_app.state.context
+    run_id = context._create_scan_run(1, "incremental_scan")
+    summary = {"added": 0, "modified": 1, "unchanged": 0, "missing": 0, "processed": 1}
+    context._update_scan_run(run_id, completed=1, succeeded=1, status="completed", summary=summary)
+
+    restarted_app = create_app(tmp_path / "original", database)
+    payload = TestClient(restarted_app).get("/api/dashboard").json()
+
+    assert payload["reconcile"] == summary
+    assert payload["scan"]["summary"] == summary
+
+
+def test_single_document_scan_only_queues_selected_document(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    client = TestClient(app)
+    first = client.post("/api/documents", json={"relative_path": "aaa测试文件.md", "content": "第一篇"}).json()
+    second = client.post("/api/documents", json={"relative_path": "other.md", "content": "另一篇"}).json()
+
+    class AvailableModel:
+        pass
+
+    monkeypatch.setattr(
+        screen_module.OpenAICompatibleClient,
+        "from_environment",
+        classmethod(lambda cls, env_file: AvailableModel()),
+    )
+    seen: dict[str, object] = {}
+
+    def fake_process(catalog, store, agent, planner, **kwargs):
+        seen["document_ids"] = kwargs["document_ids"]
+        kwargs["progress_callback"]({"doc_id": first["doc_id"]})
+        return {"reconcile": {"added": 0, "modified": 1, "unchanged": 0, "missing": 0, "processed": 1}}
+
+    monkeypatch.setattr(screen_module, "process_changed_documents", fake_process)
+    response = client.post(f"/api/documents/{first['doc_id']}/scan")
+
+    assert response.status_code == 200
+    assert response.json()["mode"] == "document_scan_queued"
+    assert response.json()["doc_id"] == first["doc_id"]
+    for _ in range(30):
+        state = client.get("/api/dashboard").json()["scan"]
+        if state["status"] == "completed":
+            break
+        time.sleep(0.02)
+    assert state["run_type"] == "document_scan"
+    assert state["total"] == 1
+    assert seen["document_ids"] == {first["doc_id"]}
+    assert app.state.context.catalog.get(second["doc_id"]).metadata["maintenance_status"] == "unscanned"
+
+
 def test_startup_interrupts_finalizing_scan(tmp_path: Path) -> None:
     app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
     context = app.state.context
@@ -237,3 +291,45 @@ def test_startup_interrupts_finalizing_scan(tmp_path: Path) -> None:
     payload = TestClient(app).get("/api/dashboard").json()
     assert payload["scan"]["status"] == "interrupted"
     assert payload["scan"]["running"] is False
+
+
+def test_incremental_scan_is_backgrounded_and_ignores_legacy_unscanned_rows(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    client = TestClient(app)
+    first = client.post("/api/documents", json={"relative_path": "new.md", "content": "新文章"}).json()
+    second = client.post("/api/documents", json={"relative_path": "legacy.md", "content": "旧文章"}).json()
+    app.state.context.catalog.update_metadata(
+        second["doc_id"], {"maintenance_labels": ["unscanned"], "maintenance_status": "unscanned"}
+    )
+
+    class AvailableModel:
+        pass
+
+    monkeypatch.setattr(
+        screen_module.OpenAICompatibleClient,
+        "from_environment",
+        classmethod(lambda cls, env_file: AvailableModel()),
+    )
+
+    def fake_process(catalog, store, agent, planner, **kwargs):
+        callback = kwargs["progress_callback"]
+        callback({"doc_id": first["doc_id"]})
+        return {"reconcile": {"added": 0, "modified": 1, "unchanged": 1, "missing": 0, "processed": 1}}
+
+    monkeypatch.setattr(screen_module, "process_changed_documents", fake_process)
+    response = client.post("/api/process")
+
+    assert response.status_code == 200
+    assert response.json()["mode"] == "incremental_scan_queued"
+    assert response.json()["queued"] == 1
+    for _ in range(30):
+        state = client.get("/api/dashboard").json()["scan"]
+        if state["status"] == "completed":
+            break
+        time.sleep(0.02)
+    assert state["status"] == "completed"
+    assert state["total"] == 1
+    assert state["completed"] == 1
