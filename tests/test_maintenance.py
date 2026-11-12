@@ -234,11 +234,14 @@ def test_current_query_filters_expired_claim_and_scope(tmp_path: Path) -> None:
 
 
 def test_empty_extraction_is_idempotent(tmp_path: Path) -> None:
-    catalog, _, pipeline = _pipeline(tmp_path / "knowledge", tmp_path / "catalog.sqlite3")
+    catalog, store, pipeline = _pipeline(tmp_path / "knowledge", tmp_path / "catalog.sqlite3")
     record = catalog.create("no-claims.md", "这是一段没有事实声明的空白说明。")
     first = pipeline.extract_document(record.doc_id)
     second = pipeline.extract_document(record.doc_id)
-    assert first["created"] == 0
+    assert first["created"] == 1
+    assert first["fallback_review"] is True
+    assert first["pending_reviews"] == 1
+    assert len(store.pending_reviews()) == 1
     assert second["skipped"] is True
 
 

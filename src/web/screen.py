@@ -175,6 +175,10 @@ def _review_json(detail: dict[str, Any]) -> dict[str, Any]:
     return {key: detail.get(key) for key in allowed}
 
 
+def _is_placeholder_claim(claim: Any) -> bool:
+    return str(getattr(claim, "notes", "")).startswith("系统占位审核项：")
+
+
 MANUAL_LABELS = {"normal", "conflict", "duplicate", "superseded", "to_delete", "scan_error", "unscanned"}
 
 
@@ -574,7 +578,10 @@ def create_app(
             if cached is not None:
                 return cached
         documents = ctx().catalog.list()
-        claims = ctx().store.list_claims(limit=100000)
+        claims = [
+            claim for claim in ctx().store.list_claims(limit=100000)
+            if not _is_placeholder_claim(claim)
+        ]
         pending = ctx().store.pending_reviews(limit=100000)
         category_counts = Counter(
             (record.metadata.get("category") or category_for(record.name))
@@ -766,11 +773,14 @@ def create_app(
             return cached
         records = ctx().catalog.list()
         doc_map = {record.doc_id: record for record in records}
-        items = ctx().store.list_claims(
-            lifecycle_status=lifecycle_status,
-            verification_status=verification_status,
-            limit=100000,
-        )
+        items = [
+            claim for claim in ctx().store.list_claims(
+                lifecycle_status=lifecycle_status,
+                verification_status=verification_status,
+                limit=100000,
+            )
+            if not _is_placeholder_claim(claim)
+        ]
         search_lower = search.strip().casefold()
         filtered = []
         for claim in items:

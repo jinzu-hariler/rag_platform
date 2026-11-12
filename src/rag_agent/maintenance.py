@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
 import re
 import uuid
 from dataclasses import asdict, dataclass
@@ -18,6 +19,11 @@ LIFECYCLE_STATUSES = {"active", "historical", "superseded", "retracted"}
 VERIFICATION_STATUSES = {"verified", "unverified", "contested"}
 AUTO_RELATION_THRESHOLD = 0.82
 REVIEW_THRESHOLD = 0.65
+DEFAULT_DOMAIN_KEYWORDS = (
+    "广告", "媒介", "投放", "品牌", "营销", "媒体", "受众", "转化", "曝光",
+    "创意", "平台", "视频", "搜索", "户外", "市场", "行业", "传播", "程序化",
+    "活动", "规则", "advertising", "media", "marketing", "campaign",
+)
 
 
 class ClaimExtractionError(ValueError):
@@ -150,6 +156,15 @@ def _similarity(left: str, right: str) -> float:
     return len(left_terms & right_terms) / len(left_terms | right_terms)
 
 
+def _has_domain_signal(text: str, metadata: dict[str, Any]) -> bool:
+    configured = os.environ.get("RAG_DOMAIN_KEYWORDS", "")
+    keywords = tuple(
+        item.strip() for item in configured.split(",") if item.strip()
+    ) or DEFAULT_DOMAIN_KEYWORDS
+    haystack = f"{metadata.get('filename', '')} {text}".casefold()
+    return any(keyword.casefold() in haystack for keyword in keywords)
+
+
 class MaintenanceStore:
     """Claim ledger and review queue sharing the document catalog database."""
 
@@ -178,6 +193,43 @@ class MaintenanceStore:
             return connection.execute(
                 "SELECT 1 FROM claim_extractions WHERE version_id = ?", (version_id,)
             ).fetchone() is not None
+
+    def has_only_placeholder_claims(self, version_id: str) -> bool:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT notes FROM claims WHERE version_id = ?", (version_id,)
+            ).fetchall()
+        return bool(rows) and all(
+            str(row["notes"] or "").startswith("系统占位审核项：") for row in rows
+        )
+
+    def invalidate_version_claims(self, version_id: str) -> int:
+        """Retract claims produced for a document outside the configured domain."""
+
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT claim_id FROM claims WHERE version_id = ?", (version_id,)
+            ).fetchall()
+            claim_ids = [row["claim_id"] for row in rows]
+            if not claim_ids:
+                return 0
+            placeholders = ", ".join("?" for _ in claim_ids)
+            connection.execute(
+                f"DELETE FROM review_tasks WHERE claim_id IN ({placeholders}) "
+                f"OR other_claim_id IN ({placeholders})",
+                [*claim_ids, *claim_ids],
+            )
+            connection.execute(
+                f"DELETE FROM claim_relations WHERE source_claim_id IN ({placeholders}) "
+                f"OR target_claim_id IN ({placeholders})",
+                [*claim_ids, *claim_ids],
+            )
+            connection.execute(
+                f"UPDATE claims SET lifecycle_status = 'retracted', "
+                f"notes = ? WHERE claim_id IN ({placeholders})",
+                ["系统判定：文章未表现出配置知识域相关性，原抽取声明已撤回。", *claim_ids],
+            )
+            return len(claim_ids)
 
     def mark_extracted(self, version_id: str, claim_count: int, extracted_at: str) -> None:
         with self._connect() as connection:
@@ -615,6 +667,8 @@ class MaintenanceStore:
         for claim in candidates:
             if claim.document_lifecycle == "deleted":
                 continue
+            if claim.notes.startswith("系统占位审核项："):
+                continue
             if not claim.extraction_complete:
                 continue
             if claim.lifecycle_status not in statuses:
@@ -696,7 +750,17 @@ class MaintenancePipeline:
     def extract_document(self, doc_id: str, *, skip_relations: bool = False) -> dict[str, Any]:
         version_id = self.catalog.current_version_id(doc_id)
         record = self.catalog.get(doc_id)
-        if self.store.has_claims(version_id):
+        text = self.catalog.read_version(version_id)
+        extracted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        document_metadata = dict(record.metadata)
+        document_metadata.setdefault("doc_id", record.doc_id)
+        document_metadata.setdefault("filename", record.name)
+        domain_relevant = _has_domain_signal(text, document_metadata)
+        if self.store.has_claims(version_id) and (
+            domain_relevant
+            or self.store.has_only_placeholder_claims(version_id)
+            or document_metadata.get("maintenance_manual_label_version") == record.version
+        ):
             return {
                 "doc_id": doc_id,
                 "version_id": version_id,
@@ -706,11 +770,8 @@ class MaintenancePipeline:
                 "claim_ids": [],
                 "pending_reviews": 0,
             }
-        text = self.catalog.read_version(version_id)
-        extracted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        document_metadata = dict(record.metadata)
-        document_metadata.setdefault("doc_id", record.doc_id)
-        document_metadata.setdefault("filename", record.name)
+        if not domain_relevant:
+            self.store.invalidate_version_claims(version_id)
         filename_anchor = _filename_date(record.name)
         if filename_anchor:
             document_metadata.setdefault("filename_date_candidate", filename_anchor)
@@ -718,7 +779,8 @@ class MaintenancePipeline:
             record.mtime_ns / 1_000_000_000, timezone.utc
         ).date().isoformat()
         new_claims: list[ClaimRecord] = []
-        for chunk_id, chunk in chunk_document(text):
+        chunks = chunk_document(text) if domain_relevant else []
+        for chunk_id, chunk in chunks:
             raw_claims = self.agent.extract_claims(chunk, document_metadata)
             for raw in raw_claims:
                 if not isinstance(raw, dict):
@@ -745,14 +807,47 @@ class MaintenancePipeline:
                     extracted_at=extracted_at,
                 ))
 
+        fallback_claim_id: str | None = None
+        if not new_claims:
+            # 没有抽取出声明不能等同于“正常”。生成一条不可检索的审核占位项，
+            # 让人工确认文章是否应该保留、删除或标记为其他状态。
+            fallback_chunks = chunk_document(text)
+            fallback_chunk_id, fallback_chunk = (
+                fallback_chunks[0] if fallback_chunks else ("chunk_0001", "（空文档）")
+            )
+            fallback_claim = self.store._insert_claim(
+                doc_id=doc_id,
+                version_id=version_id,
+                chunk_id=fallback_chunk_id,
+                item={
+                    "subject": "文档内容",
+                    "predicate": "可维护性",
+                    "object": "未能抽取可信声明",
+                    "quote": fallback_chunk,
+                    "_source_chunk": fallback_chunk,
+                    "confidence": 0.0,
+                    "authority_level": "unknown",
+                    "notes": "系统占位审核项：原文未抽取出可验证声明，不参与知识检索。",
+                },
+                extracted_at=extracted_at,
+            )
+            new_claims.append(fallback_claim)
+            fallback_claim_id = fallback_claim.claim_id
+
         existing = [] if skip_relations else [claim for claim in self.store.list_claims(limit=100000)
                     if claim.lifecycle_status == "active"
                     and claim.document_lifecycle != "deleted"
-                    and claim.extraction_complete]
-        existing.extend(new_claims)
+                    and claim.extraction_complete
+                    and not claim.notes.startswith("系统占位审核项：")]
+        existing.extend(
+            claim for claim in new_claims
+            if not claim.notes.startswith("系统占位审核项：")
+        )
         pairs: list[dict[str, Any]] = []
         seen_pairs: set[tuple[str, str]] = set()
         for claim in new_claims:
+            if claim.notes.startswith("系统占位审核项："):
+                continue
             scored: list[tuple[float, ClaimRecord]] = []
             new_text = f"{claim.subject} {claim.predicate} {claim.object} {claim.market or ''} {claim.platform or ''} {claim.objective or ''}"
             for old in existing:
@@ -778,6 +873,8 @@ class MaintenancePipeline:
 
         for claim in new_claims:
             review_reason = uncertain_claims.get(claim.claim_id)
+            if claim.claim_id == fallback_claim_id:
+                review_reason = "原文未能抽取可信声明，需人工确认文章是否保留"
             if claim.extraction_confidence < REVIEW_THRESHOLD:
                 review_reason = review_reason or "extraction confidence is below the review threshold"
             if review_reason:
@@ -795,6 +892,7 @@ class MaintenancePipeline:
             "created": len(new_claims),
             "skipped": False,
             "claim_ids": [claim.claim_id for claim in new_claims],
+            "fallback_review": fallback_claim_id is not None,
             "candidate_pairs": len(pairs),
             "pending_reviews": pending_count,
         }
@@ -803,11 +901,14 @@ class MaintenancePipeline:
         """Recheck relations after a full scan has inserted all current claims."""
 
         new_claims = [claim for claim in self.store.list_claims(doc_id=doc_id, limit=100000)
-                      if claim.lifecycle_status == "active" and claim.document_lifecycle != "deleted"]
+                      if claim.lifecycle_status == "active"
+                      and claim.document_lifecycle != "deleted"
+                      and not claim.notes.startswith("系统占位审核项：")]
         existing = [claim for claim in self.store.list_claims(limit=100000)
                     if claim.lifecycle_status == "active"
                     and claim.document_lifecycle != "deleted"
-                    and claim.extraction_complete]
+                    and claim.extraction_complete
+                    and not claim.notes.startswith("系统占位审核项：")]
         pairs: list[dict[str, Any]] = []
         seen_pairs: set[tuple[str, str]] = set()
         for claim in new_claims:

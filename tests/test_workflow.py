@@ -130,7 +130,7 @@ def test_low_confidence_relation_is_still_sent_to_manual_review(tmp_path: Path) 
     assert item["pending_reviews"][0]["confidence"] == 0.2
 
 
-def test_full_scan_processes_unchanged_documents_and_marks_normal(tmp_path: Path) -> None:
+def test_full_scan_processes_unchanged_documents_and_sends_empty_extraction_to_review(tmp_path: Path) -> None:
     catalog, store, planner = _run(tmp_path / "original", tmp_path / "catalog.sqlite3")
     (catalog.root / "one.md").write_text("没有结构化声明的说明。", encoding="utf-8")
     (catalog.root / "two.md").write_text("另一篇没有结构化声明的说明。", encoding="utf-8")
@@ -140,7 +140,8 @@ def test_full_scan_processes_unchanged_documents_and_marks_normal(tmp_path: Path
 
     assert report["mode"] == "full_scan"
     assert report["reconcile"]["processed"] == 2
-    assert all(item["labels"] == ["normal"] for item in report["documents"])
+    assert all(item["labels"] == ["pending_review"] for item in report["documents"])
+    assert all(item["maintenance_gate"] == "pending_review" for item in report["documents"])
 
 
 def test_full_scan_can_limit_documents_for_a_connection_check(tmp_path: Path) -> None:
@@ -191,7 +192,7 @@ def test_manual_maintenance_scan_counts_as_modified_not_unchanged(tmp_path: Path
 
 def test_failed_scan_is_not_labeled_as_normal_or_pending_approval(tmp_path: Path) -> None:
     catalog, store, planner = _run(tmp_path / "original", tmp_path / "catalog.sqlite3")
-    (catalog.root / "new.md").write_text("待扫描的来源文档。", encoding="utf-8")
+    (catalog.root / "new.md").write_text("广告媒介待扫描的来源文档。", encoding="utf-8")
 
     report = process_changed_documents(catalog, store, FailedWorkflowAgent(), planner)
 

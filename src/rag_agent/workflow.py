@@ -188,6 +188,8 @@ def process_changed_documents(
             reasons.append("发现重复或可能的替代关系")
         if "scan_error" in labels:
             reasons.append(f"扫描失败：{extraction.get('error', '未知错误')}")
+        if "pending_review" in labels and not reasons:
+            reasons.append("原文未能抽取可信声明，需人工审批")
         if not reasons:
             reasons.append("未发现需要人工审批的关系")
         scan_failed = bool(extraction.get("error"))

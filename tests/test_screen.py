@@ -106,6 +106,39 @@ def test_unscanned_documents_show_explicit_label(tmp_path: Path) -> None:
     assert response["items"][0]["metadata"]["maintenance_labels"] == ["未扫描"]
 
 
+def test_document_without_extractable_claim_enters_manual_review(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    client = TestClient(app)
+    created = client.post("/api/documents", json={
+        "relative_path": "乱写测试.md",
+        "content": "蜜雪冰城甜蜜蜜，aaa bbb ccc。",
+    }).json()
+
+    class NoClaimAgent:
+        def extract_claims(self, chunk, metadata):
+            return []
+
+        def classify_relations(self, pairs):
+            return []
+
+    screen_module.process_changed_documents(
+        app.state.context.catalog,
+        app.state.context.store,
+        NoClaimAgent(),
+        screen_module.KnowledgeBaseOperationPlanner(),
+    )
+    app.state.context.cache.clear()
+
+    document = client.get(f"/api/documents/{created['doc_id']}").json()
+    reviews = client.get("/api/reviews").json()
+    claims = client.get("/api/claims").json()
+
+    assert document["metadata"]["maintenance_labels"] == ["待人工审批"]
+    assert reviews["total"] == 1
+    assert reviews["items"][0]["new_document_title"] == "乱写测试.md"
+    assert claims["total"] == 0
+
+
 def test_health_does_not_expose_database_credentials(tmp_path: Path) -> None:
     app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
     app.state.context.db = "postgresql://postgres:secret-password@db.example/postgres"
