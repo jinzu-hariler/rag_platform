@@ -134,11 +134,22 @@ def process_changed_documents(
         changed = [item for item in changed if item[0].doc_id in document_ids]
     pipeline = MaintenancePipeline(catalog, store, agent)
     extraction_results: dict[str, dict[str, Any]] = {}
-    if force_all and changed:
-        workers = max(1, min(12, int(os.environ.get("RAG_FULL_SCAN_WORKERS", "8"))))
+    parallel_extraction = not force_all and len(changed) > 1
+    if (force_all or parallel_extraction) and changed:
+        worker_env = "RAG_FULL_SCAN_WORKERS" if force_all else "RAG_SCAN_WORKERS"
+        default_workers = 8 if force_all else 4 if catalog.database.dialect == "postgresql" else 1
+        try:
+            configured_workers = int(os.environ.get(worker_env, str(default_workers)))
+        except ValueError:
+            configured_workers = default_workers
+        workers = max(1, min(12, configured_workers))
+
         def extract_one(record: Any) -> tuple[str, dict[str, Any]]:
             try:
-                return record.doc_id, pipeline.extract_document(record.doc_id, skip_relations=True)
+                return record.doc_id, pipeline.extract_document(
+                    record.doc_id,
+                    skip_relations=force_all,
+                )
             except Exception as exc:
                 return record.doc_id, {
                     "doc_id": record.doc_id,
@@ -147,19 +158,20 @@ def process_changed_documents(
                     "skipped": False,
                     "error": str(exc),
                 }
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="screen-full-scan") as executor:
+        thread_prefix = "screen-full-scan" if force_all else "screen-parallel-scan"
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=thread_prefix) as executor:
             futures = [executor.submit(extract_one, record) for record, _ in changed]
             for future in as_completed(futures):
                 doc_id, result = future.result()
                 extraction_results[doc_id] = result
                 if progress_callback is not None:
                     progress_callback(result)
-        if progress_callback is not None:
+        if progress_callback is not None and force_all:
             progress_callback({"phase": "finalizing"})
     documents: list[dict[str, Any]] = []
     for record, change_type in changed:
         try:
-            extraction = extraction_results.get(record.doc_id) if force_all else None
+            extraction = extraction_results.get(record.doc_id) if (force_all or parallel_extraction) else None
             if extraction is None:
                 extraction = pipeline.extract_document(record.doc_id)
             if force_all and reconcile_relations and "error" not in extraction:
@@ -253,7 +265,7 @@ def process_changed_documents(
             "maintenance_gate": maintenance_gate,
             "knowledge_base_operation": operation.as_dict(),
         })
-        if progress_callback is not None and not force_all:
+        if progress_callback is not None and not force_all and not parallel_extraction:
             progress_callback(extraction)
 
     if document_ids is None:

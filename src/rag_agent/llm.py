@@ -49,6 +49,10 @@ class ModelSettings:
     model: str
     wire_api: str = "auto"
     timeout_seconds: int = 90
+    extract_model: str | None = None
+    review_model: str | None = None
+    extract_max_tokens: int = 1600
+    review_max_tokens: int = 1800
 
     @classmethod
     def from_environment(cls, env_file: str | Path | None = ".env") -> "ModelSettings":
@@ -61,11 +65,25 @@ class ModelSettings:
             raise ModelConfigurationError(
                 "missing model configuration: " + ", ".join(missing)
             )
+        model = os.environ["OPENAI_MODEL"]
+
+        def env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+            try:
+                value = int(os.environ.get(name, str(default)))
+            except ValueError:
+                value = default
+            return max(minimum, min(maximum, value))
+
         return cls(
             base_url=os.environ["OPENAI_BASE_URL"].rstrip("/"),
             api_key=os.environ["OPENAI_API_KEY"],
-            model=os.environ["OPENAI_MODEL"],
+            model=model,
             wire_api=os.environ.get("OPENAI_WIRE_API", "auto").strip().casefold(),
+            timeout_seconds=env_int("OPENAI_TIMEOUT_SECONDS", 90, 10, 600),
+            extract_model=os.environ.get("OPENAI_EXTRACT_MODEL") or model,
+            review_model=os.environ.get("OPENAI_REVIEW_MODEL") or model,
+            extract_max_tokens=env_int("OPENAI_EXTRACT_MAX_TOKENS", 1600, 400, 8000),
+            review_max_tokens=env_int("OPENAI_REVIEW_MAX_TOKENS", 1800, 400, 8000),
         )
 
 
@@ -79,9 +97,9 @@ class OpenAICompatibleClient:
     def from_environment(cls, env_file: str | Path | None = ".env") -> "OpenAICompatibleClient":
         return cls(ModelSettings.from_environment(env_file))
 
-    def _endpoint(self) -> str:
+    def _endpoint(self, wire_api: str | None = None) -> str:
         base = self.settings.base_url
-        if self._wire_api() == "responses":
+        if (wire_api or self._wire_api()) == "responses":
             if base.endswith("/responses"):
                 return base
             if base.endswith("/v1"):
@@ -93,11 +111,12 @@ class OpenAICompatibleClient:
             return base + "/chat/completions"
         return base + "/v1/chat/completions"
 
-    def _wire_api(self) -> str:
+    def _wire_api(self, model: str | None = None) -> str:
         configured = self.settings.wire_api
         if configured in {"responses", "chat", "chat_completions", "chat-completions"}:
             return "responses" if configured == "responses" else "chat_completions"
-        return "responses" if self.settings.model.casefold().startswith(("gpt-5", "gpt-6")) else "chat_completions"
+        selected_model = model or self.settings.model
+        return "responses" if selected_model.casefold().startswith(("gpt-5", "gpt-6")) else "chat_completions"
 
     @staticmethod
     def _responses_input(system: str, user: str) -> list[dict[str, Any]]:
@@ -106,11 +125,21 @@ class OpenAICompatibleClient:
             {"role": "user", "content": [{"type": "input_text", "text": user}]},
         ]
 
-    def complete(self, system: str, user: str, *, max_tokens: int = 3000) -> str:
-        model = self.settings.model.casefold()
-        if self._wire_api() == "responses":
+    def complete(
+        self,
+        system: str,
+        user: str,
+        *,
+        max_tokens: int = 3000,
+        model_name: str | None = None,
+    ) -> str:
+        selected_model = model_name or self.settings.model
+        model = selected_model.casefold()
+        wire_api = self._wire_api(selected_model)
+        endpoint = self._endpoint(wire_api)
+        if wire_api == "responses":
             request_body: dict[str, Any] = {
-                "model": self.settings.model,
+                "model": selected_model,
                 "input": self._responses_input(system, user),
                 "max_output_tokens": max_tokens,
                 "stream": True,
@@ -119,7 +148,7 @@ class OpenAICompatibleClient:
             }
         else:
             request_body = {
-                "model": self.settings.model,
+                "model": selected_model,
                 "response_format": {"type": "json_object"},
                 "messages": [
                     {"role": "system", "content": system},
@@ -133,29 +162,29 @@ class OpenAICompatibleClient:
                 request_body["max_tokens"] = max_tokens
         body = json.dumps(request_body).encode("utf-8")
         request = urllib.request.Request(
-            self._endpoint(),
+            endpoint,
             data=body,
             headers={
                 "Authorization": f"Bearer {self.settings.api_key}",
                 "Content-Type": "application/json",
-                "Accept": "text/event-stream" if self._wire_api() == "responses" else "application/json",
+                "Accept": "text/event-stream" if wire_api == "responses" else "application/json",
                 "User-Agent": "rag-agent-maintenance/0.1",
             },
             method="POST",
         )
         try:
             with urllib.request.urlopen(request, timeout=self.settings.timeout_seconds) as response:
-                if self._wire_api() == "responses":
+                if wire_api == "responses":
                     return self._read_responses_stream(response)
                 payload = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = self._http_error_detail(exc)
-            raise ModelRequestError(f"model endpoint {self._endpoint()} returned HTTP {exc.code}: {detail}") from None
+            raise ModelRequestError(f"model endpoint {endpoint} returned HTTP {exc.code}: {detail}") from None
         except urllib.error.URLError as exc:
             raise ModelRequestError(f"model endpoint connection failed: {exc.reason}") from None
         except (TimeoutError, json.JSONDecodeError) as exc:
             raise ModelRequestError(f"invalid model response: {type(exc).__name__}") from None
-        if self._wire_api() == "responses":
+        if wire_api == "responses":
             content = payload.get("output_text")
             if not isinstance(content, str):
                 output = payload.get("output")
@@ -299,7 +328,12 @@ class OpenAICompatibleClient:
         parsed = None
         for attempt in range(3):
             try:
-                parsed = self._json_object(self.complete(system, user))
+                parsed = self._json_object(self.complete(
+                    system,
+                    user,
+                    max_tokens=self.settings.extract_max_tokens,
+                    model_name=self.settings.extract_model,
+                ))
                 break
             except ModelRequestError:
                 if attempt == 2:
@@ -337,7 +371,12 @@ class OpenAICompatibleClient:
         parsed = None
         for attempt in range(3):
             try:
-                parsed = self._json_object(self.complete(system, user, max_tokens=3000))
+                parsed = self._json_object(self.complete(
+                    system,
+                    user,
+                    max_tokens=self.settings.review_max_tokens,
+                    model_name=self.settings.review_model,
+                ))
                 break
             except ModelRequestError:
                 if attempt == 2:
