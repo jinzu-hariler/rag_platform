@@ -344,12 +344,15 @@ class LocalDocumentCatalog:
         stat, digest = self._snapshot(path)
         doc_id = stable_doc_id(relative_path)
         timestamp = now or utc_now()
-        metadata_json = json.dumps(dict(metadata or {}), ensure_ascii=False, sort_keys=True)
+        metadata_dict = dict(metadata or {})
+        metadata_json = json.dumps(metadata_dict, ensure_ascii=False, sort_keys=True)
         with _WRITE_LOCK, self._connect() as connection:
             row = connection.execute(
                 "SELECT * FROM documents WHERE doc_id = ?", (doc_id,)
             ).fetchone()
             if row is None:
+                metadata_dict["maintenance_needs_scan"] = True
+                metadata_json = json.dumps(metadata_dict, ensure_ascii=False, sort_keys=True)
                 connection.execute(
                     """INSERT INTO documents
                     (doc_id, relative_path, name, content_hash, size_bytes, mtime_ns,
@@ -366,6 +369,10 @@ class LocalDocumentCatalog:
                 # Preserve catalog metadata when a caller does not supply a new value.
                 if metadata is None:
                     metadata_json = row["metadata_json"]
+                if created:
+                    changed_metadata = json.loads(metadata_json or "{}")
+                    changed_metadata["maintenance_needs_scan"] = True
+                    metadata_json = json.dumps(changed_metadata, ensure_ascii=False, sort_keys=True)
                 connection.execute(
                     """UPDATE documents SET name = ?, content_hash = ?, size_bytes = ?,
                     mtime_ns = ?, lifecycle = 'active', version = ?, metadata_json = ?,
@@ -421,7 +428,9 @@ class LocalDocumentCatalog:
         if path.exists():
             raise FileExistsError(path)
         self._atomic_write(path, content)
-        record, _ = self._upsert_file(normalized, metadata=metadata)
+        initial_metadata = dict(metadata or {})
+        initial_metadata.setdefault("maintenance_needs_scan", True)
+        record, _ = self._upsert_file(normalized, metadata=initial_metadata)
         return record
 
     def update(self, doc_id: str, content: str, *, metadata: Mapping[str, Any] | None = None) -> DocumentRecord:
@@ -437,6 +446,7 @@ class LocalDocumentCatalog:
                 "maintenance_labels": ["unscanned"],
                 "maintenance_status": "unscanned",
                 "maintenance_gate": "blocked",
+                "maintenance_needs_scan": True,
                 "pending_review_count": 0,
             })
             for key in ("maintenance_error", "maintenance_version", "maintenance_scanned_at"):
@@ -587,19 +597,21 @@ class LocalDocumentCatalog:
         """Hash the source tree and update the catalog without remote side effects."""
 
         observed: dict[str, tuple[Path, os.stat_result, str]] = {}
+        known = {record.relative_path: record for record in self.list()}
         for path in sorted(self.root.rglob("*")):
             if not path.is_file() or path.is_symlink() or path.resolve() == self.database.sqlite_path:
                 continue
             if path.suffix.lower() not in self.extensions:
                 continue
             relative = path.relative_to(self.root).as_posix()
+            # 内容哈希是版本判断的唯一依据。文件系统的 mtime 精度可能不足，
+            # 连续保存同长度内容时不能仅凭 size + mtime 复用旧 hash。
             stat, digest = self._snapshot(path)
             observed[relative] = (path, stat, digest)
 
         added: list[DocumentRecord] = []
         modified: list[DocumentRecord] = []
         unchanged: list[DocumentRecord] = []
-        known = {record.relative_path: record for record in self.list()}
         timestamp = utc_now()
 
         for relative in sorted(observed):
@@ -616,8 +628,12 @@ class LocalDocumentCatalog:
                 current, _ = self._upsert_file(relative, now=timestamp)
                 modified.append(current)
             else:
-                # Keep file statistics current even if content did not change.
-                current, _ = self._upsert_file(relative, now=timestamp)
+                # Avoid a database write for the common unchanged case. A stat
+                # change with identical content still refreshes the catalog.
+                if record.size_bytes != stat.st_size or record.mtime_ns != stat.st_mtime_ns:
+                    current, _ = self._upsert_file(relative, now=timestamp)
+                else:
+                    current = record
                 unchanged.append(current)
 
         missing: list[DocumentRecord] = []

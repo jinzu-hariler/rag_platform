@@ -173,6 +173,22 @@ def test_saved_document_is_processed_by_next_incremental_scan(tmp_path: Path) ->
     assert catalog.get(record.doc_id).metadata["maintenance_version"] == 2
 
 
+def test_manual_maintenance_scan_counts_as_modified_not_unchanged(tmp_path: Path) -> None:
+    catalog, store, planner = _run(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    (catalog.root / "manual.md").write_text("没有结构化声明的说明。", encoding="utf-8")
+    first = process_changed_documents(catalog, store, WorkflowAgent(), planner)
+    record = catalog.get(first["documents"][0]["doc_id"])
+
+    catalog.update_metadata(
+        record.doc_id,
+        {**record.metadata, "maintenance_needs_scan": True},
+    )
+    second = process_changed_documents(catalog, store, WorkflowAgent(), planner)
+
+    assert second["reconcile"]["modified"] == 1
+    assert second["reconcile"]["unchanged"] == 0
+
+
 def test_failed_scan_is_not_labeled_as_normal_or_pending_approval(tmp_path: Path) -> None:
     catalog, store, planner = _run(tmp_path / "original", tmp_path / "catalog.sqlite3")
     (catalog.root / "new.md").write_text("待扫描的来源文档。", encoding="utf-8")

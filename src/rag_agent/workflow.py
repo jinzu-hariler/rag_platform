@@ -258,7 +258,10 @@ def process_changed_documents(
         summary = {
             "added": len(reconciliation.added),
             "modified": len(reconciliation.modified) + maintenance_modified,
-            "unchanged": len(reconciliation.unchanged),
+            "unchanged": sum(
+                record.doc_id not in maintenance_modified_ids
+                for record in reconciliation.unchanged
+            ),
             "missing": len(reconciliation.missing),
         }
     else:
@@ -267,7 +270,10 @@ def process_changed_documents(
             "added": sum(record.doc_id in selected for record in reconciliation.added),
             "modified": sum(record.doc_id in selected for record in reconciliation.modified)
                 + len(maintenance_modified_ids & selected),
-            "unchanged": sum(record.doc_id in selected for record in reconciliation.unchanged),
+            "unchanged": sum(
+                record.doc_id in selected and record.doc_id not in maintenance_modified_ids
+                for record in reconciliation.unchanged
+            ),
             "missing": sum(record.doc_id in selected for record in reconciliation.missing),
         }
     return {
