@@ -133,6 +133,7 @@ class LocalDocumentCatalog:
                     market TEXT,
                     platform TEXT,
                     objective TEXT,
+                    comparison_key TEXT NOT NULL DEFAULT '',
                     valid_from TEXT,
                     valid_to TEXT,
                     published_at TEXT,
@@ -220,6 +221,18 @@ class LocalDocumentCatalog:
                 connection.execute(
                     "ALTER TABLE claims ADD COLUMN decay_anchor_source TEXT NOT NULL DEFAULT 'unknown'"
                 )
+            if "comparison_key" not in claim_columns:
+                connection.execute(
+                    "ALTER TABLE claims ADD COLUMN comparison_key TEXT NOT NULL DEFAULT ''"
+                )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_claims_comparison_key "
+                "ON claims(comparison_key, lifecycle_status)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_claims_relation_scope "
+                "ON claims(predicate, market, platform, objective, lifecycle_status)"
+            )
             if "effective_at" not in review_columns:
                 connection.execute("ALTER TABLE review_tasks ADD COLUMN effective_at TEXT")
 

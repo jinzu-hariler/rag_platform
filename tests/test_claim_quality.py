@@ -167,3 +167,29 @@ def test_quality_audit_removes_high_confidence_relation_placeholder(tmp_path: Pa
 
     assert report["removed_stale_relation_reviews"] == 1
     assert store.pending_reviews() == []
+
+
+def test_model_confidence_is_capped_by_deterministic_quote_support(tmp_path: Path) -> None:
+    class WeakEvidenceAgent:
+        def extract_claims(self, chunk: str, metadata: dict[str, object]) -> list[dict[str, object]]:
+            return [{
+                "subject": "完全未出现在引文的主体",
+                "predicate": "完全未出现在引文的关系",
+                "object": "完全未出现在引文的结论",
+                "quote": "广告投放趋势是短视频。",
+                "confidence": 0.99,
+            }]
+
+        def classify_relations(self, pairs: list[dict[str, object]]) -> list[dict[str, object]]:
+            return []
+
+    catalog = LocalDocumentCatalog(tmp_path / "knowledge", tmp_path / "claims.sqlite3")
+    record = catalog.create("广告行业测试.md", "广告投放趋势是短视频。")
+    store = MaintenanceStore(catalog.db_path)
+
+    result = MaintenancePipeline(catalog, store, WeakEvidenceAgent()).extract_document(record.doc_id)
+
+    claim, = store.list_claims(doc_id=record.doc_id)
+    assert claim.extraction_confidence < 0.65
+    assert result["pending_reviews"] == 1
+    assert "证据校验支持度" in claim.notes

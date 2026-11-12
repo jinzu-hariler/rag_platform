@@ -25,6 +25,8 @@ const selectedReview = ref(null)
 const reviewLabel = ref('normal')
 const processRunning = ref(false)
 const scanningDocumentId = ref('')
+const selectedDocuments = ref([])
+const scanProgressVisible = ref(false)
 const lastProcess = ref(null)
 const versionDialog = ref(false)
 const versionRows = ref([])
@@ -41,6 +43,7 @@ const navItems = [
 
 const viewMeta = computed(() => navItems.find((item) => item.key === activeView.value) || navItems[0])
 const pendingCount = computed(() => dashboard.value.pending_reviews || 0)
+const scanBusy = computed(() => Boolean(dashboard.value.scan?.running || scanningDocumentId.value))
 const labelOptions = computed(() => {
   const keys = new Set(['normal', 'conflict', 'duplicate', 'superseded', 'scan_error', 'unscanned', 'to_delete', 'pending_review'])
   const labels = { normal: '正常', conflict: '冲突', duplicate: '重复', superseded: '已被更替', scan_error: '扫描失败', unscanned: '未扫描', to_delete: '待删除', pending_review: '待人工审批' }
@@ -60,7 +63,7 @@ const categoryGradient = computed(() => {
 })
 
 async function api(path, options = {}) {
-  const response = await fetch(path, { headers: { 'Content-Type': 'application/json', ...(options.headers || {}) }, ...options })
+  const response = await fetch(path, { cache: 'no-store', headers: { 'Content-Type': 'application/json', ...(options.headers || {}) }, ...options })
   const payload = await response.json().catch(() => ({}))
   if (!response.ok) throw new Error(payload.detail || `请求失败（${response.status}）`)
   return payload
@@ -82,7 +85,7 @@ async function pollScan() {
   try {
     await loadDashboard()
     const running = Boolean(dashboard.value.scan?.running)
-    if (running) await loadDocuments()
+    if (running || scanProgressVisible.value) await loadDocuments()
     if (wasScanRunning && !running) await Promise.all([loadDocuments(), loadClaims(), loadReviews()])
     wasScanRunning = running
   } catch (err) { error.value = err.message }
@@ -145,15 +148,35 @@ async function decideReview(item) {
   } catch (err) { ElMessage.error(err.message) }
 }
 function labelText(label) { return ({ normal: '正常', conflict: '冲突', duplicate: '重复', superseded: '已被更替', to_delete: '待删除', scan_error: '扫描失败', unscanned: '未扫描' })[label] || label }
+function handleDocumentSelection(rows) { selectedDocuments.value = rows }
+async function openScanProgress() {
+  scanProgressVisible.value = true
+  await loadDashboard()
+}
 async function scanDocument(record) {
   scanningDocumentId.value = record.doc_id
   try {
     const result = await api(`/api/documents/${encodeURIComponent(record.doc_id)}/scan`, { method: 'POST' })
     ElMessage.success(`“${record.name}”已加入单篇扫描`)
+    await openScanProgress()
     await refreshAll()
     return result
   } catch (err) { ElMessage.error(err.message || '单篇扫描失败') }
   finally { scanningDocumentId.value = '' }
+}
+async function scanSelectedDocuments() {
+  const records = selectedDocuments.value.filter((item) => item.lifecycle === 'active')
+  if (!records.length) return ElMessage.warning('请先选择至少一篇活跃文档')
+  try {
+    const result = await api('/api/documents/scan', {
+      method: 'POST',
+      body: JSON.stringify({ document_ids: records.map((item) => item.doc_id) }),
+    })
+    selectedDocuments.value = []
+    ElMessage.success(`已加入 ${result.queued || records.length} 篇文档的批量扫描`)
+    await openScanProgress()
+    await refreshAll()
+  } catch (err) { ElMessage.error(err.message || '批量扫描失败') }
 }
 async function runProcess(fullScan = false) {
   if (fullScan) {
@@ -164,6 +187,7 @@ async function runProcess(fullScan = false) {
   try {
     lastProcess.value = await api(`/api/process?full_scan=${fullScan}`, { method: 'POST' })
     ElMessage.success(fullScan ? `全量扫描已加入后台（${lastProcess.value.queued || 0} 篇）` : `增量扫描已加入后台（${lastProcess.value.queued || 0} 篇）`)
+    await openScanProgress()
     await refreshAll()
   }
   catch (err) { ElMessage.error(err.message) }
@@ -198,7 +222,7 @@ onMounted(async () => {
   await refreshAll()
   wasScanRunning = Boolean(dashboard.value.scan?.running)
   scanPollTimer = window.setInterval(() => {
-    if (dashboard.value.scan?.running) pollScan()
+    if (dashboard.value.scan?.running || scanProgressVisible.value) pollScan()
   }, 2000)
 })
 onUnmounted(() => { if (scanPollTimer) window.clearInterval(scanPollTimer) })
@@ -216,7 +240,7 @@ onUnmounted(() => { if (scanPollTimer) window.clearInterval(scanPollTimer) })
     </aside>
 
     <main class="main-stage">
-      <header class="topbar"><div><div class="eyebrow">SCREEN / KNOWLEDGE OPS</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台{{ dashboard.scan.run_type === 'incremental_scan' ? '增量' : dashboard.scan.run_type === 'document_scan' ? '单篇' : '全量' }}扫描中 {{ dashboard.scan.percent || 0 }}%</el-tag><el-tag v-else-if="dashboard.scan?.status === 'interrupted'" type="danger" size="small" effect="plain" class="scan-badge">上次扫描已中断</el-tag></p></div><div class="top-actions"><el-button circle text @click="refreshAll" title="刷新"><el-icon><Refresh /></el-icon></el-button><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></div></header>
+      <header class="topbar"><div><div class="eyebrow">SCREEN / KNOWLEDGE OPS</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台{{ dashboard.scan.run_type === 'incremental_scan' ? '增量' : dashboard.scan.run_type === 'document_scan' ? '单篇' : dashboard.scan.run_type === 'batch_scan' ? '批量' : '全量' }}扫描中 {{ dashboard.scan.percent || 0 }}%</el-tag><el-tag v-else-if="dashboard.scan?.status === 'interrupted'" type="danger" size="small" effect="plain" class="scan-badge">上次扫描已中断</el-tag></p></div><div class="top-actions"><el-button circle text @click="refreshAll" title="刷新"><el-icon><Refresh /></el-icon></el-button><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></div></header>
       <el-alert v-if="error" :title="error" type="error" show-icon closable @close="error = ''" class="page-alert" />
 
       <section v-if="activeView === 'dashboard'" class="view-content dashboard-view">
@@ -230,7 +254,7 @@ onUnmounted(() => { if (scanPollTimer) window.clearInterval(scanPollTimer) })
           <section class="content-panel category-panel"><div class="panel-heading"><div><h2>文档分类</h2><p>按文件名识别的原始知识分布</p></div><el-button text @click="switchView('documents')">查看文档 <el-icon><ArrowRight /></el-icon></el-button></div><div class="category-body"><div class="pie-chart" :style="{ background: categoryGradient }"><div class="pie-hole"><strong>{{ categoryTotal }}</strong><span>篇文档</span></div></div><div class="legend-list"><div v-for="(item, index) in categories" :key="item.name" class="legend-row"><i :class="`legend-dot dot-${index % 7}`"></i><span>{{ item.name }}</span><b>{{ item.value }}</b></div><div v-if="!categories.length" class="empty-copy">还没有文档分类数据</div></div></div></section>
           <section class="content-panel status-panel"><div class="panel-heading"><div><h2>维护状态</h2><p>当前声明的可用性分布</p></div></div><div class="status-list"><div class="status-row"><span><i class="status-dot green"></i>已核验</span><strong>{{ dashboard.verified_claims || 0 }}</strong><div class="status-track"><i :style="{ width: `${dashboard.claims_total ? dashboard.verified_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div><div class="status-row"><span><i class="status-dot amber"></i>未核验</span><strong>{{ dashboard.unverified_claims || 0 }}</strong><div class="status-track"><i class="amber-fill" :style="{ width: `${dashboard.claims_total ? dashboard.unverified_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div><div class="status-row"><span><i class="status-dot red"></i>存在争议</span><strong>{{ dashboard.contested_claims || 0 }}</strong><div class="status-track"><i class="red-fill" :style="{ width: `${dashboard.claims_total ? dashboard.contested_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div></div><div class="status-note"><el-icon><InfoFilled /></el-icon><span>待审批内容不会静默进入最终结论，可在“人工审批”中逐条处理。</span></div></section>
         </div>
-        <section class="content-panel activity-panel"><div class="panel-heading"><div><h2>本次扫描</h2><p>文件系统与维护台账的最新同步结果</p></div><el-tag :type="dashboard.scan?.running ? 'warning' : dashboard.scan?.status === 'failed' ? 'danger' : 'success'" effect="plain">{{ dashboard.scan?.running ? '进行中' : dashboard.scan?.status === 'completed' ? '已完成' : dashboard.scan?.status === 'interrupted' ? '已中断' : '已连接' }}</el-tag></div><div v-if="dashboard.scan?.total" class="scan-progress"><div class="scan-progress-meta"><span>{{ dashboard.scan.run_type === 'incremental_scan' ? '增量维护进度' : dashboard.scan.run_type === 'document_scan' ? '单篇维护进度' : '全量维护进度' }}</span><b>{{ dashboard.scan.completed || 0 }} / {{ dashboard.scan.total }} 篇</b></div><el-progress :percentage="dashboard.scan.percent || 0" :status="dashboard.scan.status === 'failed' ? 'exception' : dashboard.scan.running ? undefined : 'success'" /><small>成功 {{ dashboard.scan.succeeded || 0 }} · 失败 {{ dashboard.scan.failed || 0 }}<span v-if="dashboard.scan.error"> · {{ dashboard.scan.error }}</span></small></div><div class="scan-grid"><div><span>新增</span><strong>{{ dashboard.reconcile?.added || 0 }}</strong></div><div><span>修改</span><strong>{{ dashboard.reconcile?.modified || 0 }}</strong></div><div><span>未变化</span><strong>{{ dashboard.reconcile?.unchanged || 0 }}</strong></div><div><span>缺失</span><strong>{{ dashboard.reconcile?.missing || 0 }}</strong></div></div></section>
+        <section class="content-panel activity-panel"><div class="panel-heading"><div><h2>本次扫描</h2><p>文件系统与维护台账的最新同步结果</p></div><el-tag :type="dashboard.scan?.running ? 'warning' : dashboard.scan?.status === 'failed' ? 'danger' : 'success'" effect="plain">{{ dashboard.scan?.running ? '进行中' : dashboard.scan?.status === 'completed' ? '已完成' : dashboard.scan?.status === 'interrupted' ? '已中断' : '已连接' }}</el-tag></div><div v-if="dashboard.scan?.total" class="scan-progress"><div class="scan-progress-meta"><span>{{ dashboard.scan.run_type === 'incremental_scan' ? '增量维护进度' : dashboard.scan.run_type === 'document_scan' ? '单篇维护进度' : dashboard.scan.run_type === 'batch_scan' ? '批量维护进度' : '全量维护进度' }}</span><b>{{ dashboard.scan.completed || 0 }} / {{ dashboard.scan.total }} 篇</b></div><el-progress :percentage="dashboard.scan.percent || 0" :status="dashboard.scan.status === 'failed' ? 'exception' : dashboard.scan.running ? undefined : 'success'" /><small>成功 {{ dashboard.scan.succeeded || 0 }} · 失败 {{ dashboard.scan.failed || 0 }}<span v-if="dashboard.scan.error"> · {{ dashboard.scan.error }}</span></small></div><div class="scan-grid"><div><span>新增</span><strong>{{ dashboard.reconcile?.added || 0 }}</strong></div><div><span>修改</span><strong>{{ dashboard.reconcile?.modified || 0 }}</strong></div><div><span>未变化</span><strong>{{ dashboard.reconcile?.unchanged || 0 }}</strong></div><div><span>缺失</span><strong>{{ dashboard.reconcile?.missing || 0 }}</strong></div></div></section>
       </section>
 
       <section v-else-if="activeView === 'documents'" class="view-content">
@@ -242,16 +266,17 @@ onUnmounted(() => { if (scanPollTimer) window.clearInterval(scanPollTimer) })
             <el-select v-model="documentDraft.category" clearable placeholder="文档分类"><el-option v-for="item in categories" :key="item.name" :label="item.name" :value="item.name" /></el-select>
             <el-button type="primary" @click="applyDocumentFilters"><el-icon><Search /></el-icon>搜索</el-button>
           </div>
-          <div class="toolbar-actions"><el-button plain @click="purgeDeleted"><el-icon><Delete /></el-icon>清理过期软删除</el-button><el-button type="primary" @click="createDocument"><el-icon><Plus /></el-icon>新增文档</el-button></div>
+          <div class="toolbar-actions"><el-button plain :disabled="!selectedDocuments.length || scanBusy" @click="scanSelectedDocuments"><el-icon><VideoPlay /></el-icon>扫描已选{{ selectedDocuments.length ? `（${selectedDocuments.length}）` : '' }}</el-button><el-button plain @click="purgeDeleted"><el-icon><Delete /></el-icon>清理过期软删除</el-button><el-button type="primary" @click="createDocument"><el-icon><Plus /></el-icon>新增文档</el-button></div>
         </div>
         <div class="table-panel">
-          <el-table :data="documents.items" row-key="doc_id" empty-text="没有匹配的原始文档">
+          <el-table :data="documents.items" row-key="doc_id" empty-text="没有匹配的原始文档" @selection-change="handleDocumentSelection">
+            <el-table-column type="selection" width="48" :selectable="(row) => row.lifecycle === 'active'" />
             <el-table-column label="文档" min-width="350"><template #default="{ row }"><div class="doc-cell"><div class="file-icon"><el-icon><Document /></el-icon></div><div><b>{{ row.name }}</b><small>{{ row.relative_path }} · v{{ row.version }}</small></div></div></template></el-table-column>
             <el-table-column label="分类" width="150"><template #default="{ row }"><el-tag effect="plain" size="small">{{ row.category }}</el-tag></template></el-table-column>
             <el-table-column label="维护标签" min-width="210"><template #default="{ row }"><div class="tag-stack"><el-tag v-for="label in (row.metadata.maintenance_labels || [])" :key="label" :type="labelType(label)" size="small" effect="light">{{ label }}</el-tag><el-tooltip v-if="row.metadata.maintenance_error" :content="row.metadata.maintenance_error" placement="top"><el-tag type="danger" size="small">查看失败原因</el-tag></el-tooltip><span v-if="!(row.metadata.maintenance_labels || []).length" class="muted">未扫描</span></div></template></el-table-column>
             <el-table-column label="状态" width="100"><template #default="{ row }"><el-tag :type="statusType(row.lifecycle)" size="small">{{ displayStatus(row.lifecycle) }}</el-tag></template></el-table-column>
             <el-table-column label="大小" width="100"><template #default="{ row }">{{ formatBytes(row.size_bytes) }}</template></el-table-column>
-            <el-table-column label="操作" width="280" fixed="right"><template #default="{ row }"><el-button text type="primary" :loading="scanningDocumentId === row.doc_id" :disabled="row.lifecycle !== 'active' || Boolean(scanningDocumentId)" @click="scanDocument(row)">扫描</el-button><el-button text type="primary" @click="showVersions(row)">版本</el-button><el-button text type="primary" @click="editDocument(row)">编辑</el-button><el-button v-if="row.lifecycle === 'deleted'" text type="success" @click="restoreDocument(row)">恢复</el-button><el-button v-else text type="danger" @click="deleteDocument(row)">删除</el-button></template></el-table-column>
+            <el-table-column label="操作" width="280" fixed="right"><template #default="{ row }"><el-button text type="primary" :loading="scanningDocumentId === row.doc_id" :disabled="row.lifecycle !== 'active' || scanBusy" @click="scanDocument(row)">扫描</el-button><el-button text type="primary" :disabled="scanBusy" @click="showVersions(row)">版本</el-button><el-button text type="primary" :disabled="scanBusy" @click="editDocument(row)">编辑</el-button><el-button v-if="row.lifecycle === 'deleted'" text type="success" :disabled="scanBusy" @click="restoreDocument(row)">恢复</el-button><el-button v-else text type="danger" :disabled="scanBusy" @click="deleteDocument(row)">删除</el-button></template></el-table-column>
           </el-table>
           <div class="table-footer"><span>共 {{ documents.total }} 篇</span><el-pagination v-model:current-page="documentFilters.page" :page-size="documentFilters.page_size" :total="documents.total" layout="prev, pager, next" @current-change="loadDocuments" /></div>
         </div>
@@ -268,6 +293,13 @@ onUnmounted(() => { if (scanPollTimer) window.clearInterval(scanPollTimer) })
 
     <el-dialog v-model="documentDialog" :title="documentDialogTitle" width="720px" destroy-on-close><el-form ref="documentFormRef" label-position="top"><el-form-item label="相对路径" required><el-input v-model="documentForm.relative_path" :disabled="Boolean(documentForm.doc_id)" placeholder="例如：行业新闻_文章标题.md" /></el-form-item><el-form-item label="正文" required><el-input v-model="documentForm.content" type="textarea" :rows="16" placeholder="粘贴或输入 Markdown 原文" /></el-form-item></el-form><template #footer><el-button @click="documentDialog = false">取消</el-button><el-button type="primary" @click="saveDocument">保存文档</el-button></template></el-dialog>
     <el-dialog v-model="versionDialog" :title="`${versionDocument?.name || ''} · 版本历史`" width="680px"><el-table :data="versionRows" empty-text="没有版本记录"><el-table-column prop="version" label="版本" width="90"><template #default="{ row }"><el-tag :type="row.version === versionDocument?.version ? 'success' : 'info'">v{{ row.version }}{{ row.version === versionDocument?.version ? ' 当前' : '' }}</el-tag></template></el-table-column><el-table-column prop="created_at" label="创建时间" min-width="190" /><el-table-column prop="size_bytes" label="正文大小" width="110" /><el-table-column label="操作" width="110"><template #default="{ row }"><el-button text type="primary" :disabled="row.version === versionDocument?.version" @click="rollbackVersion(row)">回滚</el-button></template></el-table-column></el-table></el-dialog>
+    <el-dialog v-model="scanProgressVisible" title="维护扫描进度" width="520px" :close-on-click-modal="false" :close-on-press-escape="false" :show-close="!dashboard.scan?.running">
+      <div class="scan-dialog-copy">{{ dashboard.scan?.run_type === 'batch_scan' ? '正在处理已选文档' : dashboard.scan?.run_type === 'document_scan' ? '正在处理单篇文档' : dashboard.scan?.run_type === 'full_scan' ? '正在执行全量维护' : '正在执行增量维护' }}</div>
+      <el-progress :percentage="dashboard.scan?.percent || 0" :status="dashboard.scan?.status === 'failed' ? 'exception' : dashboard.scan?.running ? undefined : 'success'" :stroke-width="12" />
+      <div class="scan-dialog-meta"><span>{{ dashboard.scan?.completed || 0 }} / {{ dashboard.scan?.total || 0 }} 篇</span><span>成功 {{ dashboard.scan?.succeeded || 0 }} · 失败 {{ dashboard.scan?.failed || 0 }}</span></div>
+      <el-alert v-if="dashboard.scan?.error" :title="dashboard.scan.error" type="error" show-icon :closable="false" />
+      <template #footer><el-button v-if="!dashboard.scan?.running" type="primary" @click="scanProgressVisible = false">关闭</el-button><span v-else class="scan-dialog-live">扫描进行中，页面会自动更新</span></template>
+    </el-dialog>
     <el-drawer v-model="reviewDrawer" title="人工审批" size="640px"><template v-if="selectedReview"><div class="drawer-kicker">{{ selectedReview.proposed_relation === 'contradicts' ? '冲突候选' : selectedReview.proposed_relation === 'duplicate' ? '重复候选' : '低置信度声明' }} · 置信度 {{ Math.round((selectedReview.confidence || 0) * 100) }}%</div><h2>{{ selectedReview.new_document_title || '未命名文章' }}</h2><div class="drawer-section"><label>新文章原文</label><div class="source-content">{{ selectedReview.new_document_content || '暂无原文' }}</div></div><div class="drawer-section"><label>模型抽取的声明</label><blockquote>{{ selectedReview.new_quote }}</blockquote><p>{{ selectedReview.new_subject }} · {{ selectedReview.new_predicate }} · {{ selectedReview.new_object }}</p></div><div v-if="selectedReview.old_document_content" class="drawer-section"><label>对照文章：{{ selectedReview.old_document_title }}</label><div class="source-content">{{ selectedReview.old_document_content }}</div><blockquote>{{ selectedReview.old_quote }}</blockquote></div><div class="drawer-section"><label>选择文章最终标签</label><el-radio-group v-model="reviewLabel"><el-radio-button label="normal">正常</el-radio-button><el-radio-button label="conflict">冲突</el-radio-button><el-radio-button label="duplicate">重复</el-radio-button><el-radio-button label="superseded">已被更替</el-radio-button><el-radio-button label="to_delete">待删除</el-radio-button></el-radio-group></div><div class="drawer-actions"><el-button type="primary" @click="decideReview(selectedReview)">保存标签</el-button></div></template></el-drawer>
   </div>
 </template>

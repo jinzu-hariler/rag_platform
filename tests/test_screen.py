@@ -313,6 +313,46 @@ def test_single_document_scan_only_queues_selected_document(tmp_path: Path, monk
     assert app.state.context.catalog.get(second["doc_id"]).metadata["maintenance_status"] == "unscanned"
 
 
+def test_batch_document_scan_only_queues_selected_documents(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    client = TestClient(app)
+    first = client.post("/api/documents", json={"relative_path": "one.md", "content": "第一篇"}).json()
+    second = client.post("/api/documents", json={"relative_path": "two.md", "content": "第二篇"}).json()
+    third = client.post("/api/documents", json={"relative_path": "three.md", "content": "第三篇"}).json()
+
+    class AvailableModel:
+        pass
+
+    monkeypatch.setattr(
+        screen_module.OpenAICompatibleClient,
+        "from_environment",
+        classmethod(lambda cls, env_file: AvailableModel()),
+    )
+    seen: dict[str, object] = {}
+
+    def fake_process(catalog, store, agent, planner, **kwargs):
+        seen["document_ids"] = kwargs["document_ids"]
+        for doc_id in kwargs["document_ids"]:
+            kwargs["progress_callback"]({"doc_id": doc_id})
+        return {"reconcile": {"added": 0, "modified": 2, "unchanged": 0, "missing": 0, "processed": 2}}
+
+    monkeypatch.setattr(screen_module, "process_changed_documents", fake_process)
+    response = client.post("/api/documents/scan", json={"document_ids": [first["doc_id"], second["doc_id"]]})
+
+    assert response.status_code == 200
+    assert response.json()["mode"] == "batch_scan_queued"
+    assert response.json()["queued"] == 2
+    for _ in range(30):
+        state = client.get("/api/dashboard").json()["scan"]
+        if state["status"] == "completed":
+            break
+        time.sleep(0.02)
+    assert state["run_type"] == "batch_scan"
+    assert state["total"] == 2
+    assert seen["document_ids"] == {first["doc_id"], second["doc_id"]}
+    assert app.state.context.catalog.get(third["doc_id"]).metadata["maintenance_status"] == "unscanned"
+
+
 def test_startup_interrupts_finalizing_scan(tmp_path: Path) -> None:
     app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
     context = app.state.context

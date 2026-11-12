@@ -72,6 +72,10 @@ class RollbackPayload(BaseModel):
     version: int = Field(ge=1)
 
 
+class DocumentScanPayload(BaseModel):
+    document_ids: list[str] = Field(min_length=1, max_length=500)
+
+
 def category_for(name: str) -> str:
     known = (
         "行业新闻",
@@ -377,6 +381,7 @@ class ScreenContext:
         full_scan: bool,
         max_documents: int | None = None,
         document_id: str | None = None,
+        document_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         agent = OpenAICompatibleClient.from_environment(self.env_file)
         if full_scan:
@@ -393,8 +398,9 @@ class ScreenContext:
                     if record.doc_id not in known_ids
                     and record.metadata.get("maintenance_needs_scan") is True
                 )
-            if document_id is not None:
-                candidates = [record for record in candidates if record.doc_id == document_id]
+            selected_ids = document_ids or ({document_id} if document_id else None)
+            if selected_ids is not None:
+                candidates = [record for record in candidates if record.doc_id in selected_ids]
             queued = len(candidates)
             if max_documents is not None:
                 queued = min(queued, max_documents)
@@ -403,7 +409,7 @@ class ScreenContext:
                 return {"mode": "scan_running", "queued": 0, "run_id": current["run_id"]}
             run_id = self._create_scan_run(
                 queued,
-                "full_scan" if full_scan else "document_scan" if document_id else "incremental_scan",
+                "full_scan" if full_scan else "document_scan" if len(selected_ids or ()) == 1 else "batch_scan" if selected_ids else "incremental_scan",
             )
             self.scan_running = True
             self.scan_started_at = self.scan_state()["started_at"]
@@ -432,7 +438,8 @@ class ScreenContext:
         def run() -> None:
             try:
                 self.purge_expired_documents()
-                scan_mode = "full_scan" if full_scan else "document_scan" if document_id else "incremental_scan"
+                selected_ids = document_ids or ({document_id} if document_id else None)
+                scan_mode = "full_scan" if full_scan else "document_scan" if len(selected_ids or ()) == 1 else "batch_scan" if selected_ids else "incremental_scan"
                 self.scan_result = {"mode": scan_mode, "phase": "extracting"}
                 config = KnowledgeBaseConfig(
                     project=os.environ.get("VIKING_PROJECT", "FS_RAG"),
@@ -446,7 +453,7 @@ class ScreenContext:
                     progress_callback=on_progress,
                     max_documents=max_documents,
                     reconcile_relations=full_scan and max_documents is None,
-                    document_ids={document_id} if document_id else None,
+                    document_ids=selected_ids,
                 )
                 self.reconcile_summary = self.scan_result.get("reconcile")
                 self._update_scan_run(
@@ -459,7 +466,7 @@ class ScreenContext:
                 )
             except Exception as exc:
                 self.scan_result = {
-                    "mode": "full_scan_failed" if full_scan else "incremental_scan_failed",
+                    "mode": "full_scan_failed" if full_scan else "batch_scan_failed" if document_ids else "incremental_scan_failed",
                     "error": str(exc),
                 }
                 self._update_scan_run(
@@ -474,12 +481,14 @@ class ScreenContext:
                 self.scan_running = False
                 self.cache.clear()
 
-        thread_name = "screen-full-scan" if full_scan else "screen-document-scan" if document_id else "screen-incremental-scan"
+        thread_name = "screen-full-scan" if full_scan else "screen-document-scan" if len(selected_ids or ()) == 1 else "screen-batch-scan" if selected_ids else "screen-incremental-scan"
         threading.Thread(target=run, name=thread_name, daemon=True).start()
-        mode = "full_scan_queued" if full_scan else "document_scan_queued" if document_id else "incremental_scan_queued"
+        mode = "full_scan_queued" if full_scan else "document_scan_queued" if len(selected_ids or ()) == 1 else "batch_scan_queued" if selected_ids else "incremental_scan_queued"
         result = {"mode": mode, "queued": queued, "started_at": self.scan_started_at, "run_id": run_id}
         if document_id:
             result["doc_id"] = document_id
+        if selected_ids:
+            result["document_ids"] = sorted(selected_ids)
         return result
 
     def queue_full_scan(self, max_documents: int | None = None) -> dict[str, Any]:
@@ -489,21 +498,31 @@ class ScreenContext:
         return self._queue_scan(full_scan=False)
 
     def queue_document_scan(self, doc_id: str) -> dict[str, Any]:
-        record = self.catalog.get(doc_id)
-        if record.lifecycle != "active":
-            raise ValueError("只有活跃文档可以扫描")
-        self.catalog.update_metadata(
-            doc_id,
-            {
-                **record.metadata,
-                "maintenance_labels": ["unscanned"],
-                "maintenance_status": "unscanned",
-                "maintenance_gate": "blocked",
-                "maintenance_needs_scan": True,
-                "pending_review_count": 0,
-            },
-        )
-        return self._queue_scan(full_scan=False, document_id=doc_id)
+        result = self.queue_documents_scan({doc_id})
+        result["doc_id"] = doc_id
+        return result
+
+    def queue_documents_scan(self, doc_ids: set[str]) -> dict[str, Any]:
+        if not doc_ids:
+            raise ValueError("至少选择一篇活跃文档")
+        valid_ids: set[str] = set()
+        for doc_id in doc_ids:
+            record = self.catalog.get(doc_id)
+            if record.lifecycle != "active":
+                raise ValueError("只有活跃文档可以扫描")
+            valid_ids.add(doc_id)
+            self.catalog.update_metadata(
+                doc_id,
+                {
+                    **record.metadata,
+                    "maintenance_labels": ["unscanned"],
+                    "maintenance_status": "unscanned",
+                    "maintenance_gate": "blocked",
+                    "maintenance_needs_scan": True,
+                    "pending_review_count": 0,
+                },
+            )
+        return self._queue_scan(full_scan=False, document_ids=valid_ids)
 
 class RedisCache:
     """可选 Redis 缓存；Redis 不可用时自动退回 PostgreSQL。"""
@@ -708,6 +727,15 @@ def create_app(
         except (DocumentNotFoundError, KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return _document_json(record, content=content)
+
+    @app.post("/api/documents/scan")
+    def scan_documents(payload: DocumentScanPayload) -> dict[str, Any]:
+        try:
+            result = ctx().queue_documents_scan(set(payload.document_ids))
+        except (DocumentNotFoundError, ValueError, ModelConfigurationError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        ctx().cache.clear()
+        return result
 
     @app.post("/api/documents/{doc_id}/scan")
     def scan_document(doc_id: str) -> dict[str, Any]:

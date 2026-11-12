@@ -68,6 +68,7 @@ class ClaimRecord:
     market: str | None
     platform: str | None
     objective: str | None
+    comparison_key: str
     valid_from: str | None
     valid_to: str | None
     published_at: str | None
@@ -174,6 +175,55 @@ def _similarity(left: str, right: str) -> float:
     return len(left_terms & right_terms) / len(left_terms | right_terms)
 
 
+def _comparison_value(value: str | None) -> str:
+    """Normalize a core comparison field while preserving original text."""
+
+    return re.sub(r"[\s\W_]+", "", str(value or "").casefold())
+
+
+def _comparison_key(
+    subject: str,
+    predicate: str,
+    market: str | None,
+    platform: str | None,
+    objective: str | None,
+) -> str:
+    """Build the indexed subject/relation/scope key for candidate lookup."""
+
+    return "\x1f".join(
+        _comparison_value(value)
+        for value in (subject, predicate, market, platform, objective)
+    )
+
+
+def _evidence_confidence(item: dict[str, Any], source_chunk: str) -> tuple[float, float]:
+    """Return model confidence capped by deterministic source support.
+
+    This is not a truth guarantee. It measures whether the model's fields are
+    grounded in the exact quoted source and gives the review queue a meaningful
+    signal when the model emits a plausible-looking paraphrase.
+    """
+
+    raw_confidence = item.get("confidence", 0.5)
+    if isinstance(raw_confidence, bool) or not isinstance(raw_confidence, (int, float)):
+        raw_confidence = 0.0
+    field_terms = _terms(
+        f"{item.get('subject', '')} {item.get('predicate', '')} {item.get('object', '')}"
+    )
+    quote = str(item.get("quote") or "").strip()
+    quote_terms = _terms(quote)
+    coverage = len(field_terms & quote_terms) / len(field_terms) if field_terms else 0.0
+    # An exact quote is strong evidence even when the model normalizes a
+    # subject or predicate into wording that is not literally present. The
+    # overlap score still lowers confidence for largely unsupported fields.
+    support = 0.55 + 0.45 * coverage
+    if not quote or quote not in source_chunk:
+        support = 0.0
+    elif len(quote) < 8:
+        support *= 0.8
+    return round(min(float(raw_confidence), support), 4), round(support, 4)
+
+
 def _has_domain_signal(text: str, metadata: dict[str, Any]) -> bool:
     configured = os.environ.get("RAG_DOMAIN_KEYWORDS", "")
     keywords = tuple(
@@ -259,6 +309,50 @@ class MaintenanceStore:
     def __init__(self, db_path: str | Path | Database) -> None:
         self.database = db_path if isinstance(db_path, Database) else Database(db_path)
         self.db_path = self.database.location
+        self._initialize_comparison_index()
+
+    def _initialize_comparison_index(self) -> None:
+        """Add and backfill the compact core key for existing databases."""
+
+        with self._connect() as connection:
+            if connection.dialect == "sqlite":
+                columns = {
+                    row["name"] for row in connection.execute("PRAGMA table_info(claims)")
+                }
+            else:
+                columns = {
+                    row["column_name"] for row in connection.execute(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND table_name = 'claims'"
+                    )
+                }
+            if "comparison_key" not in columns:
+                connection.execute(
+                    "ALTER TABLE claims ADD COLUMN comparison_key TEXT NOT NULL DEFAULT ''"
+                )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_claims_comparison_key "
+                "ON claims(comparison_key, lifecycle_status)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_claims_relation_scope "
+                "ON claims(predicate, market, platform, objective, lifecycle_status)"
+            )
+            rows = connection.execute(
+                "SELECT claim_id, subject, predicate, market, platform, objective "
+                "FROM claims WHERE comparison_key = '' OR comparison_key IS NULL"
+            ).fetchall()
+            for row in rows:
+                connection.execute(
+                    "UPDATE claims SET comparison_key = ? WHERE claim_id = ?",
+                    (
+                        _comparison_key(
+                            row["subject"], row["predicate"], row["market"],
+                            row["platform"], row["objective"],
+                        ),
+                        row["claim_id"],
+                    ),
+                )
 
     def _connect(self) -> DatabaseConnection:
         return self.database.connect()
@@ -373,6 +467,50 @@ class MaintenanceStore:
         values.append(limit)
         with self._connect() as connection:
             rows = connection.execute(sql, values).fetchall()
+        return [self._claim(row) for row in rows]
+
+    def comparison_candidates(self, claim: ClaimRecord, *, limit: int = 500) -> list[ClaimRecord]:
+        """Fetch only claims sharing the indexed core subject/relation/scope.
+
+        The old implementation loaded every active claim and then performed a
+        Python comparison. This query narrows the work before semantic scoring;
+        the object, quote, dates, and provenance remain available for the final
+        relation classifier.
+        """
+
+        core_key = claim.comparison_key or _comparison_key(
+            claim.subject, claim.predicate, claim.market, claim.platform, claim.objective,
+        )
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT c.*, v.created_at AS document_created_at,
+                          d.lifecycle AS document_lifecycle,
+                          EXISTS(SELECT 1 FROM claim_extractions x WHERE x.version_id = c.version_id)
+                              AS extraction_complete
+                   FROM claims c
+                   JOIN document_versions v ON v.version_id = c.version_id
+                   JOIN documents d ON d.doc_id = c.doc_id
+                   WHERE c.claim_id <> ?
+                     AND c.lifecycle_status = 'active'
+                     AND d.lifecycle <> 'deleted'
+                     AND EXISTS(SELECT 1 FROM claim_extractions x WHERE x.version_id = c.version_id)
+                     AND (
+                       c.comparison_key = ?
+                       OR (
+                         c.predicate = ?
+                         AND (c.market = ? OR c.market IS NULL OR ? IS NULL)
+                         AND (c.platform = ? OR c.platform IS NULL OR ? IS NULL)
+                         AND (c.objective = ? OR c.objective IS NULL OR ? IS NULL)
+                       )
+                     )
+                   ORDER BY c.extracted_at DESC, c.claim_id
+                   LIMIT ?""",
+                (
+                    claim.claim_id, core_key, claim.predicate,
+                    claim.market, claim.market, claim.platform, claim.platform,
+                    claim.objective, claim.objective, limit,
+                ),
+            ).fetchall()
         return [self._claim(row) for row in rows]
 
     def audit_claim_quality(self, catalog: LocalDocumentCatalog | None = None) -> dict[str, Any]:
@@ -625,6 +763,12 @@ class MaintenanceStore:
             item["predicate"].strip(), item["object"].strip(), scope_json,
             self._optional_text(item.get("market")), self._optional_text(item.get("platform")),
             self._optional_text(item.get("objective")),
+            _comparison_key(
+                item["subject"].strip(), item["predicate"].strip(),
+                self._optional_text(item.get("market")),
+                self._optional_text(item.get("platform")),
+                self._optional_text(item.get("objective")),
+            ),
             valid_from,
             valid_to,
             _normalize_date(item.get("published_at"), "published_at"),
@@ -638,10 +782,10 @@ class MaintenanceStore:
             connection.execute(
                 """INSERT INTO claims
                 (claim_id, doc_id, version_id, source_chunk_id, quote, subject, predicate, object,
-                 scope_json, market, platform, objective, valid_from, valid_to, published_at,
+                 scope_json, market, platform, objective, comparison_key, valid_from, valid_to, published_at,
                  observed_at, decay_anchor, decay_anchor_source, authority_level, extraction_confidence, lifecycle_status,
                  verification_status, review_at, notes, extracted_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT DO NOTHING""",
                 values,
             )
@@ -1009,6 +1153,7 @@ class MaintenancePipeline:
                     continue
                 if _claim_quality_reason(raw):
                     continue
+                confidence, evidence_support = _evidence_confidence(raw, chunk)
                 if raw.get("observed_at"):
                     decay_anchor, decay_anchor_source = raw["observed_at"], "observed_at"
                 elif raw.get("published_at"):
@@ -1019,6 +1164,11 @@ class MaintenancePipeline:
                     decay_anchor, decay_anchor_source = mtime_anchor, "file_mtime"
                 item = {
                     **raw,
+                    "confidence": confidence,
+                    "notes": (
+                        f"{str(raw.get('notes') or '').strip()}；"
+                        f"证据校验支持度={evidence_support:.2f}，引用与原文精确匹配"
+                    ).lstrip("；"),
                     "_source_chunk": chunk,
                     "_decay_anchor": decay_anchor,
                     "_decay_anchor_source": decay_anchor_source,
@@ -1058,15 +1208,6 @@ class MaintenancePipeline:
             new_claims.append(fallback_claim)
             fallback_claim_id = fallback_claim.claim_id
 
-        existing = [] if skip_relations else [claim for claim in self.store.list_claims(limit=100000)
-                    if claim.lifecycle_status == "active"
-                    and claim.document_lifecycle != "deleted"
-                    and claim.extraction_complete
-                    and not claim.notes.startswith("系统占位审核项：")]
-        existing.extend(
-            claim for claim in new_claims
-            if not claim.notes.startswith("系统占位审核项：")
-        )
         pairs: list[dict[str, Any]] = []
         seen_pairs: set[tuple[str, str]] = set()
         for claim in new_claims:
@@ -1074,6 +1215,7 @@ class MaintenancePipeline:
                 continue
             scored: list[tuple[float, ClaimRecord]] = []
             new_text = f"{claim.subject} {claim.predicate} {claim.object} {claim.market or ''} {claim.platform or ''} {claim.objective or ''}"
+            existing = [] if skip_relations else self.store.comparison_candidates(claim)
             for old in existing:
                 if old.claim_id == claim.claim_id:
                     continue
@@ -1130,16 +1272,12 @@ class MaintenancePipeline:
                       if claim.lifecycle_status == "active"
                       and claim.document_lifecycle != "deleted"
                       and not claim.notes.startswith("系统占位审核项：")]
-        existing = [claim for claim in self.store.list_claims(limit=100000)
-                    if claim.lifecycle_status == "active"
-                    and claim.document_lifecycle != "deleted"
-                    and claim.extraction_complete
-                    and not claim.notes.startswith("系统占位审核项：")]
         pairs: list[dict[str, Any]] = []
         seen_pairs: set[tuple[str, str]] = set()
         for claim in new_claims:
             scored: list[tuple[float, ClaimRecord]] = []
             new_text = f"{claim.subject} {claim.predicate} {claim.object} {claim.market or ''} {claim.platform or ''} {claim.objective or ''}"
+            existing = self.store.comparison_candidates(claim)
             for old in existing:
                 if old.claim_id == claim.claim_id:
                     continue
@@ -1192,6 +1330,27 @@ class MaintenancePipeline:
                 continue
             if relation not in RELATIONS:
                 uncertain_claims[new_id] = "关系分类没有得到确定结论"
+                continue
+            new_payload = pair["new"]
+            old_payload = pair["existing"]
+            scope_conflict = any(
+                left and right and str(left).casefold() != str(right).casefold()
+                for left, right in (
+                    (new_payload.get("market"), old_payload.get("market")),
+                    (new_payload.get("platform"), old_payload.get("platform")),
+                    (new_payload.get("objective"), old_payload.get("objective")),
+                )
+            )
+            object_similarity = _similarity(
+                str(new_payload.get("object") or ""),
+                str(old_payload.get("object") or ""),
+            )
+            if relation in {"contradicts", "supersedes"} and scope_conflict:
+                relation = "none"
+            elif relation == "contradicts" and object_similarity >= 0.8:
+                relation = "duplicate"
+            elif relation == "duplicate" and object_similarity < 0.35:
+                uncertain_claims[new_id] = "重复关系缺少对象一致性证据，需要人工确认"
                 continue
             classified_pair_ids.add(pair["pair_id"])
             if relation == "none":
