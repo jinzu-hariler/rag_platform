@@ -429,6 +429,19 @@ class LocalDocumentCatalog:
         path = self._path(record.relative_path)
         self._atomic_write(path, content)
         updated, _ = self._upsert_file(record.relative_path, metadata=metadata)
+        if updated.version != record.version:
+            # 保存动作已经写入目录台账，但维护 Agent 还没有重新处理新版本。
+            # 用明确的未扫描状态让下一次增量扫描继续处理它。
+            pending_metadata = dict(updated.metadata)
+            pending_metadata.update({
+                "maintenance_labels": ["unscanned"],
+                "maintenance_status": "unscanned",
+                "maintenance_gate": "blocked",
+                "pending_review_count": 0,
+            })
+            for key in ("maintenance_error", "maintenance_version", "maintenance_scanned_at"):
+                pending_metadata.pop(key, None)
+            updated = self.update_metadata(doc_id, pending_metadata)
         return updated
 
     def update_metadata(self, doc_id: str, metadata: Mapping[str, Any]) -> DocumentRecord:

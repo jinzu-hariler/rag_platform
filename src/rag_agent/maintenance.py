@@ -250,6 +250,15 @@ class MaintenanceStore:
             ).fetchall()
         return [self._review(row) for row in rows]
 
+    def get_review(self, task_id: str) -> ReviewTask:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM review_tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"review task not found: {task_id}")
+        return self._review(row)
+
     def enqueue_claim_review(self, claim_id: str, reason: str = "manual review requested") -> ReviewTask:
         with self._connect() as connection:
             row = connection.execute(
@@ -275,6 +284,7 @@ class MaintenanceStore:
                           n.observed_at AS new_observed_at, n.market AS new_market,
                           n.platform AS new_platform, n.objective AS new_objective,
                           n.extraction_confidence AS new_extraction_confidence,
+                          nd.name AS new_document_title, nv.content AS new_document_content,
                           o.doc_id AS old_doc_id, o.version_id AS old_version_id,
                           o.source_chunk_id AS old_source_chunk_id,
                           o.subject AS old_subject, o.predicate AS old_predicate, o.object AS old_object,
@@ -283,9 +293,14 @@ class MaintenanceStore:
                           o.published_at AS old_published_at, o.authority_level AS old_authority_level,
                           o.observed_at AS old_observed_at, o.market AS old_market,
                           o.platform AS old_platform, o.objective AS old_objective,
-                          o.extraction_confidence AS old_extraction_confidence
+                          o.extraction_confidence AS old_extraction_confidence,
+                          od.name AS old_document_title, ov.content AS old_document_content
                    FROM review_tasks t JOIN claims n ON n.claim_id = t.claim_id
+                   JOIN documents nd ON nd.doc_id = n.doc_id
+                   JOIN document_versions nv ON nv.version_id = n.version_id
                    LEFT JOIN claims o ON o.claim_id = t.other_claim_id
+                   LEFT JOIN documents od ON od.doc_id = o.doc_id
+                   LEFT JOIN document_versions ov ON ov.version_id = o.version_id
                    WHERE t.status = 'pending' ORDER BY t.created_at, t.task_id LIMIT ?""",
                 (limit,),
             ).fetchall()

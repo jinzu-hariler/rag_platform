@@ -29,18 +29,12 @@ DEFAULT_ROOT = Path("/home/kali/app/original_knowledge")
 DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
 LABEL_ZH = {
     "normal": "正常",
-    "new": "新增",
-    "updated": "已更新",
-    "pending_review": "待人工审批",
     "conflict": "冲突",
-    "contested": "已争议",
-    "supersession_candidate": "待确认替代",
-    "superseded": "已被替代",
-    "claim_review": "声明待核验",
-    "duplicate": "重复候选",
+    "duplicate": "重复",
+    "superseded": "已被更替",
     "scan_error": "扫描失败",
     "unscanned": "未扫描",
-    "queued": "等待扫描",
+    "to_delete": "待删除",
 }
 
 
@@ -64,7 +58,8 @@ class DocumentUpdate(BaseModel):
 
 
 class ReviewDecision(BaseModel):
-    decision: str
+    decision: str = "dismiss"
+    label: str | None = None
 
 
 class ClaimReviewPayload(BaseModel):
@@ -100,10 +95,18 @@ def _document_json(record: Any, *, content: str | None = None) -> dict[str, Any]
             "queued": ["queued"],
             "scan_error": ["scan_error"],
         }.get(metadata.get("maintenance_status"), ["unscanned"])
-    metadata["maintenance_label_keys"] = label_keys
-    metadata["maintenance_labels"] = [LABEL_ZH.get(label, label) for label in label_keys]
+    visible_labels = {"normal", "conflict", "duplicate", "superseded", "scan_error", "unscanned", "to_delete"}
+    visible_keys = [label for label in label_keys if label in visible_labels]
+    if label_keys and not visible_keys:
+        visible_keys = ["normal"]
+    metadata["maintenance_label_keys"] = visible_keys
+    metadata["maintenance_labels"] = [LABEL_ZH.get(label, label) for label in visible_keys]
     metadata["maintenance_status_display"] = {
         "normal": "正常",
+        "conflict": "冲突",
+        "duplicate": "重复",
+        "superseded": "已被更替",
+        "to_delete": "待删除",
         "pending_review": "待人工审批",
         "unscanned": "未扫描",
         "queued": "等待扫描",
@@ -127,11 +130,15 @@ def _document_json(record: Any, *, content: str | None = None) -> dict[str, Any]
     }
 
 
-def _claim_json(claim: Any, *, category: str | None = None) -> dict[str, Any]:
+def _claim_json(
+    claim: Any,
+    *,
+    category: str | None = None,
+    document_title: str | None = None,
+) -> dict[str, Any]:
     return {
         "claim_id": claim.claim_id,
-        "doc_id": claim.doc_id,
-        "version_id": claim.version_id,
+        "document_title": document_title or "未找到来源文章",
         "category": category,
         "quote": claim.quote,
         "subject": claim.subject,
@@ -157,12 +164,34 @@ def _review_json(detail: dict[str, Any]) -> dict[str, Any]:
     allowed = (
         "task_id", "task_type", "claim_id", "other_claim_id", "proposed_relation",
         "effective_at", "confidence", "reason", "status", "resolution", "created_at",
-        "resolved_at", "new_doc_id", "old_doc_id", "new_subject", "new_predicate",
+        "resolved_at", "new_doc_id", "old_doc_id", "new_document_title", "old_document_title",
+        "new_document_content", "old_document_content", "new_subject", "new_predicate",
         "new_object", "new_quote", "new_market", "old_subject", "old_predicate",
         "old_object", "old_quote", "old_market", "new_valid_from", "new_valid_to",
         "old_valid_from", "old_valid_to", "new_authority_level", "old_authority_level",
     )
     return {key: detail.get(key) for key in allowed}
+
+
+MANUAL_LABELS = {"normal", "conflict", "duplicate", "superseded", "to_delete", "scan_error", "unscanned"}
+
+
+def _apply_manual_label(catalog: LocalDocumentCatalog, doc_id: str, label: str) -> None:
+    if label not in MANUAL_LABELS:
+        raise ValueError("不支持的文章标签")
+    record = catalog.get(doc_id)
+    metadata = {
+        **record.metadata,
+        "maintenance_labels": [label],
+        "maintenance_manual_label": label,
+        "maintenance_manual_label_version": record.version,
+        "maintenance_gate": "ready" if label not in {"to_delete", "scan_error", "unscanned"} else "blocked",
+        "maintenance_status": label,
+        "pending_review_count": 0,
+    }
+    if label != "scan_error":
+        metadata.pop("maintenance_error", None)
+    catalog.update_metadata(doc_id, metadata)
 
 
 class ScreenContext:
@@ -284,6 +313,10 @@ class ScreenContext:
 
         return len(self.catalog.list(lifecycle="active"))
 
+    def purge_expired_documents(self) -> int:
+        ttl_days = int(os.environ.get("SCREEN_SOFT_DELETE_TTL_DAYS", "30"))
+        return self.catalog.purge_deleted(ttl_days)
+
     def queue_full_scan(self, max_documents: int | None = None) -> dict[str, Any]:
         agent = OpenAICompatibleClient.from_environment(self.env_file)
         agent.test_connection()
@@ -321,6 +354,7 @@ class ScreenContext:
 
         def run() -> None:
             try:
+                self.purge_expired_documents()
                 self.scan_result = {"mode": "full_scan", "phase": "extracting"}
                 config = KnowledgeBaseConfig(
                     project=os.environ.get("VIKING_PROJECT", "FS_RAG"),
@@ -652,7 +686,11 @@ def create_app(
                 claim.subject, claim.predicate, claim.object, claim.quote, claim.doc_id,
             )):
                 continue
-            filtered.append(_claim_json(claim, category=doc_category))
+            filtered.append(_claim_json(
+                claim,
+                category=doc_category,
+                document_title=record.name if record else None,
+            ))
         total = len(filtered)
         start = (page - 1) * page_size
         response = {"items": filtered[start:start + page_size], "total": total, "page": page, "page_size": page_size}
@@ -692,16 +730,53 @@ def create_app(
 
     @app.post("/api/reviews/{task_id}/decision")
     def review_decision(task_id: str, payload: ReviewDecision) -> dict[str, Any]:
+        label = payload.label or payload.decision
+        if label not in MANUAL_LABELS and label not in {"dismiss", "confirm", "verify", "reject"}:
+            raise HTTPException(status_code=400, detail="请选择有效的文章标签")
         try:
-            task = ctx().store.decide_review(task_id, payload.decision)
+            review = ctx().store.get_review(task_id)
+            claim_ids = {review.claim_id}
+            if review.other_claim_id:
+                claim_ids.add(review.other_claim_id)
+            document_ids = ctx().store.document_ids_for_claims(claim_ids)
+            if label in MANUAL_LABELS:
+                if review.task_type == "claim":
+                    decision = "verify" if label == "normal" else "reject"
+                else:
+                    decision = "confirm" if label in {"conflict", "duplicate", "superseded"} else "dismiss"
+            else:
+                decision = label
+            task = ctx().store.decide_review(task_id, decision)
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        claim_ids = {task.claim_id}
-        if task.other_claim_id:
-            claim_ids.add(task.other_claim_id)
-        refresh_document_labels(ctx().catalog, ctx().store, ctx().store.document_ids_for_claims(claim_ids))
+        refresh_document_labels(ctx().catalog, ctx().store, document_ids)
+        if label in MANUAL_LABELS:
+            new_doc_id = next(iter(ctx().store.document_ids_for_claims({review.claim_id})), None)
+            old_doc_id = next(iter(ctx().store.document_ids_for_claims({review.other_claim_id})), None) if review.other_claim_id else None
+            if label == "superseded" and old_doc_id:
+                with ctx().store._connect() as connection:
+                    connection.execute(
+                        "UPDATE claims SET lifecycle_status = 'superseded' WHERE claim_id = ?",
+                        (review.other_claim_id,),
+                    )
+                _apply_manual_label(ctx().catalog, old_doc_id, "superseded")
+                if new_doc_id:
+                    _apply_manual_label(ctx().catalog, new_doc_id, "normal")
+            elif label == "conflict":
+                for doc_id in document_ids:
+                    _apply_manual_label(ctx().catalog, doc_id, "conflict")
+            elif label == "duplicate":
+                if new_doc_id:
+                    _apply_manual_label(ctx().catalog, new_doc_id, "duplicate")
+            elif new_doc_id:
+                _apply_manual_label(ctx().catalog, new_doc_id, label)
         ctx().cache.clear()
-        return {"task_id": task.task_id, "status": task.status, "resolution": task.resolution}
+        return {
+            "task_id": task.task_id,
+            "status": task.status,
+            "resolution": task.resolution,
+            "label": label,
+        }
 
     @app.post("/api/process")
     def process(
@@ -726,6 +801,7 @@ def create_app(
                 agent,
                 KnowledgeBaseOperationPlanner(config),
             )
+            result["purged_deleted"] = ctx().purge_expired_documents()
             ctx().reconcile_summary = result.get("reconcile")
             ctx().scan_result = result
             ctx().cache.clear()

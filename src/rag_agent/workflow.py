@@ -17,6 +17,7 @@ def _document_labels(
     store: MaintenanceStore,
     doc_id: str,
     change_type: str,
+    metadata: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
     claims = store.list_claims(doc_id=doc_id, limit=10000)
     claim_ids = {claim.claim_id for claim in claims}
@@ -25,29 +26,34 @@ def _document_labels(
         for detail in store.pending_review_details(limit=10000)
         if detail["claim_id"] in claim_ids or detail.get("other_claim_id") in claim_ids
     ]
+    override = (metadata or {}).get("maintenance_manual_label")
+    override_version = (metadata or {}).get("maintenance_manual_label_version")
+    if override and override_version == (metadata or {}).get("version", override_version):
+        return [override], _claim_summaries(claims), pending
     labels: list[str] = []
     for task in pending:
+        labels.append("pending_review")
         relation = task.get("proposed_relation")
-        if task["task_type"] == "claim":
-            labels.append("claim_review")
-        elif relation == "contradicts":
-            labels.extend(("conflict", "pending_review"))
-        elif relation == "supersedes":
-            labels.extend(("supersession_candidate", "pending_review"))
-        else:
-            labels.append("pending_review")
+        if relation == "contradicts":
+            labels.append("conflict")
+        elif relation in {"duplicate", "supersedes"}:
+            labels.append("duplicate")
 
     claim_summaries: list[dict[str, Any]] = []
     for claim in claims:
         relation_types = {item["relation_type"] for item in store.relations_for(claim.claim_id)}
         if "contradicts" in relation_types:
             labels.extend(("conflict", "contested"))
-        if "supersedes" in relation_types:
-            labels.append("supersedes")
+        if "supersedes" in relation_types and any(
+            relation["relation_type"] == "supersedes"
+            and relation["target_claim_id"] == claim.claim_id
+            for relation in store.relations_for(claim.claim_id)
+        ):
+            labels.append("superseded")
         if "duplicate" in relation_types:
             labels.append("duplicate")
         if claim.verification_status == "contested":
-            labels.append("contested")
+            labels.extend(("conflict", "contested"))
         if claim.lifecycle_status == "superseded":
             labels.append("superseded")
         claim_summaries.append({
@@ -61,12 +67,23 @@ def _document_labels(
         })
 
     labels = _unique_labels(labels)
-    if any(label in labels for label in ("conflict", "supersession_candidate", "claim_review")):
-        if "pending_review" not in labels and pending:
-            labels.append("pending_review")
-    if not any(label in labels for label in ("pending_review", "conflict", "contested", "superseded", "scan_error")):
+    if not labels:
         labels.insert(0, "normal")
+    if pending and "pending_review" not in labels:
+        labels.append("pending_review")
     return labels, claim_summaries, pending
+
+
+def _claim_summaries(claims: list[Any]) -> list[dict[str, Any]]:
+    return [{
+        "claim_id": claim.claim_id,
+        "quote": claim.quote,
+        "subject": claim.subject,
+        "predicate": claim.predicate,
+        "object": claim.object,
+        "lifecycle_status": claim.lifecycle_status,
+        "verification_status": claim.verification_status,
+    } for claim in claims]
 
 
 def process_changed_documents(
@@ -90,6 +107,12 @@ def process_changed_documents(
 
     planner = planner or KnowledgeBaseOperationPlanner()
     reconciliation = catalog.reconcile()
+    deferred_deleted: list[str] = []
+    for record in catalog.list(lifecycle="active"):
+        if "to_delete" in record.metadata.get("maintenance_labels", []):
+            catalog.soft_delete(record.doc_id)
+            deferred_deleted.append(record.doc_id)
+    maintenance_modified = 0
     if force_all:
         changed = [(record, "full_scan") for record in catalog.list(lifecycle="active")]
         if max_documents is not None:
@@ -97,6 +120,16 @@ def process_changed_documents(
     else:
         changed = [(record, "added") for record in reconciliation.added]
         changed.extend((record, "modified") for record in reconciliation.modified)
+        known_ids = {record.doc_id for record, _ in changed}
+        for record in catalog.list(lifecycle="active"):
+            if record.doc_id in known_ids:
+                continue
+            if (
+                record.metadata.get("maintenance_status") == "unscanned"
+                or record.metadata.get("maintenance_version") != record.version
+            ):
+                changed.append((record, "modified"))
+                maintenance_modified += 1
     pipeline = MaintenancePipeline(catalog, store, agent)
     extraction_results: dict[str, dict[str, Any]] = {}
     if force_all and changed:
@@ -129,7 +162,10 @@ def process_changed_documents(
                 extraction = pipeline.extract_document(record.doc_id)
             if force_all and reconcile_relations and "error" not in extraction:
                 pipeline.reconcile_document_relations(record.doc_id)
-            labels, claim_summaries, pending = _document_labels(store, record.doc_id, change_type)
+            labels, claim_summaries, pending = _document_labels(
+                store, record.doc_id, change_type,
+                {**record.metadata, "version": record.version},
+            )
             if extraction.get("error"):
                 labels = [label for label in labels if label != "normal"]
                 if "scan_error" not in labels:
@@ -146,10 +182,8 @@ def process_changed_documents(
         reasons = []
         if "conflict" in labels:
             reasons.append("发现同范围声明冲突")
-        if "supersession_candidate" in labels:
-            reasons.append("发现可能的替代关系")
-        if "claim_review" in labels:
-            reasons.append("声明抽取置信度不足")
+        if "duplicate" in labels:
+            reasons.append("发现重复或可能的替代关系")
         if "scan_error" in labels:
             reasons.append(f"扫描失败：{extraction.get('error', '未知错误')}")
         if not reasons:
@@ -173,6 +207,9 @@ def process_changed_documents(
             "maintenance_attempted_at": extraction.get("extracted_at") or utc_now(),
             "pending_review_count": len(pending),
         }
+        if metadata.get("maintenance_manual_label_version") != record.version:
+            metadata.pop("maintenance_manual_label", None)
+            metadata.pop("maintenance_manual_label_version", None)
         if extraction.get("error"):
             metadata["maintenance_error"] = extraction["error"]
         else:
@@ -218,10 +255,11 @@ def process_changed_documents(
         "message": "维护层已完成；每个处理文档都已生成明确的火山知识库操作计划。",
         "reconcile": {
             "added": len(reconciliation.added),
-            "modified": len(reconciliation.modified),
+            "modified": len(reconciliation.modified) + maintenance_modified,
             "unchanged": len(reconciliation.unchanged),
             "missing": len(reconciliation.missing),
             "processed": len(documents),
+            "deferred_deleted": len(deferred_deleted),
             "failed": sum(1 for item in documents if "error" in item["extraction"]),
         },
         "documents": documents,
@@ -238,7 +276,10 @@ def refresh_document_labels(
     for doc_id in sorted(doc_ids):
         record = catalog.get(doc_id)
         change_type = "full_scan"
-        labels, _, pending = _document_labels(store, doc_id, change_type)
+        labels, _, pending = _document_labels(
+            store, doc_id, change_type,
+            {**record.metadata, "version": record.version},
+        )
         if record.metadata.get("maintenance_error"):
             labels = [label for label in labels if label != "normal"]
             if "scan_error" not in labels:

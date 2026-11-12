@@ -188,6 +188,31 @@ def test_claim_can_be_sent_to_manual_verification_queue(tmp_path: Path) -> None:
     assert review["items"][0]["task_type"] == "claim"
 
 
+def test_review_can_set_deferred_delete_label_and_show_source_article(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    client = TestClient(app)
+    record = client.post("/api/documents", json={
+        "relative_path": "bb测试文件.md",
+        "content": "这是待审批文章的原文。",
+    }).json()
+    store = app.state.context.store
+    claim = store._insert_claim(
+        doc_id=record["doc_id"], version_id=f"{record['doc_id']}:v1",
+        chunk_id="chunk_0001",
+        item={"subject": "文章", "predicate": "说明", "object": "待审批", "quote": "这是待审批文章的原文。", "_source_chunk": "这是待审批文章的原文。", "confidence": 0.2},
+        extracted_at="2026-01-01T00:00:00+00:00",
+    )
+    task = store.enqueue_claim_review(claim.claim_id, "置信度较低")
+
+    details = client.get("/api/reviews").json()["items"][0]
+    assert details["new_document_title"] == "bb测试文件.md"
+    assert details["new_document_content"] == "这是待审批文章的原文。"
+
+    response = client.post(f"/api/reviews/{task.task_id}/decision", json={"label": "to_delete"})
+    assert response.status_code == 200
+    assert app.state.context.catalog.get(record["doc_id"]).metadata["maintenance_labels"] == ["to_delete"]
+
+
 def test_dashboard_reports_persistent_scan_progress(tmp_path: Path) -> None:
     app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
     context = app.state.context
