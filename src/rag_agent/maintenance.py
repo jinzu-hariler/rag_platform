@@ -196,6 +196,23 @@ def _comparison_key(
     )
 
 
+def _claim_comparison_text(claim: ClaimRecord) -> str:
+    """Flatten a claim for lexical candidate scoring.
+
+    Extraction models can swap a phrase between subject and predicate while
+    preserving the meaning. Candidate scoring therefore uses all core fields
+    together instead of requiring subject and predicate to match separately.
+    """
+
+    return " ".join(
+        str(value or "")
+        for value in (
+            claim.subject, claim.predicate, claim.object,
+            claim.market, claim.platform, claim.objective,
+        )
+    )
+
+
 def _evidence_confidence(item: dict[str, Any], source_chunk: str) -> tuple[float, float]:
     """Return model confidence capped by deterministic source support.
 
@@ -277,8 +294,9 @@ def _relation_candidate(new: ClaimRecord, old: ClaimRecord) -> bool:
     """Keep relation classification within comparable claims only."""
 
     # Same-version claims are independent facts from one source and should not
-    # be compared. Different versions of the same document must be compared so
-    # an edited article can produce duplicate, conflict, or supersession edges.
+    # be compared. Different versions may still be compared for an explicit
+    # supersession or conflict; duplicate relations are filtered separately
+    # because version history is not a duplicate article.
     if new.doc_id == old.doc_id and new.version_id == old.version_id:
         return False
     if _claim_quality_reason({
@@ -293,14 +311,11 @@ def _relation_candidate(new: ClaimRecord, old: ClaimRecord) -> bool:
         "quote": old.quote,
     }):
         return False
-    subject_score = _similarity(new.subject, old.subject)
-    predicate_score = _similarity(new.predicate, old.predicate)
-    if subject_score < 0.12 or predicate_score < 0.12:
-        return False
-    return _similarity(
-        f"{new.subject} {new.predicate} {new.object} {new.market or ''} {new.platform or ''} {new.objective or ''}",
-        f"{old.subject} {old.predicate} {old.object} {old.market or ''} {old.platform or ''} {old.objective or ''}",
-    ) >= 0.12
+    # The extractor may put the same phrase in different slots (for example,
+    # one result uses "媒介投放趋势" as the subject and another as the
+    # predicate). Compare the flattened semantic key rather than rejecting
+    # those claims because either individual slot has zero overlap.
+    return _similarity(_claim_comparison_text(new), _claim_comparison_text(old)) >= 0.18
 
 
 class MaintenanceStore:
@@ -486,13 +501,25 @@ class MaintenanceStore:
         # "could not determine data type of parameter $N". An omitted scope
         # means no restriction, while a present scope matches the same value
         # or an unscoped existing claim.
-        scope_conditions = ["c.predicate = ?"]
+        scope_variants = ["c.predicate = ?"]
         scope_values: list[Any] = [claim.predicate]
         for column, value in (("market", claim.market), ("platform", claim.platform), ("objective", claim.objective)):
             if value is not None:
-                scope_conditions.append(f"(c.{column} = ? OR c.{column} IS NULL)")
+                scope_variants[0] += f" AND (c.{column} = ? OR c.{column} IS NULL)"
                 scope_values.append(value)
-        scope_sql = " AND ".join(scope_conditions)
+        # Include claims whose extractor used a different subject/predicate
+        # split but retained the same market/platform/objective. This is the
+        # common shape of semantic duplicates and contradictions.
+        if claim.market is not None and claim.platform is not None:
+            scope_variants.append("c.market = ? AND c.platform = ?")
+            scope_values.extend((claim.market, claim.platform))
+        if claim.market is not None and claim.objective is not None:
+            scope_variants.append("c.market = ? AND c.objective = ?")
+            scope_values.extend((claim.market, claim.objective))
+        if claim.platform is not None:
+            scope_variants.append("c.platform = ?")
+            scope_values.append(claim.platform)
+        scope_sql = " OR ".join(f"({variant})" for variant in scope_variants)
         with self._connect() as connection:
             rows = connection.execute(
                 f"""SELECT c.*, v.created_at AS document_created_at,
@@ -566,6 +593,27 @@ class MaintenanceStore:
                            AND source_claim.version_id = target_claim.version_id
                      )"""
             ).rowcount
+            self_duplicate_reviews = connection.execute(
+                """DELETE FROM review_tasks
+                   WHERE proposed_relation = 'duplicate'
+                     AND other_claim_id IS NOT NULL
+                     AND EXISTS (
+                         SELECT 1 FROM claims new_claim, claims old_claim
+                         WHERE new_claim.claim_id = review_tasks.claim_id
+                           AND old_claim.claim_id = review_tasks.other_claim_id
+                           AND new_claim.doc_id = old_claim.doc_id
+                     )"""
+            ).rowcount
+            self_duplicate_relations = connection.execute(
+                """DELETE FROM claim_relations
+                   WHERE relation_type = 'duplicate'
+                     AND EXISTS (
+                         SELECT 1 FROM claims source_claim, claims target_claim
+                         WHERE source_claim.claim_id = claim_relations.source_claim_id
+                           AND target_claim.claim_id = claim_relations.target_claim_id
+                           AND source_claim.doc_id = target_claim.doc_id
+                     )"""
+            ).rowcount
             stale_relation_review_rows = connection.execute(
                 """SELECT t.claim_id, c.doc_id
                    FROM review_tasks t JOIN claims c ON c.claim_id = t.claim_id
@@ -577,6 +625,26 @@ class MaintenanceStore:
                 (REVIEW_THRESHOLD,),
             ).fetchall()
             stale_relation_review_ids = [row["claim_id"] for row in stale_relation_review_rows]
+            self_duplicate_doc_rows = connection.execute(
+                """SELECT DISTINCT new_claim.doc_id AS doc_id
+                   FROM claims new_claim JOIN claims old_claim
+                     ON old_claim.doc_id = new_claim.doc_id
+                   WHERE new_claim.claim_id IN (
+                       SELECT claim_id FROM review_tasks
+                       WHERE proposed_relation = 'duplicate' AND other_claim_id IS NOT NULL
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM claim_relations r
+                       WHERE r.relation_type = 'duplicate'
+                         AND r.source_claim_id = new_claim.claim_id
+                         AND EXISTS (
+                             SELECT 1 FROM claims related_claim
+                             WHERE related_claim.claim_id = r.target_claim_id
+                               AND related_claim.doc_id = new_claim.doc_id
+                         )
+                   )"""
+            ).fetchall()
+            self_duplicate_doc_ids = {row["doc_id"] for row in self_duplicate_doc_rows}
             if stale_relation_review_ids:
                 placeholders = ", ".join("?" for _ in stale_relation_review_ids)
                 connection.execute(
@@ -595,7 +663,11 @@ class MaintenanceStore:
                 "removed_same_version_reviews": same_version_reviews,
                 "removed_same_version_relations": same_version_relations,
                 "removed_stale_relation_reviews": len(stale_relation_review_ids),
-                "review_documents": sorted({row["doc_id"] for row in stale_relation_review_rows}),
+                "removed_self_duplicate_reviews": self_duplicate_reviews,
+                "removed_self_duplicate_relations": self_duplicate_relations,
+                "review_documents": sorted(
+                    {row["doc_id"] for row in stale_relation_review_rows} | self_duplicate_doc_ids
+                ),
             }
 
         claim_ids = [item[0] for item in invalid]
@@ -643,7 +715,11 @@ class MaintenanceStore:
             "removed_same_version_reviews": same_version_reviews,
             "removed_same_version_relations": same_version_relations,
             "removed_stale_relation_reviews": len(stale_relation_review_ids),
-            "review_documents": sorted({row["doc_id"] for row in stale_relation_review_rows}),
+            "removed_self_duplicate_reviews": self_duplicate_reviews,
+            "removed_self_duplicate_relations": self_duplicate_relations,
+            "review_documents": sorted(
+                {row["doc_id"] for row in stale_relation_review_rows} | self_duplicate_doc_ids
+            ),
         }
 
     def document_ids_for_claims(self, claim_ids: set[str]) -> set[str]:
@@ -1229,7 +1305,7 @@ class MaintenancePipeline:
             if claim.notes.startswith("系统占位审核项："):
                 continue
             scored: list[tuple[float, ClaimRecord]] = []
-            new_text = f"{claim.subject} {claim.predicate} {claim.object} {claim.market or ''} {claim.platform or ''} {claim.objective or ''}"
+            new_text = _claim_comparison_text(claim)
             # Do not let an unresolved *new* article become a comparison
             # baseline for the next article. The older side of that review is
             # still an approved baseline and must remain comparable.
@@ -1247,7 +1323,7 @@ class MaintenancePipeline:
                 pair_key = tuple(sorted((claim.claim_id, old.claim_id)))
                 if pair_key in seen_pairs:
                     continue
-                old_text = f"{old.subject} {old.predicate} {old.object} {old.market or ''} {old.platform or ''} {old.objective or ''}"
+                old_text = _claim_comparison_text(old)
                 if not _relation_candidate(claim, old):
                     continue
                 score = _similarity(new_text, old_text)
@@ -1301,7 +1377,7 @@ class MaintenancePipeline:
         seen_pairs: set[tuple[str, str]] = set()
         for claim in new_claims:
             scored: list[tuple[float, ClaimRecord]] = []
-            new_text = f"{claim.subject} {claim.predicate} {claim.object} {claim.market or ''} {claim.platform or ''} {claim.objective or ''}"
+            new_text = _claim_comparison_text(claim)
             existing = self.store.comparison_candidates(claim)
             for old in existing:
                 if old.claim_id == claim.claim_id:
@@ -1311,7 +1387,7 @@ class MaintenancePipeline:
                 pair_key = tuple(sorted((claim.claim_id, old.claim_id)))
                 if pair_key in seen_pairs:
                     continue
-                old_text = f"{old.subject} {old.predicate} {old.object} {old.market or ''} {old.platform or ''} {old.objective or ''}"
+                old_text = _claim_comparison_text(old)
                 if not _relation_candidate(claim, old):
                     continue
                 score = _similarity(new_text, old_text)
@@ -1406,6 +1482,13 @@ class MaintenancePipeline:
                 )
                 pending_count += 1
             elif relation in {"duplicate", "supports", "qualifies"} and confidence >= AUTO_RELATION_THRESHOLD:
+                same_document = new_payload.get("doc_id") == old_payload.get("doc_id")
+                if relation == "duplicate" and same_document:
+                    # A repeated claim across versions is version history, not
+                    # a duplicate article. The old version is already marked
+                    # historical by mark_extracted().
+                    classified_pair_ids.add(pair["pair_id"])
+                    continue
                 self.store.add_relation(new_id, old_id, relation, float(confidence), reason)
                 # Keep duplicate evidence visible while requiring a human
                 # decision before the document is treated as normal.
@@ -1427,6 +1510,8 @@ class MaintenancePipeline:
     def _claim_payload(claim: ClaimRecord) -> dict[str, Any]:
         return {
             "claim_id": claim.claim_id,
+            "doc_id": claim.doc_id,
+            "version_id": claim.version_id,
             "subject": claim.subject,
             "predicate": claim.predicate,
             "object": claim.object,

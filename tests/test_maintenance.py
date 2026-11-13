@@ -104,8 +104,25 @@ def test_updated_document_version_is_compared_with_its_previous_claims(tmp_path:
         f"{record.doc_id}:v1", f"{record.doc_id}:v2"
     }
     assert {claim.lifecycle_status for claim in claims} == {"active", "historical"}
-    assert any(relation["relation_type"] == "duplicate"
-               for relation in store.relations_for(previous_claim.claim_id))
+    assert not any(relation["relation_type"] == "duplicate"
+                   for relation in store.relations_for(previous_claim.claim_id))
+
+
+def test_same_document_versions_are_not_labeled_as_duplicate_articles(tmp_path: Path) -> None:
+    catalog, store, pipeline = _pipeline(tmp_path / "knowledge", tmp_path / "catalog.sqlite3")
+    text = "中国市场媒介投放趋势是短视频预算占比上升。"
+    record = catalog.create("article.md", text)
+    pipeline.extract_document(record.doc_id)
+    catalog.update(record.doc_id, text + "\n\n编辑附注。")
+    result = pipeline.extract_document(record.doc_id)
+
+    assert result["pending_reviews"] == 0
+    assert store.pending_reviews() == []
+    assert not any(
+        relation["relation_type"] == "duplicate"
+        for claim in store.list_claims(doc_id=record.doc_id, limit=100)
+        for relation in store.relations_for(claim.claim_id)
+    )
 
 
 def test_duplicate_relation_keeps_evidence_and_enters_review_queue(tmp_path: Path) -> None:
