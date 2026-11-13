@@ -160,6 +160,10 @@ class OpenAICompatibleClient:
             else:
                 request_body["temperature"] = 0
                 request_body["max_tokens"] = max_tokens
+            if model.startswith("deepseek"):
+                # DeepSeek may spend a short request's entire budget on reasoning,
+                # leaving message.content empty instead of returning the JSON result.
+                request_body["thinking"] = {"type": "disabled"}
         body = json.dumps(request_body).encode("utf-8")
         request = urllib.request.Request(
             endpoint,

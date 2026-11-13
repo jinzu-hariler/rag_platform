@@ -74,6 +74,32 @@ def test_selected_chat_model_is_sent_to_provider(monkeypatch: pytest.MonkeyPatch
     assert captured["max_tokens"] == 120
 
 
+def test_deepseek_disables_thinking_for_structured_chat_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    class Response(io.BytesIO):
+        def __enter__(self) -> "Response":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    def fake_urlopen(request: object, timeout: int) -> Response:
+        captured.update(json.loads(request.data))
+        return Response(b'{"choices":[{"message":{"content":"{\\"ok\\":true}"}}]}')
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    client = OpenAICompatibleClient(ModelSettings(
+        base_url="https://api.deepseek.com",
+        api_key="secret-test-key",
+        model="deepseek-flash",
+        wire_api="chat_completions",
+    ))
+
+    assert client.complete("system", "user", max_tokens=30) == '{"ok":true}'
+    assert captured["thinking"] == {"type": "disabled"}
+
+
 def test_responses_api_uses_official_wire_format(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, object] = {}
 
