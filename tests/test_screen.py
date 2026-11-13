@@ -50,6 +50,20 @@ def test_screen_exposes_document_crud_and_dashboard(tmp_path: Path) -> None:
     assert restored.json()["lifecycle"] == "active"
 
 
+def test_create_document_without_extension_defaults_to_markdown(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    client = TestClient(app)
+
+    response = client.post("/api/documents", json={
+        "relative_path": "演示文章",
+        "content": "这是一个没有手写扩展名的测试文档。",
+    })
+
+    assert response.status_code == 201
+    assert response.json()["relative_path"] == "演示文章.md"
+    assert (tmp_path / "original" / "演示文章.md").is_file()
+
+
 def test_cleared_filter_sentinels_are_treated_as_empty(tmp_path: Path) -> None:
     app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
     client = TestClient(app)

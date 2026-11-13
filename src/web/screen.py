@@ -76,6 +76,18 @@ class DocumentScanPayload(BaseModel):
     document_ids: list[str] = Field(min_length=1, max_length=500)
 
 
+def _normalize_document_path(value: str) -> str:
+    """Give UI-created documents a Markdown extension when omitted."""
+
+    normalized = value.strip().replace("\\", "/")
+    if not normalized:
+        raise ValueError("文件名不能为空")
+    path = Path(normalized)
+    if not path.suffix:
+        normalized += ".md"
+    return normalized
+
+
 def category_for(name: str) -> str:
     known = (
         "行业新闻",
@@ -788,7 +800,11 @@ def create_app(
             metadata.setdefault("maintenance_labels", ["unscanned"])
             metadata.setdefault("maintenance_status", "unscanned")
             metadata.setdefault("maintenance_gate", "blocked")
-            record = ctx().catalog.create(payload.relative_path, payload.content, metadata=metadata)
+            record = ctx().catalog.create(
+                _normalize_document_path(payload.relative_path),
+                payload.content,
+                metadata=metadata,
+            )
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         ctx().cache.clear()
