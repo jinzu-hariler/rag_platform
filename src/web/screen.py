@@ -179,6 +179,16 @@ def _review_json(detail: dict[str, Any]) -> dict[str, Any]:
     return {key: detail.get(key) for key in allowed}
 
 
+def _relation_label(relation: str | None) -> str:
+    return {
+        "contradicts": "冲突",
+        "duplicate": "重复",
+        "supersedes": "已被更替",
+        "supports": "支持",
+        "qualifies": "补充限定",
+    }.get(relation or "", relation or "关系")
+
+
 def _is_placeholder_claim(claim: Any) -> bool:
     return str(getattr(claim, "notes", "")).startswith("系统占位审核项：")
 
@@ -374,6 +384,71 @@ class ScreenContext:
     def purge_expired_documents(self) -> int:
         ttl_days = int(os.environ.get("SCREEN_SOFT_DELETE_TTL_DAYS", "30"))
         return self.catalog.purge_deleted(ttl_days)
+
+    def document_maintenance(self, doc_id: str) -> dict[str, Any]:
+        """Return a readable semantic diff for one source document."""
+
+        record = self.catalog.get(doc_id)
+        claims = self.store.list_claims(doc_id=doc_id, limit=10000)
+        items: list[dict[str, Any]] = []
+        relation_keys: set[tuple[str, str]] = set()
+        for claim in claims:
+            for relation in self.store.relations_for(claim.claim_id):
+                relation_key = (relation["relation_id"], relation["related_doc_id"])
+                if relation_key in relation_keys:
+                    continue
+                relation_keys.add(relation_key)
+                items.append({
+                    "kind": "relation",
+                    "label": _relation_label(relation.get("relation_type")),
+                    "relation": relation.get("relation_type"),
+                    "confidence": relation.get("confidence"),
+                    "reason": relation.get("reason") or "模型未提供理由",
+                    "source_quote": claim.quote,
+                    "related_title": relation.get("related_document_title"),
+                    "related_quote": relation.get("related_quote"),
+                    "related_content": relation.get("related_document_content"),
+                })
+
+        # Pending tasks contain the same evidence for unresolved conflicts and
+        # duplicates. Merge their human-review state into the semantic diff.
+        for detail in self.store.pending_review_details(limit=10000):
+            if detail.get("new_doc_id") != doc_id and detail.get("old_doc_id") != doc_id:
+                continue
+            current_is_new = detail.get("new_doc_id") == doc_id
+            current_quote = detail.get("new_quote") if current_is_new else detail.get("old_quote")
+            related_title = detail.get("old_document_title") if current_is_new else detail.get("new_document_title")
+            related_quote = detail.get("old_quote") if current_is_new else detail.get("new_quote")
+            relation = detail.get("proposed_relation")
+            existing = next(
+                (item for item in items
+                 if item.get("relation") == relation and item.get("related_title") == related_title
+                 and item.get("source_quote") == current_quote),
+                None,
+            )
+            if existing is not None:
+                existing["review_status"] = "待人工审批"
+                existing["review_reason"] = detail.get("reason") or existing["reason"]
+                continue
+            items.append({
+                "kind": "review",
+                "label": _relation_label(relation),
+                "relation": relation,
+                "confidence": detail.get("confidence"),
+                "reason": detail.get("reason") or "模型未提供理由",
+                "source_quote": current_quote,
+                "related_title": related_title,
+                "related_quote": related_quote,
+                "related_content": detail.get("old_document_content") if current_is_new
+                    else detail.get("new_document_content"),
+                "review_status": "待人工审批",
+            })
+        labels = record.metadata.get("maintenance_labels", [])
+        return {
+            "document": record.name,
+            "labels": [LABEL_ZH.get(label, label) for label in labels],
+            "items": items,
+        }
 
     def _queue_scan(
         self,
@@ -727,6 +802,13 @@ def create_app(
         except (DocumentNotFoundError, KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return _document_json(record, content=content)
+
+    @app.get("/api/documents/{doc_id}/maintenance")
+    def document_maintenance(doc_id: str) -> dict[str, Any]:
+        try:
+            return ctx().document_maintenance(doc_id)
+        except (DocumentNotFoundError, KeyError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/documents/scan")
     def scan_documents(payload: DocumentScanPayload) -> dict[str, Any]:

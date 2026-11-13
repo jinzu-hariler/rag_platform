@@ -481,9 +481,21 @@ class MaintenanceStore:
         core_key = claim.comparison_key or _comparison_key(
             claim.subject, claim.predicate, claim.market, claim.platform, claim.objective,
         )
+        # Do not bind nullable values to ``? IS NULL``. PostgreSQL cannot
+        # infer the type of a NULL parameter in that expression and raises
+        # "could not determine data type of parameter $N". An omitted scope
+        # means no restriction, while a present scope matches the same value
+        # or an unscoped existing claim.
+        scope_conditions = ["c.predicate = ?"]
+        scope_values: list[Any] = [claim.predicate]
+        for column, value in (("market", claim.market), ("platform", claim.platform), ("objective", claim.objective)):
+            if value is not None:
+                scope_conditions.append(f"(c.{column} = ? OR c.{column} IS NULL)")
+                scope_values.append(value)
+        scope_sql = " AND ".join(scope_conditions)
         with self._connect() as connection:
             rows = connection.execute(
-                """SELECT c.*, v.created_at AS document_created_at,
+                f"""SELECT c.*, v.created_at AS document_created_at,
                           d.lifecycle AS document_lifecycle,
                           EXISTS(SELECT 1 FROM claim_extractions x WHERE x.version_id = c.version_id)
                               AS extraction_complete
@@ -496,20 +508,11 @@ class MaintenanceStore:
                      AND EXISTS(SELECT 1 FROM claim_extractions x WHERE x.version_id = c.version_id)
                      AND (
                        c.comparison_key = ?
-                       OR (
-                         c.predicate = ?
-                         AND (c.market = ? OR c.market IS NULL OR ? IS NULL)
-                         AND (c.platform = ? OR c.platform IS NULL OR ? IS NULL)
-                         AND (c.objective = ? OR c.objective IS NULL OR ? IS NULL)
-                       )
+                       OR ({scope_sql})
                      )
                    ORDER BY c.extracted_at DESC, c.claim_id
                    LIMIT ?""",
-                (
-                    claim.claim_id, core_key, claim.predicate,
-                    claim.market, claim.market, claim.platform, claim.platform,
-                    claim.objective, claim.objective, limit,
-                ),
+                (claim.claim_id, core_key, *scope_values, limit),
             ).fetchall()
         return [self._claim(row) for row in rows]
 
@@ -869,9 +872,13 @@ class MaintenanceStore:
         with self._connect() as connection:
             rows = connection.execute(
                 """SELECT r.*, c.subject AS related_subject, c.predicate AS related_predicate,
-                          c.object AS related_object
+                          c.object AS related_object, c.quote AS related_quote,
+                          c.doc_id AS related_doc_id, c.version_id AS related_version_id,
+                          d.name AS related_document_title, v.content AS related_document_content
                    FROM claim_relations r JOIN claims c
                      ON c.claim_id = CASE WHEN r.source_claim_id = ? THEN r.target_claim_id ELSE r.source_claim_id END
+                   JOIN documents d ON d.doc_id = c.doc_id
+                   JOIN document_versions v ON v.version_id = c.version_id
                    WHERE r.source_claim_id = ? OR r.target_claim_id = ?""",
                 (claim_id, claim_id, claim_id),
             ).fetchall()
@@ -977,6 +984,14 @@ class MaintenanceStore:
                                 "UPDATE claims SET valid_from = COALESCE(valid_from, ?) WHERE claim_id = ?",
                                 (effective_at, task["claim_id"]),
                             )
+                else:
+                    # A provisional edge is kept while pending so the
+                    # semantic diff can show evidence. Dismissing it must
+                    # remove the edge and its derived label as well.
+                    connection.execute(
+                        "DELETE FROM claim_relations WHERE source_claim_id = ? AND target_claim_id = ? AND relation_type = ?",
+                        (task["claim_id"], task["other_claim_id"], task["proposed_relation"]),
+                    )
             status = "dismissed" if decision == "dismiss" else "confirmed"
             connection.execute(
                 "UPDATE review_tasks SET status = ?, resolution = ?, resolved_at = ? WHERE task_id = ?",
@@ -1215,7 +1230,17 @@ class MaintenancePipeline:
                 continue
             scored: list[tuple[float, ClaimRecord]] = []
             new_text = f"{claim.subject} {claim.predicate} {claim.object} {claim.market or ''} {claim.platform or ''} {claim.objective or ''}"
-            existing = [] if skip_relations else self.store.comparison_candidates(claim)
+            # Do not let an unresolved *new* article become a comparison
+            # baseline for the next article. The older side of that review is
+            # still an approved baseline and must remain comparable.
+            pending_claim_ids = (
+                {task.claim_id for task in self.store.pending_reviews(limit=100000)}
+                if not skip_relations else set()
+            )
+            existing = [
+                old for old in self.store.comparison_candidates(claim)
+                if old.claim_id not in pending_claim_ids
+            ]
             for old in existing:
                 if old.claim_id == claim.claim_id:
                     continue
@@ -1382,6 +1407,15 @@ class MaintenancePipeline:
                 pending_count += 1
             elif relation in {"duplicate", "supports", "qualifies"} and confidence >= AUTO_RELATION_THRESHOLD:
                 self.store.add_relation(new_id, old_id, relation, float(confidence), reason)
+                # Keep duplicate evidence visible while requiring a human
+                # decision before the document is treated as normal.
+                if relation == "duplicate":
+                    self.store._create_review(
+                        task_type="relation", claim_id=new_id, other_claim_id=old_id,
+                        proposed_relation=relation, effective_at=effective_at,
+                        confidence=float(confidence), reason=reason or "重复关系需要人工确认",
+                    )
+                    pending_count += 1
             else:
                 uncertain_claims[new_id] = "关系分类置信度不足，需要人工确认"
         for pair in pairs:

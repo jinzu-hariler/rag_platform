@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+from dataclasses import replace
 from pathlib import Path
 import shutil
 
@@ -105,6 +106,55 @@ def test_updated_document_version_is_compared_with_its_previous_claims(tmp_path:
     assert {claim.lifecycle_status for claim in claims} == {"active", "historical"}
     assert any(relation["relation_type"] == "duplicate"
                for relation in store.relations_for(previous_claim.claim_id))
+
+
+def test_duplicate_relation_keeps_evidence_and_enters_review_queue(tmp_path: Path) -> None:
+    catalog, store, pipeline = _pipeline(tmp_path / "knowledge", tmp_path / "catalog.sqlite3")
+    first = catalog.create("a.md", "中国市场媒介投放趋势是短视频预算占比上升。")
+    pipeline.extract_document(first.doc_id)
+    second = catalog.create("c.md", "中国市场媒介投放趋势是短视频预算占比上升。")
+    result = pipeline.extract_document(second.doc_id)
+
+    assert result["pending_reviews"] == 1
+    task = store.pending_reviews()[0]
+    assert task.proposed_relation == "duplicate"
+    details = store.pending_review_details()[0]
+    assert details["reason"]
+    assert details["new_quote"]
+    assert details["old_quote"]
+
+
+def test_nullable_scope_candidate_query_does_not_bind_null_is_null_parameters(tmp_path: Path, monkeypatch) -> None:
+    catalog, store, pipeline = _pipeline(tmp_path / "knowledge", tmp_path / "catalog.sqlite3")
+    record = catalog.create("a.md", "中国市场媒介投放趋势是短视频预算占比上升。")
+    pipeline.extract_document(record.doc_id)
+    claim = store.list_claims()[0]
+
+    class CaptureConnection:
+        def __init__(self) -> None:
+            self.sql = ""
+            self.parameters = ()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def execute(self, sql, parameters=()):
+            self.sql = sql
+            self.parameters = parameters
+            return self
+
+        def fetchall(self):
+            return []
+
+    capture = CaptureConnection()
+    monkeypatch.setattr(store, "_connect", lambda: capture)
+    store.comparison_candidates(replace(claim, market=None, platform=None, objective=None))
+
+    assert "? IS NULL" not in capture.sql
+    assert all(value is not None for value in capture.parameters)
 
 
 def test_failed_extraction_does_not_publish_partial_new_version(tmp_path: Path) -> None:

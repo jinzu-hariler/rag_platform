@@ -43,6 +43,33 @@ class UncertainWorkflowAgent(WorkflowAgent):
         } for pair in pairs]
 
 
+class SemanticDemoAgent(WorkflowAgent):
+    def extract_claims(self, chunk: str, metadata: dict[str, object]) -> list[dict[str, object]]:
+        if "搜索平台" in chunk:
+            object_ = "搜索平台预算占比下降"
+        else:
+            object_ = "短视频平台预算占比上升"
+        return [{
+            "subject": "中国市场广告主",
+            "predicate": "媒介投放趋势",
+            "object": object_,
+            "scope": {"market": "中国", "objective": "效果转化"},
+            "market": "中国",
+            "objective": "效果转化",
+            "confidence": 0.96,
+            "authority_level": "research",
+            "quote": chunk.strip(),
+        }]
+
+    def classify_relations(self, pairs: list[dict[str, object]]) -> list[dict[str, object]]:
+        return [{
+            "pair_id": pair["pair_id"],
+            "relation": "duplicate" if pair["new"]["object"] == pair["existing"]["object"] else "contradicts",
+            "confidence": 0.95,
+            "reason": "同一市场、目标和主题，结论相同" if pair["new"]["object"] == pair["existing"]["object"] else "同一市场、目标和主题，结论相反",
+        } for pair in pairs]
+
+
 class FailedWorkflowAgent:
     def extract_claims(self, chunk: str, metadata: dict[str, object]) -> list[dict[str, object]]:
         raise RuntimeError("model endpoint returned HTTP 403: error code: 1010")
@@ -113,6 +140,22 @@ def test_conflicting_new_document_is_planned_with_review_labels(tmp_path: Path) 
     refresh_document_labels(catalog, store, store.document_ids_for_claims(claim_ids))
     assert catalog.list(label="pending_review") == []
     assert all("contested" in record.metadata["maintenance_labels"] for record in catalog.list())
+
+
+def test_semantic_demo_marks_opposite_as_conflict_and_rephrasing_as_duplicate(tmp_path: Path) -> None:
+    catalog, store, planner = _run(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    (catalog.root / "演示A.md").write_text("中国市场媒介投放趋势是短视频平台预算占比上升。", encoding="utf-8")
+    first = process_changed_documents(catalog, store, SemanticDemoAgent(), planner)
+    assert first["documents"][0]["labels"] == ["normal"]
+
+    (catalog.root / "演示B.md").write_text("中国市场媒介投放趋势是搜索平台预算占比下降。", encoding="utf-8")
+    second = process_changed_documents(catalog, store, SemanticDemoAgent(), planner)
+    assert second["documents"][0]["labels"] == ["pending_review", "conflict"]
+
+    (catalog.root / "演示C.md").write_text("中国市场媒介投放趋势仍是短视频平台预算占比上升。", encoding="utf-8")
+    third = process_changed_documents(catalog, store, SemanticDemoAgent(), planner)
+    assert third["documents"][0]["labels"] == ["pending_review", "duplicate"]
+    assert {task.proposed_relation for task in store.pending_reviews()} == {"contradicts", "duplicate"}
 
 
 def test_low_confidence_relation_is_still_sent_to_manual_review(tmp_path: Path) -> None:

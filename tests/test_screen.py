@@ -247,6 +247,43 @@ def test_review_can_set_deferred_delete_label_and_show_source_article(tmp_path: 
     assert app.state.context.catalog.get(record["doc_id"]).metadata["maintenance_labels"] == ["to_delete"]
 
 
+def test_document_maintenance_detail_returns_semantic_reason_and_quotes(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    client = TestClient(app)
+    first = client.post("/api/documents", json={
+        "relative_path": "演示A.md",
+        "content": "中国市场媒介投放趋势是短视频预算占比上升。",
+    }).json()
+    second = client.post("/api/documents", json={
+        "relative_path": "演示B.md",
+        "content": "中国市场媒介投放趋势是搜索预算占比上升。",
+    }).json()
+    store = app.state.context.store
+    first_claim = store._insert_claim(
+        doc_id=first["doc_id"], version_id=f"{first['doc_id']}:v1", chunk_id="chunk_0001",
+        item={"subject": "中国市场广告主", "predicate": "媒介投放趋势", "object": "短视频预算占比上升", "quote": "中国市场媒介投放趋势是短视频预算占比上升。", "_source_chunk": "中国市场媒介投放趋势是短视频预算占比上升。", "confidence": 0.95},
+        extracted_at="2026-01-01T00:00:00+00:00",
+    )
+    second_claim = store._insert_claim(
+        doc_id=second["doc_id"], version_id=f"{second['doc_id']}:v1", chunk_id="chunk_0001",
+        item={"subject": "中国市场广告主", "predicate": "媒介投放趋势", "object": "搜索预算占比上升", "quote": "中国市场媒介投放趋势是搜索预算占比上升。", "_source_chunk": "中国市场媒介投放趋势是搜索预算占比上升。", "confidence": 0.95},
+        extracted_at="2026-01-01T00:00:00+00:00",
+    )
+    store.add_relation(second_claim.claim_id, first_claim.claim_id, "contradicts", 0.93, "同一市场和主题，结论对象相反")
+    app.state.context.catalog.update_metadata(second["doc_id"], {"maintenance_labels": ["conflict", "pending_review"]})
+    app.state.context.cache.clear()
+
+    response = client.get(f"/api/documents/{second['doc_id']}/maintenance")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["document"] == "演示B.md"
+    assert payload["items"][0]["label"] == "冲突"
+    assert payload["items"][0]["reason"] == "同一市场和主题，结论对象相反"
+    assert payload["items"][0]["related_title"] == "演示A.md"
+    assert payload["items"][0]["source_quote"]
+    assert payload["items"][0]["related_quote"]
+
+
 def test_dashboard_reports_persistent_scan_progress(tmp_path: Path) -> None:
     app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
     context = app.state.context
