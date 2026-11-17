@@ -430,10 +430,33 @@ def _vision_request(path: Path, filename: str, client: OpenAICompatibleClient) -
     return result
 
 
-def _tesseract_text(path: Path) -> str:
+def _tesseract_image_bytes(image: bytes) -> str:
+    executable = os.environ.get("TESSERACT_CMD", "tesseract")
+    languages = os.environ.get("DOCFLOW_TESSERACT_LANGS", "eng+chi_sim")
     try:
         completed = subprocess.run(
-            ["tesseract", str(path), "stdout", "-l", "eng"],
+            [executable, "stdin", "stdout", "-l", languages],
+            check=False,
+            capture_output=True,
+            input=image,
+            timeout=45,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return ""
+    if completed.returncode != 0:
+        return ""
+    output = completed.stdout
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "replace")
+    return output.strip()
+
+
+def _tesseract_text(path: Path) -> str:
+    executable = os.environ.get("TESSERACT_CMD", "tesseract")
+    languages = os.environ.get("DOCFLOW_TESSERACT_LANGS", "eng+chi_sim")
+    try:
+        completed = subprocess.run(
+            [executable, str(path), "stdout", "-l", languages],
             check=False,
             capture_output=True,
             text=True,
@@ -442,6 +465,52 @@ def _tesseract_text(path: Path) -> str:
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return ""
     return completed.stdout.strip() if completed.returncode == 0 else ""
+
+
+def _pdf_fallback_text(path: Path) -> tuple[str, bool]:
+    try:
+        info = subprocess.run(
+            ["pdfinfo", str(path)], capture_output=True, text=True, timeout=20,
+        )
+        extracted = subprocess.run(
+            ["pdftotext", "-layout", str(path), "-"], capture_output=True, text=True, timeout=45,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return "", False
+
+    page_match = re.search(r"^Pages:\s+(\d+)\s*$", info.stdout, re.MULTILINE)
+    if info.returncode != 0 or extracted.returncode != 0 or not page_match:
+        return "", False
+    page_count = int(page_match.group(1))
+    extracted_pages = extracted.stdout.split("\f")
+    pages: list[str] = []
+    used_ocr = False
+    with tempfile.TemporaryDirectory(prefix="docflow-pdf-ocr-") as work_dir:
+        prefix = Path(work_dir) / "page"
+        for page_number in range(1, page_count + 1):
+            text = extracted_pages[page_number - 1].strip() if page_number <= len(extracted_pages) else ""
+            if len(text) < 40:
+                try:
+                    rendered = subprocess.run(
+                        [
+                            "pdftoppm", "-f", str(page_number), "-l", str(page_number),
+                            "-r", "180", "-png", "-singlefile", str(path), str(prefix),
+                        ],
+                        capture_output=True,
+                        timeout=45,
+                    )
+                except (FileNotFoundError, subprocess.TimeoutExpired):
+                    rendered = None
+                image_path = prefix.with_suffix(".png")
+                if rendered and rendered.returncode == 0 and image_path.is_file():
+                    recognized = _tesseract_text(image_path)
+                    if recognized:
+                        text = "\n".join(part for part in (text, recognized) if part)
+                        used_ocr = True
+                    image_path.unlink(missing_ok=True)
+            if text:
+                pages.append(text)
+    return "\n\n".join(pages).strip(), used_ocr
 
 
 def _vision_from_text(text: str, client: OpenAICompatibleClient) -> dict[str, Any]:
@@ -491,11 +560,21 @@ class DocFlowProcessor:
         if self.extractor:
             return self.extractor(source, filename, raw)
         converted_text = ""
+        conversion_error = None
         try:
             from markitdown import MarkItDown
             converted_text = MarkItDown().convert(str(source)).text_content.strip()
-        except Exception:
-            converted_text = ""
+        except Exception as exc:
+            conversion_error = f"{type(exc).__name__}: {str(exc)[:400]}"
+
+        pdf_fallback_selected = False
+        pdf_ocr_used = False
+        if source.suffix.casefold() == ".pdf":
+            pdf_text, pdf_used_ocr = _pdf_fallback_text(source)
+            if len(pdf_text) > len(converted_text):
+                converted_text = pdf_text
+                pdf_fallback_selected = True
+                pdf_ocr_used = pdf_used_ocr
 
         client = self._get_client()
         if source.suffix.casefold() in IMAGE_EXTENSIONS:
@@ -538,15 +617,27 @@ class DocFlowProcessor:
             return result
 
         if not converted_text:
-            raise DocFlowError("MarkItDown 没有从文件中提取到文本")
+            if source.suffix.casefold() == ".pdf":
+                reason = f"MarkItDown: {conversion_error}" if conversion_error else "MarkItDown 未提取到文本"
+                raise DocFlowError(
+                    f"PDF 读取失败（{reason}）；数字 PDF 请安装 markitdown[pdf]，扫描版 PDF 请安装 Poppler 与 Tesseract OCR。"
+                )
+            reason = f"（{conversion_error}）" if conversion_error else ""
+            raise DocFlowError(f"MarkItDown 没有从文件中提取到文本{reason}")
         if client:
             try:
                 result = _vision_from_text(converted_text, client)
-                result["extraction_method"] = "markitdown+llm"
+                base_method = (
+                    "poppler+tesseract" if pdf_ocr_used else "poppler"
+                ) if pdf_fallback_selected else "markitdown"
+                result["extraction_method"] = f"{base_method}+llm"
                 return result
             except Exception:
                 pass
-        return {"visible_text": converted_text, "extraction_method": "markitdown"}
+        method = (
+            "poppler+tesseract" if pdf_ocr_used else "poppler"
+        ) if pdf_fallback_selected else "markitdown"
+        return {"visible_text": converted_text, "extraction_method": method}
 
     def _route(self, filename: str, text: str, selected: str) -> dict[str, Any]:
         allowed = {"auto", "media", "knowledge_base", "both"}

@@ -156,6 +156,8 @@ Screen 页面新增“文枢分流”入口，可上传任意支持的文件并�
 
 DocFlow 使用独立 PostgreSQL 数据库 `docflow`，表结构由媒体点位字段说明表生成，不读取或迁移旧 `postgres` 库中的业务表。配置 `RAG_DATABASE_URL` 后，DocFlow 使用该连接创建并连接 `docflow`；旧数据库原有的 8 张维护表保持独立。默认交付目录为项目根目录的 `output/`，可通过 `DOCFLOW_OUTPUT_DIR` 调整。TOS 配置完整时，原件按媒体、文档和版本 ID 上传；媒体文件同时生成包含原件、`说明.md` 和 `补充.json` 的 tar 包。
 
+PDF 文本解析使用 `markitdown[pdf]`；扫描页通过 Poppler 转图，再由 Tesseract OCR 识别。系统需安装 `tesseract-ocr`、`tesseract-ocr-eng`、`tesseract-ocr-chi-sim` 和 `poppler-utils`。OCR 命令及语言可通过 `TESSERACT_CMD`、`DOCFLOW_TESSERACT_LANGS` 配置。
+
 ```bash
 screen-service --port 9663
 ```

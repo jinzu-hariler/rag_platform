@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import tarfile
+from types import SimpleNamespace
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -260,6 +262,98 @@ def test_progress_callback_reports_processing_stages(tmp_path: Path) -> None:
         "importing", "extracting", "routing", "tos", "researching", "packaging", "completed",
     ]
     assert progress[-1]["percent"] == 100
+
+
+def test_pdf_extraction_falls_back_to_tesseract_after_markitdown_error(tmp_path: Path, monkeypatch) -> None:
+    class BrokenMarkItDown:
+        def convert(self, _path: str) -> None:
+            raise RuntimeError("missing PDF optional dependency")
+
+    monkeypatch.setitem(sys.modules, "markitdown", SimpleNamespace(MarkItDown=BrokenMarkItDown))
+    monkeypatch.setattr(
+        docflow_module,
+        "_pdf_fallback_text",
+        lambda _path: ("Scanned PDF text recognized by OCR", True),
+    )
+    source = tmp_path / "scanned.pdf"
+    source.write_bytes(b"pdf")
+    processor = DocFlowProcessor(
+        store=DocFlowStore(str(tmp_path / "docflow.sqlite3")),
+        client_factory=lambda: None,
+    )
+
+    result = processor._extract(source, source.name, b"pdf")
+
+    assert result == {
+        "visible_text": "Scanned PDF text recognized by OCR",
+        "extraction_method": "poppler+tesseract",
+    }
+
+
+def test_pdf_error_includes_markitdown_dependency_failure(tmp_path: Path, monkeypatch) -> None:
+    class BrokenMarkItDown:
+        def convert(self, _path: str) -> None:
+            raise RuntimeError("missing PDF optional dependency")
+
+    monkeypatch.setitem(sys.modules, "markitdown", SimpleNamespace(MarkItDown=BrokenMarkItDown))
+    monkeypatch.setattr(docflow_module, "_pdf_fallback_text", lambda _path: ("", False))
+    source = tmp_path / "broken.pdf"
+    source.write_bytes(b"pdf")
+    processor = DocFlowProcessor(
+        store=DocFlowStore(str(tmp_path / "docflow.sqlite3")),
+        client_factory=lambda: None,
+    )
+
+    try:
+        processor._extract(source, source.name, b"pdf")
+    except DocFlowError as exc:
+        assert "missing PDF optional dependency" in str(exc)
+        assert "markitdown[pdf]" in str(exc)
+    else:
+        raise AssertionError("PDF extraction should expose the conversion failure")
+
+
+def test_pdf_fallback_ocr_preserves_short_page_text(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "mixed.pdf"
+    source.write_bytes(b"pdf")
+    digital_text = "This page already contains enough selectable PDF text to skip OCR."
+
+    def run(command: list[str], **_kwargs):
+        if command[0] == "pdfinfo":
+            return SimpleNamespace(returncode=0, stdout="Pages: 2\n")
+        if command[0] == "pdftotext":
+            return SimpleNamespace(returncode=0, stdout=f"{digital_text}\fPage 2\f")
+        if command[0] == "pdftoppm":
+            Path(command[-1] + ".png").write_bytes(b"page image")
+            return SimpleNamespace(returncode=0, stdout=b"")
+        raise AssertionError(f"Unexpected command: {command[0]}")
+
+    monkeypatch.setattr(docflow_module.subprocess, "run", run)
+    monkeypatch.setattr(docflow_module, "_tesseract_text", lambda _path: "Scanned page OCR")
+
+    text, used_ocr = docflow_module._pdf_fallback_text(source)
+
+    assert text == f"{digital_text}\n\nPage 2\nScanned page OCR"
+    assert used_ocr is True
+
+
+def test_tesseract_uses_configured_command_and_languages(monkeypatch) -> None:
+    captured = {}
+
+    def run(command: list[str], **kwargs):
+        captured["command"] = command
+        captured["input"] = kwargs["input"]
+        return SimpleNamespace(returncode=0, stdout=b"Recognized text")
+
+    monkeypatch.setenv("TESSERACT_CMD", "/usr/bin/tesseract")
+    monkeypatch.setenv("DOCFLOW_TESSERACT_LANGS", "eng+chi_sim")
+    monkeypatch.setattr(docflow_module.subprocess, "run", run)
+
+    result = docflow_module._tesseract_image_bytes(b"png data")
+
+    assert result == "Recognized text"
+    assert captured["command"] == ["/usr/bin/tesseract", "stdin", "stdout", "-l", "eng+chi_sim"]
+    assert captured["input"] == b"png data"
 
 
 def test_failed_extraction_records_failure_without_creating_media_or_archive(tmp_path: Path) -> None:
