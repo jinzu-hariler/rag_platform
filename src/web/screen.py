@@ -11,7 +11,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -22,6 +22,7 @@ from rag_agent.llm import ModelConfigurationError, OpenAICompatibleClient, load_
 from rag_agent.maintenance import MaintenanceStore
 from rag_agent.volcengine import KnowledgeBaseConfig, KnowledgeBaseOperationPlanner
 from rag_agent.workflow import process_changed_documents, refresh_document_labels
+from web.docflow import DocFlowError, DocFlowProcessor
 
 
 WEB_ROOT = Path(__file__).resolve().parent
@@ -74,6 +75,17 @@ class RollbackPayload(BaseModel):
 
 class DocumentScanPayload(BaseModel):
     document_ids: list[str] = Field(min_length=1, max_length=500)
+
+
+_DOCFLOW_RUNS: dict[str, dict[str, Any]] = {}
+_DOCFLOW_RUNS_LOCK = threading.Lock()
+
+
+def _docflow_run_update(job_id: str, **values: Any) -> None:
+    with _DOCFLOW_RUNS_LOCK:
+        current = _DOCFLOW_RUNS.get(job_id)
+        if current is not None:
+            current.update(values)
 
 
 def _normalize_document_path(value: str) -> str:
@@ -678,6 +690,7 @@ def create_app(
     context = ScreenContext(root or os.environ.get("RAG_SOURCE_ROOT", DEFAULT_ROOT), db, env_file)
     app = FastAPI(title="Screen 知识库维护平台", version="0.1.0")
     app.state.context = context
+    app.state.docflow = DocFlowProcessor()
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -699,6 +712,86 @@ def create_app(
             "cache_ttl_seconds": ctx().cache.ttl_seconds,
             "scan_running": ctx().scan_state()["running"],
         }
+
+    @app.post("/api/docflow/jobs", status_code=201)
+    def create_docflow_job(
+        file: UploadFile = File(...),
+        target: str = Form(default="auto"),
+        media_id: str | None = Form(default=None),
+    ) -> dict[str, Any]:
+        try:
+            content = file.file.read(20 * 1024 * 1024 + 1)
+            return app.state.docflow.process_bytes(
+                content,
+                file.filename or "upload.bin",
+                target=target,
+                media_id=media_id,
+            )
+        except (DocFlowError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/docflow/jobs/async", status_code=202)
+    def create_docflow_job_async(
+        file: UploadFile = File(...),
+        target: str = Form(default="auto"),
+        media_id: str | None = Form(default=None),
+    ) -> dict[str, Any]:
+        try:
+            content = file.file.read(20 * 1024 * 1024 + 1)
+            if not content:
+                raise DocFlowError("上传文件不能为空")
+            job_id = uuid.uuid4().hex
+            filename = file.filename or "upload.bin"
+            with _DOCFLOW_RUNS_LOCK:
+                _DOCFLOW_RUNS[job_id] = {
+                    "job_id": job_id,
+                    "status": "running",
+                    "progress": {"stage": "queued", "label": "已进入处理队列", "percent": 1},
+                    "result": None,
+                    "error": None,
+                }
+
+            def worker() -> None:
+                try:
+                    result = app.state.docflow.process_bytes(
+                        content,
+                        filename,
+                        target=target,
+                        media_id=media_id,
+                        progress_callback=lambda progress: _docflow_run_update(job_id, progress=progress),
+                    )
+                    _docflow_run_update(job_id, status="completed", progress={"stage": "completed", "label": "处理完成", "percent": 100}, result=result)
+                except Exception as exc:
+                    _docflow_run_update(job_id, status="failed", progress={"stage": "failed", "label": "处理失败", "percent": 100}, error=str(exc) or type(exc).__name__)
+
+            threading.Thread(target=worker, name=f"docflow-{job_id[:8]}", daemon=True).start()
+            return {"job_id": job_id, "status": "running", "progress": _DOCFLOW_RUNS[job_id]["progress"]}
+        except (DocFlowError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/docflow/jobs/{job_id}")
+    def get_docflow_job(job_id: str) -> dict[str, Any]:
+        with _DOCFLOW_RUNS_LOCK:
+            job = _DOCFLOW_RUNS.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="找不到该处理任务")
+            return dict(job)
+
+    @app.get("/api/docflow/records")
+    def docflow_records(page: int = Query(default=1, ge=1), page_size: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
+        store = getattr(app.state.docflow, "store", None)
+        if store is None:
+            return {"items": [], "total": 0, "page": page, "page_size": page_size, "database": "未配置"}
+        items, total = store.list_jobs(limit=page_size, offset=(page - 1) * page_size)
+        return {"items": items, "total": total, "page": page, "page_size": page_size, "database": f"{store.dialect}/{store.database_name}"}
+
+    @app.get("/api/docflow/media/{media_id}/download")
+    def download_docflow_archive(media_id: str) -> FileResponse:
+        try:
+            archive = app.state.docflow.archive_path(media_id)
+        except (DocFlowError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail="找不到该媒体的 DocFlow 归档") from exc
+        return FileResponse(archive, media_type="application/gzip", filename=archive.name)
 
     @app.get("/api/dashboard")
     def dashboard() -> dict[str, Any]:

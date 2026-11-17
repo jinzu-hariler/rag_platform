@@ -16,3 +16,4 @@ dist/
 !src/web/dist/**
 node_modules/
 *.egg-info/
+resources/

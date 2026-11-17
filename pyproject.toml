@@ -9,14 +9,20 @@ description = "Local document catalog and synchronization planning for the AIMed
 requires-python = ">=3.10"
 dependencies = [
     "fastapi>=0.115,<1",
+    "httpx>=0.27,<1",
+    "markitdown>=0.1.0,<0.2",
+    "openpyxl>=3.1,<4",
+    "python-multipart>=0.0.9,<1",
     "psycopg[binary]>=3.2,<4",
     "redis>=5,<7",
+    "tos>=2.7,<3",
     "uvicorn[standard]>=0.32,<1",
 ]
 
 [project.scripts]
 rag-agent = "rag_agent.cli:main"
 screen-service = "web.screen:main"
+docflow = "web.docflow:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -26,3 +32,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 web = ["dist/**"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

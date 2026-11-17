@@ -147,3 +147,21 @@ PYTHONPATH=src python -m rag_agent --root /home/kali/app/original_knowledge clai
 - [add_doc_v2](https://docs.volcengine.com/docs/zh/vector-database-vikingdb/add-doc-v2-1.md)：以 `doc_id`、`uri` 导入文档；Markdown 类型为 `markdown`。
 - [文档增删改查接口](https://docs.volcengine.com/docs/zh/vector-database-vikingdb/list-docs-2.md)：文档盘点、状态查询和删除。
 - [导入文档](https://docs.volcengine.com/docs/zh/vector-database-vikingdb/importing-a-document.md)：说明 TOS 目录导入是一次性扫描。
+
+## 文枢媒体分流
+
+Screen 页面新增“文枢分流”入口，可上传任意支持的文件并查看路由目标、粗提取字段、联网补充字段及来源、处理状态和稀疏媒体 JSON。没有可匹配媒体时会创建媒体记录；可选填写新的媒体 ID。联网补充只采用实际访问且标题或正文能确认媒体身份的网页证据，无法核实的字段不会显示，JSON 中保留 `null`。Excel 只用于开发期校验，不展示旧表对照结果。
+
+自动路由默认把 Markdown 交给知识库；同时出现媒体信号时会双路由。其他常见文件在没有知识库信号时默认进入媒体服务。上传页面会显示传输和处理阶段，“录入记录”页可展开查看字段证据、JSON、服务目标和归档。
+
+DocFlow 使用独立 PostgreSQL 数据库 `docflow`，表结构由媒体点位字段说明表生成，不读取或迁移旧 `postgres` 库中的业务表。配置 `RAG_DATABASE_URL` 后，DocFlow 使用该连接创建并连接 `docflow`；旧数据库原有的 8 张维护表保持独立。默认交付目录为项目根目录的 `output/`，可通过 `DOCFLOW_OUTPUT_DIR` 调整。TOS 配置完整时，原件按媒体、文档和版本 ID 上传；媒体文件同时生成包含原件、`说明.md` 和 `补充.json` 的 tar 包。
+
+```bash
+screen-service --port 9663
+```
+
+也可以直接处理默认样本 `media/test1.png`：
+
+```bash
+docflow
+```

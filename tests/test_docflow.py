@@ -1,0 +1,788 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import tarfile
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+import web.docflow as docflow_module
+from rag_agent.llm import ModelSettings, OpenAICompatibleClient
+from web.docflow import (
+    DocFlowError,
+    DocFlowProcessor,
+    _currency_evidence_matches,
+    _page_matches_media,
+)
+from web.docflow_store import DB_COLUMNS, PLACEMENT_FIELDS, DocFlowStore
+from web.screen import create_app
+
+
+SAMPLE_TEXT = (
+    "2026 CONNECT & ENGAGE with SLAS Year-Round Sponsorships. "
+    "Events Corporate Partnership Thought Leadership Digital Advertising. "
+    "Elevate your brand by partnering with the dynamic and innovative SLAS global community."
+)
+TITLE = "2026 CONNECT & ENGAGE with SLAS Year-Round Sponsorships"
+PAGE_URL = "https://www.slas.org/sponsorships"
+PAGE_EVIDENCE = "Visit https://www.slas.org/sponsorships for SLAS sponsorship opportunities."
+
+
+def _extractor(_path: Path, _filename: str, _raw: bytes) -> dict:
+    return {
+        "visible_text": SAMPLE_TEXT,
+        "media_name": "SLAS",
+        "media_name_evidence": "SLAS",
+        "extracted_fields": [
+            {"field": "media_name", "value": "SLAS", "evidence": "SLAS"},
+            {"field": "标题", "value": TITLE, "evidence": TITLE},
+            {
+                "field": "source_description",
+                "value": "Elevate your brand by partnering with the dynamic and innovative SLAS global community.",
+                "evidence": "Elevate your brand by partnering with the dynamic and innovative SLAS global community.",
+            },
+        ],
+        "placements": [],
+        "extraction_method": "test-double",
+    }
+
+
+def _page(_url: str) -> dict:
+    return {
+        "candidate_url": PAGE_URL,
+        "final_url": PAGE_URL,
+        "status": "fetched",
+        "status_code": 200,
+        "title": "SLAS Sponsorship Opportunities",
+        "fetched_at": "2026-11-16T12:00:00+00:00",
+        "page_text": PAGE_EVIDENCE,
+    }
+
+
+def _placement_page(_url: str) -> dict:
+    page_text = "SLAS Sponsorship Opportunities. Digital Newsletter Sponsorship: discount rate 15%."
+    return {
+        "candidate_url": PAGE_URL,
+        "final_url": PAGE_URL,
+        "status": "fetched",
+        "status_code": 200,
+        "title": "SLAS Sponsorship Opportunities",
+        "fetched_at": "2026-11-16T12:00:00+00:00",
+        "page_text": page_text,
+    }
+
+
+class _EvidenceClient:
+    def complete(self, _system: str, user: str, *, max_tokens: int) -> str:
+        request = json.loads(user)
+        assert max_tokens == 1800
+        assert "platform_website" in request["allowed_fields"]
+        assert "media_name" not in request["allowed_fields"]
+        assert "media_id" not in request["allowed_fields"]
+        return json.dumps({
+            "fields": [{
+                "field": "platform_website",
+                "value": PAGE_URL,
+                "page_index": 0,
+                "evidence": PAGE_EVIDENCE,
+            }],
+        })
+
+
+class _PlacementEvidenceClient:
+    def complete(self, _system: str, user: str, *, max_tokens: int) -> str:
+        request = json.loads(user)
+        assert max_tokens == 1800
+        assert "placement_name" in request["allowed_fields"]
+        assert "discount_rate" in request["allowed_fields"]
+        assert "media_name" not in request["allowed_fields"]
+        assert "media_id" not in request["allowed_fields"]
+        evidence = "Digital Newsletter Sponsorship: discount rate 15%."
+        return json.dumps({
+            "placements": [{
+                "fields": [
+                    {
+                        "field": "placement_name",
+                        "value": "Digital Newsletter Sponsorship",
+                        "page_index": 0,
+                        "evidence": evidence,
+                    },
+                    {
+                        "field": "discount_rate",
+                        "value": "15%",
+                        "page_index": 0,
+                        "evidence": evidence,
+                    },
+                ],
+            }],
+        })
+
+
+class _SharedIntroEvidenceClient:
+    def complete(self, _system: str, user: str, *, max_tokens: int) -> str:
+        request = json.loads(user)
+        assert max_tokens == 1800
+        intro_evidence = "Become a year-long Corporate Partner today!"
+        discount_evidence = "10% discount on sponsored webinars."
+        return json.dumps({
+            "placements": [
+                {
+                    "fields": [
+                        {
+                            "field": "placement_name",
+                            "value": "Corporate Partner Program - Tier 1",
+                            "page_index": 0,
+                            "evidence": "Corporate Partner Program - Tier 1",
+                        },
+                        {
+                            "field": "pricing_model",
+                            "value": "Year-long Corporate Partner Program",
+                            "page_index": 0,
+                            "evidence": intro_evidence,
+                        },
+                        {
+                            "field": "discount_rate",
+                            "value": "10%",
+                            "page_index": 0,
+                            "evidence": discount_evidence,
+                        },
+                    ],
+                },
+                {
+                    "fields": [
+                        {
+                            "field": "placement_name",
+                            "value": "Corporate Partner Program - Tier 2",
+                            "page_index": 0,
+                            "evidence": "Corporate Partner Program - Tier 2",
+                        },
+                        {
+                            "field": "pricing_model",
+                            "value": "Year-long Corporate Partner Program",
+                            "page_index": 0,
+                            "evidence": intro_evidence,
+                        },
+                        {
+                            "field": "discount_rate",
+                            "value": "10%",
+                            "page_index": 0,
+                            "evidence": discount_evidence,
+                        },
+                    ],
+                },
+            ],
+        })
+
+
+def _processor(
+    tmp_path: Path,
+    *,
+    extractor=_extractor,
+    web_fetcher=_page,
+    client_factory=lambda: _EvidenceClient(),
+) -> DocFlowProcessor:
+    return DocFlowProcessor(
+        output_dir=tmp_path / "output",
+        extractor=extractor,
+        web_fetcher=web_fetcher,
+        web_searcher=lambda _query: {"status": "succeeded", "urls": [PAGE_URL]},
+        tos_uploader=lambda *_args: {"status": "uploaded", "uri": "tos://test/source"},
+        client_factory=client_factory,
+        store=DocFlowStore(str(tmp_path / "docflow.sqlite3")),
+    )
+
+
+def test_sample_extracts_visible_content_and_builds_media_package(tmp_path: Path) -> None:
+    processor = _processor(tmp_path)
+    result = processor.process_bytes(b"sample-image", "test1.png")
+
+    assert result["route"]["targets"] == ["media"]
+    assert result["route"]["llm_used"] is False
+    assert result["media_id"] == "1790042799803479"
+    assert result["media_created"] is True
+    assert result["processing"]["extraction"]["status"] == "succeeded"
+    assert result["processing"]["web_research"]["status"] == "succeeded"
+    assert result["processing"]["web_research"]["llm_used"] is True
+    extracted_by_field = {item["field"]: item for item in result["extracted_fields"]}
+    assert extracted_by_field["media_name"]["value"] == "SLAS"
+    assert extracted_by_field["标题"]["value"] == TITLE
+    assert extracted_by_field["source_year"] == {"field": "source_year", "value": "2026", "evidence": "2026"}
+    assert extracted_by_field["sponsorship_categories"] == {
+        "field": "sponsorship_categories",
+        "value": "Events; Corporate Partnership; Thought Leadership; Digital Advertising",
+        "evidence": "Events Corporate Partnership Thought Leadership Digital Advertising",
+    }
+    assert extracted_by_field["source_description"]["value"] == (
+        "Elevate your brand by partnering with the dynamic and innovative SLAS global community."
+    )
+    assert result["web_supplement_fields"] == [{
+        "field": "platform_website",
+        "value": PAGE_URL,
+        "source_url": PAGE_URL,
+        "source_title": "SLAS Sponsorship Opportunities",
+        "fetched_at": "2026-11-16T12:00:00+00:00",
+        "evidence": PAGE_EVIDENCE,
+    }]
+    assert result["supplement_json"] == {"media_placement_info": []}
+    assert len(PLACEMENT_FIELDS) == 37
+
+    archive_path = Path(result["archive_path"])
+    assert archive_path == tmp_path / "output" / "1790042799803479.tar.gz"
+    with tarfile.open(archive_path, "r:gz") as archive:
+        assert set(archive.getnames()) == {
+            "1790042799803479/test1.png",
+            "1790042799803479/说明.md",
+            "1790042799803479/补充.json",
+        }
+        payload = json.load(archive.extractfile("1790042799803479/补充.json"))
+        explanation = archive.extractfile("1790042799803479/说明.md").read().decode("utf-8")
+    assert payload == {"media_placement_info": []}
+    assert "Excel" not in explanation
+
+
+def test_markdown_routes_to_knowledge_and_media_signal_adds_both(tmp_path: Path) -> None:
+    processor = _processor(tmp_path)
+
+    assert processor._route("guide.md", "这是一个研究报告和使用指南。", "auto")["targets"] == ["knowledge_base"]
+    assert processor._route("guide.md", "媒体 sponsorship rate card 说明。", "auto")["targets"] == ["knowledge_base", "media"]
+    assert processor._route("brochure.pdf", "普通宣传册。", "auto")["targets"] == ["media"]
+    assert processor._route("notes.txt", "没有明显路由关键词。", "auto")["targets"] == ["media"]
+
+
+def test_progress_callback_reports_processing_stages(tmp_path: Path) -> None:
+    processor = _processor(tmp_path)
+    progress = []
+
+    processor.process_bytes(b"sample-image", "test1.png", progress_callback=progress.append)
+
+    assert [item["stage"] for item in progress] == [
+        "importing", "extracting", "routing", "tos", "researching", "packaging", "completed",
+    ]
+    assert progress[-1]["percent"] == 100
+
+
+def test_failed_extraction_records_failure_without_creating_media_or_archive(tmp_path: Path) -> None:
+    def failing_extractor(_path: Path, _filename: str, _raw: bytes) -> dict:
+        raise DocFlowError("vision provider unavailable")
+
+    processor = _processor(tmp_path, extractor=failing_extractor)
+
+    result = processor.process_bytes(b"broken-image", "broken.png")
+
+    assert result["route"]["targets"] == ["media"]
+    assert result["media_id"] is None
+    assert result["processing"]["extraction"]["status"] == "failed"
+    assert result["processing"]["web_research"]["status"] == "skipped_extraction_failed"
+    assert result["archive_path"] is None
+    items, total = processor.store.list_jobs()
+    assert total == 1
+    assert items[0]["route_targets"] == ["media"]
+    with sqlite3.connect(processor.store.sqlite_path) as connection:
+        assert connection.execute("SELECT count(*) FROM docflow_media").fetchone()[0] == 0
+
+
+def test_failed_reprocess_does_not_overwrite_successful_version_link(tmp_path: Path) -> None:
+    processor = _processor(tmp_path)
+    successful = processor.process_bytes(b"sample-image", "test1.png")
+
+    def failing_extractor(_path: Path, _filename: str, _raw: bytes) -> dict:
+        raise DocFlowError("temporary vision outage")
+
+    retry = DocFlowProcessor(
+        output_dir=tmp_path / "output",
+        extractor=failing_extractor,
+        store=processor.store,
+        tos_uploader=lambda *_args: {"status": "skipped", "reason": "test retry"},
+    )
+    failed = retry.process_bytes(b"sample-image", "test1.png")
+
+    assert failed["processing"]["extraction"]["status"] == "failed"
+    with sqlite3.connect(processor.store.sqlite_path) as connection:
+        document = connection.execute(
+            "SELECT media_id, extraction_status, web_research_status, tos_upload_status, tos_uri "
+            "FROM docflow_documents WHERE document_id=? AND version_id=?",
+            (successful["document_id"], successful["version_id"]),
+        ).fetchone()
+        job_count = connection.execute("SELECT count(*) FROM docflow_jobs").fetchone()[0]
+    assert document == (
+        "1790042799803479", "succeeded", "succeeded", "uploaded", "tos://test/source",
+    )
+    assert job_count == 2
+
+
+def test_docflow_store_lists_records_for_management_page(tmp_path: Path) -> None:
+    processor = _processor(tmp_path)
+    processor.process_bytes(b"sample-image", "test1.png")
+
+    items, total = processor.store.list_jobs()
+
+    assert total == 1
+    assert items[0]["filename"] == "test1.png"
+    assert items[0]["route_targets"] == ["media"]
+    assert items[0]["media_id"] == "1790042799803479"
+    assert items[0]["extraction_fields"]
+    assert items[0]["web_supplement_fields"]
+    assert items[0]["archive_url"].endswith("/1790042799803479/download")
+
+
+def test_grouped_web_evidence_fills_one_complete_placement_row(tmp_path: Path) -> None:
+    processor = _processor(
+        tmp_path,
+        web_fetcher=_placement_page,
+        client_factory=lambda: _PlacementEvidenceClient(),
+    )
+
+    result = processor.process_bytes(b"sample-image", "test1.png")
+
+    assert result["processing"]["web_research"]["status"] == "succeeded"
+    assert result["web_supplement_fields"] == [
+        {
+            "field": "placement_name",
+            "value": "Digital Newsletter Sponsorship",
+            "source_url": PAGE_URL,
+            "source_title": "SLAS Sponsorship Opportunities",
+            "fetched_at": "2026-11-16T12:00:00+00:00",
+            "evidence": "Digital Newsletter Sponsorship: discount rate 15%.",
+        },
+        {
+            "field": "discount_rate",
+            "value": 0.15,
+            "source_url": PAGE_URL,
+            "source_title": "SLAS Sponsorship Opportunities",
+            "fetched_at": "2026-11-16T12:00:00+00:00",
+            "evidence": "Digital Newsletter Sponsorship: discount rate 15%.",
+        },
+        {
+            "field": "platform_website",
+            "value": PAGE_URL,
+            "source_url": PAGE_URL,
+            "source_title": "SLAS Sponsorship Opportunities",
+            "fetched_at": "2026-11-16T12:00:00+00:00",
+            "evidence": "SLAS Sponsorship Opportunities",
+        },
+    ]
+    sparse_row = result["supplement_json"]["media_placement_info"][0]
+    assert sparse_row == {
+        "media_id": "1790042799803479",
+        "media_name": "SLAS",
+        "placement_name": "Digital Newsletter Sponsorship",
+        "discount_rate": 0.15,
+        "platform_website": PAGE_URL,
+    }
+
+    archive_path = Path(result["archive_path"])
+    with tarfile.open(archive_path, "r:gz") as archive:
+        names = set(archive.getnames())
+        payload = json.load(archive.extractfile("1790042799803479/补充.json"))
+        original = archive.extractfile("1790042799803479/test1.png").read()
+        explanation = archive.extractfile("1790042799803479/说明.md").read().decode("utf-8")
+    assert names == {
+        "1790042799803479/test1.png",
+        "1790042799803479/说明.md",
+        "1790042799803479/补充.json",
+    }
+    full_row = payload["media_placement_info"][0]
+    assert set(full_row) == set(PLACEMENT_FIELDS)
+    assert full_row["placement_name"] == "Digital Newsletter Sponsorship"
+    assert full_row["discount_rate"] == 0.15
+    assert full_row["currency"] is None
+    assert full_row["platform_website"] == PAGE_URL
+    assert original == b"sample-image"
+    assert "Digital Newsletter Sponsorship" in explanation
+
+
+def test_one_shared_quote_cannot_fill_multiple_placement_rows(tmp_path: Path) -> None:
+    page_text = (
+        "SLAS Corporate Partner Program. Become a year-long Corporate Partner today! "
+        "Corporate Partner Program - Tier 1. 10% discount on sponsored webinars. "
+        "Corporate Partner Program - Tier 2. 10% discount on sponsored webinars."
+    )
+    processor = _processor(
+        tmp_path,
+        web_fetcher=lambda _url: {
+            "status": "fetched",
+            "final_url": PAGE_URL,
+            "title": "SLAS Corporate Partner Program",
+            "fetched_at": "2026-11-16T12:00:00+00:00",
+            "page_text": page_text,
+        },
+        client_factory=lambda: _SharedIntroEvidenceClient(),
+    )
+
+    result = processor._research_web("SLAS", page_text, [])
+
+    assert result["status"] == "succeeded"
+    assert [
+        item["field"] for item in result["fields"]
+    ] == ["placement_name", "discount_rate", "placement_name", "discount_rate", "platform_website"]
+    assert [
+        item["value"] for item in result["fields"] if item["field"] == "discount_rate"
+    ] == [0.1, 0.1]
+
+
+def test_one_shared_quote_cannot_name_multiple_placements() -> None:
+    evidence = "Choose your sponsorship level"
+    placements = [
+        {"fields": [{"field": "placement_name", "value": name, "source_url": PAGE_URL, "evidence": evidence}]}
+        for name in ("Tier 1", "Tier 2")
+    ]
+    pages = [{"final_url": PAGE_URL, "page_text": evidence}]
+
+    docflow_module._drop_under_supported_shared_evidence(placements, pages)
+
+    assert all(not placement["fields"] for placement in placements)
+
+
+def test_web_research_recovers_explicit_placement_from_page_when_llm_returns_empty(tmp_path: Path) -> None:
+    page_text = (
+        "SLAS Sponsorship Opportunities. Corporate Partner Program - Tier 1 ($5,500). "
+        "Tier 1 Corporate Partners receive a 10% discount on sponsored webinars."
+    )
+
+    class EmptyPlacementClient:
+        def complete(self, _system: str, _user: str, *, max_tokens: int) -> str:
+            assert max_tokens == 1800
+            return json.dumps({"placements": []})
+
+    processor = _processor(
+        tmp_path,
+        web_fetcher=lambda _url: {
+            "status": "fetched",
+            "final_url": PAGE_URL,
+            "title": "SLAS Sponsorship Opportunities",
+            "fetched_at": "2026-11-16T12:00:00+00:00",
+            "page_text": page_text,
+        },
+        client_factory=lambda: EmptyPlacementClient(),
+    )
+
+    result = processor._research_web("SLAS", page_text, [])
+
+    assert result["status"] == "succeeded"
+    fields = {item["field"]: item for item in result["fields"]}
+    assert fields["placement_name"]["value"] == "Corporate Partner Program - Tier 1"
+    assert fields["rate_card"]["value"] == 5500
+    assert fields["discount_rate"]["value"] == 0.1
+    assert "10% discount" in fields["discount_rate"]["evidence"]
+    assert fields["platform_website"]["value"] == PAGE_URL
+    assert result["placements"][0]["fields"][1]["field"] == "rate_card"
+
+    processed = processor.process_bytes(b"sample-image", "test1.png")
+    row = processed["supplement_json"]["media_placement_info"][0]
+    assert row["placement_name"] == "Corporate Partner Program - Tier 1"
+    assert row["rate_card"] == 5500
+    assert row["discount_rate"] == 0.1
+    assert row["platform_website"] == PAGE_URL
+
+
+def test_public_price_evidence_enriches_matching_llm_placement() -> None:
+    name = "Corporate Partner Program - Tier 1"
+    tier_two = "Corporate Partner Program - Tier 2"
+    placement_field = {
+        "field": "placement_name", "value": name, "source_url": PAGE_URL,
+        "source_title": "SLAS Sponsorship Opportunities", "fetched_at": "2026-11-16T12:00:00+00:00",
+        "evidence": name,
+    }
+    placement_two_field = {**placement_field, "value": tier_two, "evidence": tier_two}
+    placements = [{"fields": [placement_field]}, {"fields": [placement_two_field]}]
+    page = {
+        "final_url": PAGE_URL,
+        "title": "SLAS Sponsorship Opportunities",
+        "fetched_at": "2026-11-16T12:00:00+00:00",
+        "page_text": (
+            f"{name} ($5,500). Tier 1 Corporate Partners receive a 10% discount on sponsored webinars. "
+            f"Become a Tier 1 Corporate Partner {tier_two} ($3,250). "
+            "Tier 2 Corporate Partners receive a 20% discount on sponsored webinars."
+        ),
+    }
+
+    verified, added_placements = DocFlowProcessor._public_field_fallback(
+        "SLAS", [page], ["placement_name", "rate_card", "discount_rate"], [placement_field, placement_two_field], placements,
+    )
+
+    assert added_placements == []
+    assert [item["field"] for item in placements[0]["fields"]] == [
+        "placement_name", "rate_card", "discount_rate",
+    ]
+    assert [item["field"] for item in placements[1]["fields"]] == [
+        "placement_name", "rate_card", "discount_rate",
+    ]
+    assert [item["value"] for item in placements[0]["fields"][1:]] == [5500, 0.1]
+    assert [item["value"] for item in placements[1]["fields"][1:]] == [3250, 0.2]
+    assert {item["field"] for item in verified} == {"placement_name", "rate_card", "discount_rate"}
+
+
+def test_public_price_fallback_does_not_turn_general_copy_into_placements() -> None:
+    verified, placements = DocFlowProcessor._public_field_fallback(
+        "SLAS",
+        [{
+            "final_url": PAGE_URL, "title": "SLAS Sponsorship Opportunities",
+            "fetched_at": "2026-11-16T12:00:00+00:00",
+            "page_text": "Online advertising and sponsorship program options are available. Contact us today.",
+        }],
+        ["placement_name", "rate_card"], [], [],
+    )
+
+    assert verified == []
+    assert placements == []
+
+
+def test_explicit_unknown_media_id_creates_new_media_and_accepts_download(tmp_path: Path) -> None:
+    processor = _processor(tmp_path)
+    result = processor.process_bytes(b"new-media", "new.png", target="media", media_id="new.media:42")
+
+    assert result["media_id"] == "new.media:42"
+    assert result["media_created"] is True
+    assert processor.archive_path("new.media:42").is_file()
+    assert processor.store.find_media(media_id="new.media:42") == {
+        "media_id": "new.media:42",
+        "media_name": "SLAS",
+        "status": "active",
+    }
+
+
+def test_unmatched_media_name_gets_new_generated_id(tmp_path: Path) -> None:
+    processor = _processor(tmp_path)
+    processor.resources_dir = tmp_path / "empty-resources"
+    result = processor.process_bytes(b"unmatched-media", "unmatched.png", target="media")
+
+    assert result["media_id"].startswith("MED-")
+    assert result["media_created"] is True
+    assert processor.store.find_media(media_id=result["media_id"])["media_name"] == "SLAS"
+
+
+def test_unrelated_webpage_cannot_provide_supplement_fields(tmp_path: Path) -> None:
+    processor = _processor(
+        tmp_path,
+        web_fetcher=lambda _url: {
+            "status": "fetched",
+            "final_url": "https://example.org/",
+            "title": "Unrelated company",
+            "page_text": "A page without the requested media identity.",
+            "fetched_at": "2026-11-16T12:00:00+00:00",
+        },
+    )
+    result = processor.process_bytes(b"sample-image", "test1.png")
+
+    assert result["processing"]["web_research"]["status"] == "no_pages"
+    assert result["processing"]["web_research"]["llm_used"] is False
+    assert result["web_supplement_fields"] == []
+
+
+def test_official_page_full_name_can_match_media_acronym() -> None:
+    assert _page_matches_media("SLAS", "Society for Laboratory Automation and Screening", "")
+    assert not _page_matches_media("SLAS", "Unrelated company", "No matching media identity")
+
+
+def test_wrapped_headline_is_completed_from_adjacent_source_line() -> None:
+    fields = [{"field": "标题", "value": "CONNECT & ENGAGE", "evidence": "CONNECT & ENGAGE"}]
+    text = "CONNECT & ENGAGE\nwith SLAS Year-Round Sponsorships"
+
+    docflow_module._complete_wrapped_headlines(fields, text)
+
+    assert fields[0]["value"] == "CONNECT & ENGAGE with SLAS Year-Round Sponsorships"
+    assert fields[0]["evidence"] == text
+
+
+def test_wrapped_headline_continuation_is_not_repeated_as_description(tmp_path: Path) -> None:
+    processor = _processor(tmp_path)
+    visible_text = "CONNECT & ENGAGE\nwith SLAS Year-Round Sponsorships"
+    extraction = {
+        "extracted_fields": [
+            {
+                "field": "source_headline",
+                "value": "CONNECT & ENGAGE",
+                "evidence": "CONNECT & ENGAGE",
+            },
+            {
+                "field": "source_description",
+                "value": "with SLAS Year-Round Sponsorships",
+                "evidence": "with SLAS Year-Round Sponsorships",
+            },
+        ],
+    }
+
+    _media_name, fields, _placements = processor._validated_fields(extraction, visible_text)
+
+    headline = next(item for item in fields if item["field"] == "source_headline")
+    assert headline["value"] == "CONNECT & ENGAGE with SLAS Year-Round Sponsorships"
+    assert not any(item["field"] == "source_description" for item in fields)
+
+
+def test_image_model_is_retried_after_incomplete_response(tmp_path: Path, monkeypatch) -> None:
+    attempts = []
+
+    def flaky_vision(_path, _filename, _client):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise DocFlowError("图像模型没有返回 visible_text")
+        return {"visible_text": SAMPLE_TEXT}
+
+    monkeypatch.setattr(docflow_module, "_vision_request", flaky_vision)
+    processor = DocFlowProcessor(
+        output_dir=tmp_path / "output",
+        client_factory=lambda: object(),
+        store=DocFlowStore(str(tmp_path / "docflow.sqlite3")),
+    )
+    source = tmp_path / "sample.png"
+    source.write_bytes(b"image")
+
+    result = processor._extract(source, source.name, b"image")
+
+    assert result["visible_text"] == SAMPLE_TEXT
+    assert len(attempts) == 2
+
+
+def test_image_request_uses_image_model_and_shared_endpoint(tmp_path: Path, monkeypatch) -> None:
+    import urllib.request
+
+    captured = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        @staticmethod
+        def read():
+            return json.dumps({
+                "choices": [{"message": {"content": json.dumps({"visible_text": "SLAS"})}}],
+            }).encode("utf-8")
+
+    def fake_urlopen(request, *, timeout):
+        captured["url"] = request.full_url
+        captured["authorization"] = request.get_header("Authorization")
+        captured["body"] = json.loads(request.data)
+        captured["timeout"] = timeout
+        return Response()
+
+    monkeypatch.setenv("OPENAI_IMAGE_MODEL", "gpt-6.1-sol")
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    image_path = tmp_path / "image.png"
+    image_path.write_bytes(b"image")
+    client = OpenAICompatibleClient(ModelSettings(
+        base_url="https://wawapii.com",
+        api_key="shared-test-key",
+        model="text-model",
+        wire_api="chat_completions",
+    ))
+
+    result = docflow_module._vision_request(image_path, image_path.name, client)
+
+    assert result["visible_text"] == "SLAS"
+    assert captured["url"] == "https://wawapii.com/v1/chat/completions"
+    assert captured["authorization"] == "Bearer shared-test-key"
+    assert captured["body"]["model"] == "gpt-6.1-sol"
+
+
+def test_currency_needs_explicit_currency_evidence() -> None:
+    assert not _currency_evidence_matches("USD", "Corporate Partner Program - Tier 1 ($5,500)")
+    assert _currency_evidence_matches("USD", "Corporate Partner Program - Tier 1: USD 5,500")
+
+
+def test_tavily_search_uses_configured_api_key(monkeypatch, tmp_path: Path) -> None:
+    import httpx
+
+    captured = {}
+
+    class Response:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"results": [{"url": PAGE_URL}, {"url": "http://example.org/"}]}
+
+    def fake_post(url, *, json, **_kwargs):
+        captured.update(url=url, body=json)
+        return Response()
+
+    monkeypatch.setenv("TAVILY_API_KEY", "test-tavily-key")
+    monkeypatch.setattr(httpx, "post", fake_post)
+    processor = DocFlowProcessor(
+        output_dir=tmp_path / "output",
+        store=DocFlowStore(str(tmp_path / "docflow.sqlite3")),
+    )
+
+    result = processor._search_web("SLAS media sponsorship")
+
+    assert result == {"status": "succeeded", "urls": [PAGE_URL]}
+    assert captured["url"] == "https://api.tavily.com/search"
+    assert captured["body"]["api_key"] == "test-tavily-key"
+    assert captured["body"]["query"] == "SLAS media sponsorship"
+
+
+def test_postgres_contract_is_persisted_in_isolated_store(tmp_path: Path) -> None:
+    processor = _processor(tmp_path)
+    result = processor.process_bytes(b"sample-image", "test1.png")
+
+    with sqlite3.connect(processor.store.sqlite_path) as connection:
+        media_count = connection.execute("SELECT count(*) FROM docflow_media").fetchone()[0]
+        document_count = connection.execute("SELECT count(*) FROM docflow_documents").fetchone()[0]
+        job = connection.execute(
+            "SELECT extraction_status, web_research_status, supplement_json FROM docflow_jobs"
+        ).fetchone()
+        placement_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(docflow_placements)")
+        }
+
+    assert (media_count, document_count) == (1, 1)
+    assert job[0:2] == ("succeeded", "succeeded")
+    assert json.loads(job[2]) == {"media_placement_info": []}
+    assert set(DB_COLUMNS.values()).issubset(placement_columns)
+    assert result["document_id"].startswith("doc_")
+    assert result["version_id"].startswith("version_")
+
+
+def test_docflow_upload_and_download_api_accepts_new_media_id(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DOCFLOW_DATABASE_URL", str(tmp_path / "app-docflow.sqlite3"))
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3", tmp_path / "missing.env")
+    processor = _processor(tmp_path)
+    app.state.docflow = processor
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/docflow/jobs",
+        data={"target": "media", "media_id": "fresh:media.7"},
+        files={"file": ("new.png", b"sample-image", "image/png")},
+    )
+
+    assert response.status_code == 201
+    result = response.json()
+    assert result["media_created"] is True
+    assert result["media_id"] == "fresh:media.7"
+    download = client.get(result["archive_url"])
+    assert download.status_code == 200
+    assert download.content.startswith(b"\x1f\x8b")
+    records = client.get("/api/docflow/records")
+    assert records.status_code == 200
+    assert records.json()["database"].endswith("docflow.sqlite3")
+    assert records.json()["items"][0]["route_targets"] == ["media"]
+
+
+def test_docflow_async_api_exposes_progress_and_final_result(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DOCFLOW_DATABASE_URL", str(tmp_path / "app-docflow.sqlite3"))
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3", tmp_path / "missing.env")
+    app.state.docflow = _processor(tmp_path)
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/docflow/jobs/async",
+        data={"target": "media"},
+        files={"file": ("new.png", b"sample-image", "image/png")},
+    )
+
+    assert response.status_code == 202
+    job_id = response.json()["job_id"]
+    import time
+    for _ in range(100):
+        job = client.get(f"/api/docflow/jobs/{job_id}").json()
+        if job["status"] != "running":
+            break
+        time.sleep(0.01)
+    assert job["status"] == "completed"
+    assert job["progress"]["percent"] == 100
+    assert job["result"]["route"]["targets"] == ["media"]
+    assert job["result"]["media_id"]

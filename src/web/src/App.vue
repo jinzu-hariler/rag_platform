@@ -33,13 +33,23 @@ const lastProcess = ref(null)
 const versionDialog = ref(false)
 const versionRows = ref([])
 const versionDocument = ref(null)
+const docflowFile = ref(null)
+const docflowTarget = ref('auto')
+const docflowMediaId = ref('')
+const docflowRunning = ref(false)
+const docflowResult = ref(null)
+const docflowPreviewUrl = ref('')
+const docflowProgress = ref({ stage: 'idle', label: '', percent: 0 })
+const docflowRecords = ref({ items: [], total: 0, page: 1, page_size: 20, database: '' })
+const docflowRecordPage = ref(1)
 let scanPollTimer = null
 let wasScanRunning = false
 
 const navItems = [
   { key: 'dashboard', label: '总览', icon: 'Odometer', hint: '维护健康度' },
+  { key: 'docflow', label: '文枢分流', icon: 'UploadFilled', hint: '路由与媒体资料包' },
   { key: 'documents', label: '原始文档', icon: 'Document', hint: '文件与版本' },
-  { key: 'claims', label: '声明台账', icon: 'DataAnalysis', hint: '可验证事实' },
+  { key: 'claims', label: '录入记录', icon: 'DataAnalysis', hint: '文档处理记录' },
   { key: 'reviews', label: '人工审批', icon: 'Warning', hint: '待处理队列' },
 ]
 
@@ -80,6 +90,9 @@ async function loadClaims() {
   const query = new URLSearchParams(Object.entries(claimFilters).filter(([, value]) => value !== null && value !== undefined && value !== ''))
   claims.value = await api(`/api/claims?${query}`)
 }
+async function loadDocflowRecords() {
+  docflowRecords.value = await api(`/api/docflow/records?page=${docflowRecordPage.value}&page_size=20`)
+}
 async function loadReviews() {
   reviews.value = await api(`/api/reviews?status=pending&search=${encodeURIComponent(reviewSearch.value)}`)
 }
@@ -95,11 +108,71 @@ async function pollScan() {
 async function refreshAll() {
   loading.value = true
   error.value = ''
-  try { await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadReviews()]) }
+  try { await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadReviews(), loadDocflowRecords()]) }
   catch (err) { error.value = err.message }
   finally { loading.value = false }
 }
-function switchView(view) { activeView.value = view; if (view === 'reviews') loadReviews() }
+function switchView(view) {
+  activeView.value = view
+  if (view === 'reviews') loadReviews()
+  if (view === 'claims') loadDocflowRecords()
+}
+function selectDocflowFile(event) {
+  const file = event.target.files?.[0] || null
+  docflowFile.value = file
+  docflowResult.value = null
+  if (docflowPreviewUrl.value) URL.revokeObjectURL(docflowPreviewUrl.value)
+  docflowPreviewUrl.value = file && file.type.startsWith('image/') ? URL.createObjectURL(file) : ''
+}
+async function submitDocflow() {
+  if (!docflowFile.value) return ElMessage.warning('请先选择文件')
+  docflowRunning.value = true
+  docflowResult.value = null
+  docflowProgress.value = { stage: 'queued', label: '已进入处理队列', percent: 1 }
+  const form = new FormData()
+  form.append('file', docflowFile.value)
+  form.append('target', docflowTarget.value)
+  if (docflowMediaId.value.trim()) form.append('media_id', docflowMediaId.value.trim())
+  try {
+    const payload = await new Promise((resolve, reject) => {
+      const request = new XMLHttpRequest()
+      request.open('POST', '/api/docflow/jobs/async')
+      request.responseType = 'json'
+      request.upload.addEventListener('progress', (event) => {
+        const percent = event.lengthComputable ? Math.round((event.loaded / event.total) * 12) : 5
+        docflowProgress.value = { stage: 'uploading', label: '正在上传文件', percent: Math.max(2, percent) }
+      })
+      request.addEventListener('load', () => {
+        const result = request.response || {}
+        if (request.status < 200 || request.status >= 300) reject(new Error(result.detail || `请求失败（${request.status}）`))
+        else resolve(result)
+      })
+      request.addEventListener('error', () => reject(new Error('文件上传连接失败')))
+      request.addEventListener('abort', () => reject(new Error('文件上传已取消')))
+      request.send(form)
+    })
+    let job = payload
+    while (job.status === 'running') {
+      await new Promise((resolve) => window.setTimeout(resolve, 700))
+      job = await api(`/api/docflow/jobs/${encodeURIComponent(payload.job_id)}`)
+      if (job.progress) docflowProgress.value = job.progress
+    }
+    if (job.status !== 'completed') throw new Error(job.error || '文件处理失败')
+    docflowProgress.value = job.progress || { stage: 'completed', label: '处理完成', percent: 100 }
+    docflowResult.value = job.result
+    await loadDocflowRecords()
+    ElMessage.success('文件处理完成')
+  } catch (err) { ElMessage.error(err.message || '处理失败') }
+  finally { docflowRunning.value = false }
+}
+function routeLabel(target) { return ({ media: '媒体服务', knowledge_base: '知识库' })[target] || target }
+function processStatusType(status) { return ['succeeded', 'succeeded_no_fields', 'uploaded'].includes(status) ? 'success' : ['failed', 'llm_failed'].includes(status) ? 'danger' : 'warning' }
+function processStatusLabel(status) {
+  return ({ succeeded: '成功', succeeded_no_fields: '已搜索，未发现可补充字段', failed: '失败', llm_failed: 'LLM 处理失败', llm_unavailable: 'LLM 未配置', no_results: '无搜索结果', no_pages: '网页无法访问', not_applicable: '不适用', skipped_extraction_failed: '粗提取失败，已跳过', empty: '未提取到文本', uploaded: '已上传', skipped: '未配置', unavailable: 'SDK 不可用' })[status] || status || '未知'
+}
+function downloadDocflowArchive() {
+  if (docflowResult.value?.archive_url) window.location.assign(docflowResult.value.archive_url)
+}
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
@@ -239,7 +312,10 @@ onMounted(async () => {
     if (dashboard.value.scan?.running || scanProgressVisible.value) pollScan()
   }, 2000)
 })
-onUnmounted(() => { if (scanPollTimer) window.clearInterval(scanPollTimer) })
+onUnmounted(() => {
+  if (scanPollTimer) window.clearInterval(scanPollTimer)
+  if (docflowPreviewUrl.value) URL.revokeObjectURL(docflowPreviewUrl.value)
+})
 </script>
 
 <template>
@@ -254,7 +330,7 @@ onUnmounted(() => { if (scanPollTimer) window.clearInterval(scanPollTimer) })
     </aside>
 
     <main class="main-stage">
-      <header class="topbar"><div><div class="eyebrow">SCREEN / KNOWLEDGE OPS</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台{{ dashboard.scan.run_type === 'incremental_scan' ? '增量' : dashboard.scan.run_type === 'document_scan' ? '单篇' : dashboard.scan.run_type === 'batch_scan' ? '批量' : '全量' }}扫描中 {{ dashboard.scan.percent || 0 }}%</el-tag><el-tag v-else-if="dashboard.scan?.status === 'interrupted'" type="danger" size="small" effect="plain" class="scan-badge">上次扫描已中断</el-tag></p></div><div class="top-actions"><el-button circle text @click="refreshAll" title="刷新"><el-icon><Refresh /></el-icon></el-button><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></div></header>
+      <header class="topbar"><div><div class="eyebrow">{{ activeView === 'docflow' ? 'DOCFLOW / ROUTING OPS' : 'SCREEN / KNOWLEDGE OPS' }}</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台{{ dashboard.scan.run_type === 'incremental_scan' ? '增量' : dashboard.scan.run_type === 'document_scan' ? '单篇' : dashboard.scan.run_type === 'batch_scan' ? '批量' : '全量' }}扫描中 {{ dashboard.scan.percent || 0 }}%</el-tag><el-tag v-else-if="dashboard.scan?.status === 'interrupted'" type="danger" size="small" effect="plain" class="scan-badge">上次扫描已中断</el-tag></p></div><div v-if="activeView !== 'docflow'" class="top-actions"><el-button circle text @click="refreshAll" title="刷新"><el-icon><Refresh /></el-icon></el-button><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></div></header>
       <el-alert v-if="error" :title="error" type="error" show-icon closable @close="error = ''" class="page-alert" />
 
       <section v-if="activeView === 'dashboard'" class="view-content dashboard-view">
@@ -269,6 +345,61 @@ onUnmounted(() => { if (scanPollTimer) window.clearInterval(scanPollTimer) })
           <section class="content-panel status-panel"><div class="panel-heading"><div><h2>维护状态</h2><p>当前声明的可用性分布</p></div></div><div class="status-list"><div class="status-row"><span><i class="status-dot green"></i>已核验</span><strong>{{ dashboard.verified_claims || 0 }}</strong><div class="status-track"><i :style="{ width: `${dashboard.claims_total ? dashboard.verified_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div><div class="status-row"><span><i class="status-dot amber"></i>未核验</span><strong>{{ dashboard.unverified_claims || 0 }}</strong><div class="status-track"><i class="amber-fill" :style="{ width: `${dashboard.claims_total ? dashboard.unverified_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div><div class="status-row"><span><i class="status-dot red"></i>存在争议</span><strong>{{ dashboard.contested_claims || 0 }}</strong><div class="status-track"><i class="red-fill" :style="{ width: `${dashboard.claims_total ? dashboard.contested_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div></div><div class="status-note"><el-icon><InfoFilled /></el-icon><span>待审批内容不会静默进入最终结论，可在“人工审批”中逐条处理。</span></div></section>
         </div>
         <section class="content-panel activity-panel"><div class="panel-heading"><div><h2>本次扫描</h2><p>文件系统与维护台账的最新同步结果</p></div><el-tag :type="dashboard.scan?.running ? 'warning' : dashboard.scan?.status === 'failed' ? 'danger' : 'success'" effect="plain">{{ dashboard.scan?.running ? '进行中' : dashboard.scan?.status === 'completed' ? '已完成' : dashboard.scan?.status === 'interrupted' ? '已中断' : '已连接' }}</el-tag></div><div v-if="dashboard.scan?.total" class="scan-progress"><div class="scan-progress-meta"><span>{{ dashboard.scan.run_type === 'incremental_scan' ? '增量维护进度' : dashboard.scan.run_type === 'document_scan' ? '单篇维护进度' : dashboard.scan.run_type === 'batch_scan' ? '批量维护进度' : '全量维护进度' }}</span><b>{{ dashboard.scan.completed || 0 }} / {{ dashboard.scan.total }} 篇</b></div><el-progress :percentage="dashboard.scan.percent || 0" :status="dashboard.scan.status === 'failed' ? 'exception' : dashboard.scan.running ? undefined : 'success'" /><small>成功 {{ dashboard.scan.succeeded || 0 }} · 失败 {{ dashboard.scan.failed || 0 }}<span v-if="dashboard.scan.error"> · {{ dashboard.scan.error }}</span></small></div><div class="scan-grid"><div><span>新增</span><strong>{{ dashboard.reconcile?.added || 0 }}</strong></div><div><span>修改</span><strong>{{ dashboard.reconcile?.modified || 0 }}</strong></div><div><span>未变化</span><strong>{{ dashboard.reconcile?.unchanged || 0 }}</strong></div><div><span>缺失</span><strong>{{ dashboard.reconcile?.missing || 0 }}</strong></div></div></section>
+      </section>
+
+      <section v-else-if="activeView === 'docflow'" class="view-content docflow-view">
+        <section class="docflow-upload">
+          <div class="docflow-upload-head"><div><h2>导入文件</h2><p>查看路由、粗提取字段、联网补充证据和媒体交付包</p></div><el-tag effect="plain" type="info">最大 20 MB</el-tag></div>
+          <div class="docflow-controls">
+            <label class="docflow-file-picker"><el-icon><UploadFilled /></el-icon><span>{{ docflowFile?.name || '选择文件' }}</span><input type="file" accept=".png,.jpg,.jpeg,.webp,.bmp,.pdf,.docx,.xlsx,.pptx,.txt,.md,.html" @change="selectDocflowFile"></label>
+            <el-select v-model="docflowTarget" aria-label="上传入口" class="docflow-target"><el-option label="自动识别" value="auto" /><el-option label="媒体资料" value="media" /><el-option label="知识库资料" value="knowledge_base" /><el-option label="媒体 + 知识库" value="both" /></el-select>
+            <el-input v-model="docflowMediaId" aria-label="媒体 ID" placeholder="媒体 ID（可选）" class="docflow-media-id" />
+            <el-button type="primary" :loading="docflowRunning" :disabled="!docflowFile" @click="submitDocflow"><el-icon><Finished /></el-icon>处理文件</el-button>
+          </div>
+          <div v-if="docflowRunning" class="docflow-live-progress" aria-live="polite">
+            <div class="docflow-live-progress-head"><strong>{{ docflowProgress.label || '正在处理文件' }}</strong><span>{{ docflowProgress.percent || 0 }}%</span></div>
+            <el-progress :percentage="docflowProgress.percent || 0" :show-text="false" />
+            <div class="docflow-stage-list"><span :class="{ active: docflowProgress.percent >= 5 }">导入</span><span :class="{ active: docflowProgress.percent >= 20 }">提取</span><span :class="{ active: docflowProgress.percent >= 35 }">路由</span><span :class="{ active: docflowProgress.percent >= 48 }">写入 TOS</span><span :class="{ active: docflowProgress.percent >= 62 }">联网搜索</span><span :class="{ active: docflowProgress.percent >= 88 }">生成交付包</span></div>
+          </div>
+          <div v-if="docflowPreviewUrl" class="docflow-input-preview"><img :src="docflowPreviewUrl" :alt="docflowFile?.name || '上传文件预览'"><span>{{ docflowFile?.name }}</span></div>
+        </section>
+
+        <template v-if="docflowResult">
+          <section class="docflow-result-head">
+            <div><div class="docflow-kicker">处理结果</div><h2>{{ docflowResult.filename }}</h2><p>文档 ID <code>{{ docflowResult.document_id }}</code><span v-if="docflowResult.version_id"> · 版本 ID <code>{{ docflowResult.version_id }}</code></span></p></div>
+            <el-button v-if="docflowResult.archive_url" type="primary" @click="downloadDocflowArchive"><el-icon><Download /></el-icon>下载媒体包</el-button>
+          </section>
+          <section class="docflow-summary">
+            <div class="docflow-summary-row"><span>路由目标</span><div><el-tag v-for="target in docflowResult.route.targets" :key="target" effect="plain" type="success">{{ routeLabel(target) }}</el-tag><el-tag v-if="!docflowResult.route.targets.length" effect="plain" type="warning">待确认</el-tag></div></div>
+            <div class="docflow-summary-row"><span>路由依据</span><p>{{ docflowResult.route.reason.join('；') }}</p></div>
+            <div class="docflow-summary-row"><span>粗提取</span><div class="docflow-summary-detail"><el-tag :type="processStatusType(docflowResult.processing.extraction.status)" effect="plain">{{ processStatusLabel(docflowResult.processing.extraction.status) }}</el-tag><p v-if="docflowResult.processing.extraction.error">{{ docflowResult.processing.extraction.error }}</p></div></div>
+            <div class="docflow-summary-row"><span>联网补充</span><div class="docflow-summary-detail"><el-tag :type="processStatusType(docflowResult.processing.web_research.status)" effect="plain">{{ processStatusLabel(docflowResult.processing.web_research.status) }}</el-tag><p v-if="docflowResult.processing.web_research.query">{{ docflowResult.processing.web_research.query }} · LLM {{ docflowResult.processing.web_research.llm_used ? '已调用' : '未调用' }}</p><p v-if="docflowResult.processing.web_research.reason">{{ docflowResult.processing.web_research.reason }}</p></div></div>
+            <div class="docflow-summary-row"><span>TOS 原件</span><div class="docflow-summary-detail"><el-tag :type="processStatusType(docflowResult.processing.tos_upload.status)" effect="plain">{{ processStatusLabel(docflowResult.processing.tos_upload.status) }}</el-tag><a v-if="docflowResult.processing.tos_upload.uri" :href="docflowResult.processing.tos_upload.uri">{{ docflowResult.processing.tos_upload.uri }}</a><p v-else>{{ docflowResult.processing.tos_upload.reason }}</p></div></div>
+            <div v-if="docflowResult.media_id" class="docflow-summary-row"><span>媒体记录</span><div><code>{{ docflowResult.media_id }}</code><p>{{ docflowResult.media_name || '媒体名称尚未识别' }} · {{ docflowResult.media_created ? '已新建' : '已匹配' }}</p></div></div>
+            <div v-if="docflowResult.placement_record_ids?.length" class="docflow-summary-row"><span>点位记录 ID</span><div class="docflow-id-list"><code v-for="id in docflowResult.placement_record_ids" :key="id">{{ id }}</code></div></div>
+          </section>
+          <section class="docflow-section">
+            <div class="docflow-section-heading"><div><h3>粗提取字段</h3><p>只显示原件支持且通过引句核对的字段</p></div></div>
+            <el-table :data="docflowResult.extracted_fields" empty-text="没有可核验的非空字段">
+              <el-table-column prop="field" label="字段" width="180" />
+              <el-table-column prop="value" label="内容" min-width="220" />
+              <el-table-column prop="evidence" label="原件证据" min-width="300" />
+            </el-table>
+          </section>
+          <section class="docflow-section">
+            <div class="docflow-section-heading"><div><h3>联网补充字段</h3><p>仅显示存在真实页面证据的非空字段</p></div></div>
+            <el-table :data="docflowResult.web_supplement_fields" empty-text="没有找到可核验的公开补充字段">
+              <el-table-column prop="field" label="字段" width="180" />
+              <el-table-column prop="value" label="内容" min-width="220" />
+              <el-table-column label="来源网页" min-width="250"><template #default="{ row }"><a :href="row.source_url" target="_blank" rel="noreferrer">{{ row.source_title || row.source_url }}</a></template></el-table-column>
+              <el-table-column prop="evidence" label="页面证据" min-width="280" />
+            </el-table>
+          </section>
+          <section v-if="docflowResult.media_id" class="docflow-section">
+            <div class="docflow-section-heading"><div><h3>媒体服务补充 JSON</h3><p>字段按媒体点位说明表返回；前端只显示有内容的字段</p></div><span v-if="docflowResult.archive_path" class="muted">{{ docflowResult.archive_path }}</span></div>
+            <pre class="docflow-json">{{ JSON.stringify(docflowResult.supplement_json, null, 2) }}</pre>
+          </section>
+        </template>
       </section>
 
       <section v-else-if="activeView === 'documents'" class="view-content">
@@ -297,9 +428,23 @@ onUnmounted(() => { if (scanPollTimer) window.clearInterval(scanPollTimer) })
       </section>
 
       <section v-else-if="activeView === 'claims'" class="view-content">
-        <el-alert class="claim-help" title="声明由维护 Agent 自动抽取" type="info" show-icon :closable="false">高置信度声明会直接进入可用状态；低置信度声明会自动进入人工审批队列。</el-alert>
-        <div class="toolbar"><div class="filter-group"><el-input v-model="claimDraft.search" clearable placeholder="搜索主体、关系、结论或原文"><template #prefix><el-icon><Search /></el-icon></template></el-input><el-select v-model="claimDraft.lifecycle_status" clearable placeholder="生命周期"><el-option label="当前有效" value="active" /><el-option label="历史" value="historical" /><el-option label="已替代" value="superseded" /><el-option label="已撤回" value="retracted" /></el-select><el-button type="primary" @click="applyClaimFilters"><el-icon><Search /></el-icon>搜索</el-button></div><el-button text @click="loadClaims"><el-icon><Refresh /></el-icon>刷新台账</el-button></div>
-        <div class="table-panel"><el-table :data="claims.items" row-key="claim_id" empty-text="还没有抽取声明"><el-table-column label="声明" min-width="430"><template #default="{ row }"><div class="claim-cell"><b>{{ row.subject }} · {{ row.predicate }} · {{ row.object }}</b><p>“{{ row.quote }}”</p></div></template></el-table-column><el-table-column label="适用范围" width="170"><template #default="{ row }"><span>{{ row.market || '未限定' }}</span><small class="block-muted">{{ row.platform || '平台未限定' }}</small></template></el-table-column><el-table-column label="有效期" width="160"><template #default="{ row }"><span>{{ row.valid_from || '—' }}</span><small class="block-muted">至 {{ row.valid_to || '长期' }}</small></template></el-table-column><el-table-column label="置信度" width="110"><template #default="{ row }"><el-tag :type="row.extraction_confidence >= 0.65 ? 'success' : 'warning'" size="small">{{ Math.round((row.extraction_confidence || 0) * 100) }}%</el-tag></template></el-table-column><el-table-column label="生命周期" width="110"><template #default="{ row }"><el-tag :type="statusType(row.lifecycle_status)" size="small" effect="plain">{{ displayStatus(row.lifecycle_status) }}</el-tag></template></el-table-column><el-table-column label="来源文章" min-width="220"><template #default="{ row }"><span>{{ row.document_title }}</span></template></el-table-column></el-table><div class="table-footer"><span>共 {{ claims.total }} 条</span><el-pagination v-model:current-page="claimFilters.page" :page-size="claimFilters.page_size" :total="claims.total" layout="prev, pager, next" @current-change="loadClaims" /></div></div>
+        <div class="toolbar"><div><h2 class="records-title">录入记录</h2><p class="records-subtitle">查看文件进入知识库服务或媒体服务的处理结果 · 数据库 {{ docflowRecords.database || '读取中' }}</p></div><el-button text @click="loadDocflowRecords"><el-icon><Refresh /></el-icon>刷新记录</el-button></div>
+        <div class="table-panel">
+          <el-table :data="docflowRecords.items" row-key="job_id" empty-text="还没有录入处理记录">
+            <el-table-column type="expand"><template #default="{ row }"><div class="docflow-record-details">
+              <section><h3>粗提取字段</h3><div v-for="item in row.extraction_fields" :key="`${item.field}-${item.value}`" class="docflow-record-fact"><b>{{ item.field }}</b><span>{{ item.value }}</span><small>{{ item.evidence }}</small></div><p v-if="!row.extraction_fields?.length" class="muted">没有非空粗提取字段</p></section>
+              <section><h3>联网补充字段</h3><div v-for="item in row.web_supplement_fields" :key="`${item.field}-${item.value}-${item.source_url}`" class="docflow-record-fact"><b>{{ item.field }}</b><span>{{ item.value }}</span><a :href="item.source_url" target="_blank" rel="noreferrer">{{ item.source_title || item.source_url }}</a><small>{{ item.evidence }}</small></div><p v-if="!row.web_supplement_fields?.length" class="muted">没有可核验的公开字段</p></section>
+              <section v-if="row.media_id"><h3>媒体服务 JSON</h3><pre class="docflow-json">{{ JSON.stringify(row.supplement_json, null, 2) }}</pre></section>
+              <section><h3>服务目标与标识</h3><p>{{ row.route_targets.map(routeLabel).join(' + ') || '待确认' }}</p><p>文档 {{ row.document_id }} · 版本 {{ row.version_id }}</p><a v-if="row.tos_uri" :href="row.tos_uri">TOS 原件</a></section>
+            </div></template></el-table-column>
+            <el-table-column label="文件" min-width="280"><template #default="{ row }"><div class="doc-cell"><div class="file-icon"><el-icon><Document /></el-icon></div><div><b>{{ row.filename }}</b><small>{{ row.document_id }} · {{ row.created_at }}</small></div></div></template></el-table-column>
+            <el-table-column label="服务类型" width="180"><template #default="{ row }"><div class="tag-stack"><el-tag v-for="target in row.route_targets" :key="target" effect="plain" :type="target === 'media' ? 'success' : 'info'">{{ routeLabel(target) }}</el-tag></div></template></el-table-column>
+            <el-table-column label="处理状态" min-width="220"><template #default="{ row }"><div class="tag-stack"><el-tag :type="processStatusType(row.extraction_status)" size="small" effect="plain">粗提取 {{ processStatusLabel(row.extraction_status) }}</el-tag><el-tag :type="processStatusType(row.web_research_status)" size="small" effect="plain">联网 {{ processStatusLabel(row.web_research_status) }}</el-tag><el-tag :type="processStatusType(row.tos_upload_status)" size="small" effect="plain">TOS {{ processStatusLabel(row.tos_upload_status) }}</el-tag></div></template></el-table-column>
+            <el-table-column label="媒体" min-width="190"><template #default="{ row }"><span v-if="row.media_id">{{ row.media_name || '未命名媒体' }}</span><span v-if="row.media_id" class="block-muted">{{ row.media_id }}</span><span v-else class="muted">{{ row.route_targets.includes('knowledge_base') ? '知识库记录' : '未建立媒体记录' }}</span></template></el-table-column>
+            <el-table-column label="结果" width="120"><template #default="{ row }"><el-button v-if="row.archive_url" text type="primary" tag="a" :href="row.archive_url">下载媒体包</el-button><span v-else class="muted">无媒体包</span></template></el-table-column>
+          </el-table>
+          <div class="table-footer"><span>共 {{ docflowRecords.total }} 条</span><el-pagination v-model:current-page="docflowRecordPage" :page-size="docflowRecords.page_size" :total="docflowRecords.total" layout="prev, pager, next" @current-change="loadDocflowRecords" /></div>
+        </div>
       </section>
 
       <section v-else class="view-content"><div class="toolbar"><div class="filter-group"><el-input v-model="reviewSearch" clearable placeholder="搜索冲突、文档或原文"><template #prefix><el-icon><Search /></el-icon></template></el-input><el-button type="primary" plain @click="loadReviews"><el-icon><Search /></el-icon>搜索</el-button></div><div class="queue-summary"><span>待处理</span><strong>{{ reviews.total }}</strong></div></div><div class="review-layout"><div class="review-list"><div v-for="item in reviews.items" :key="item.task_id" class="review-item" @click="openReview(item)"><div class="review-item-top"><el-tag type="danger" size="small">{{ item.proposed_relation === 'contradicts' ? '冲突' : item.proposed_relation === 'duplicate' ? '重复' : '低置信度' }}</el-tag><span>{{ item.created_at }}</span></div><h3>{{ item.new_document_title || '未命名文章' }}</h3><div class="evidence-pair"><div><small>新声明</small><p>{{ item.new_quote }}</p></div><div v-if="item.old_quote"><small>已有声明</small><p>{{ item.old_quote }}</p></div></div><div class="review-item-foot"><span>{{ item.new_document_title || '来源文章' }}</span><el-button text type="primary">查看原文并处理 <el-icon><ArrowRight /></el-icon></el-button></div></div><el-empty v-if="!reviews.items.length" description="当前没有待人工审批任务" /></div><aside class="review-aside"><div class="aside-kicker">人工审批工作台</div><h2>先看原文，再选标签</h2><p>系统只把低置信度、冲突和重复候选交给人工。选择结果会保存到文章标签，待删除文章会在下一轮扫描时软删除。</p><div class="aside-rule"></div><div class="aside-stat"><strong>{{ reviews.total }}</strong><span>待处理任务</span></div><el-button type="primary" plain @click="loadReviews">刷新队列</el-button></aside></div></section>
