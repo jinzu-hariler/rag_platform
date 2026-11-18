@@ -1,0 +1,64 @@
+services:
+  screen-demo:
+    image: rag-agent-screen:v1.0
+    build:
+      context: ../../rag_agent-v1.0
+    container_name: rag-agent-screen-demo
+    network_mode: host
+    env_file:
+      - ../.env
+    environment:
+      SCREEN_PORT: "9663"
+      RAG_SOURCE_ROOT: /home/kali/app/original_knowledge
+      DOCFLOW_OUTPUT_DIR: /home/kali/app/rag_agent/output
+    volumes:
+      - /home/kali/app/original_knowledge:/home/kali/app/original_knowledge
+      - /home/kali/app/rag_agent/output:/home/kali/app/rag_agent/output
+    user: "1000:1000"
+    init: true
+    restart: unless-stopped
+    command: ["--port", "9663"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/api/health' % os.environ['SCREEN_PORT'], timeout=3)"
+      interval: 15s
+      timeout: 5s
+      start_period: 45s
+      retries: 5
+
+  screen-test:
+    image: rag-agent-screen:dev
+    build:
+      context: ../../rag_agent-test
+    container_name: rag-agent-screen-test
+    network_mode: host
+    env_file:
+      - ../.env
+    environment:
+      SCREEN_PORT: "8663"
+      RAG_SOURCE_ROOT: /home/kali/app/rag_agent-test-data/knowledge
+      RAG_DATABASE_URL: /home/kali/app/rag_agent-test-data/screen.sqlite3
+      DOCFLOW_DATABASE_URL: /home/kali/app/rag_agent-test-data/docflow.sqlite3
+      DOCFLOW_OUTPUT_DIR: /home/kali/app/rag_agent-test-data/output
+      TOS_PREFIX: docflow-dev
+    volumes:
+      - /home/kali/app/rag_agent-test-data:/home/kali/app/rag_agent-test-data
+      - /home/kali/app/rag_agent-test/src:/app/src
+      - /home/kali/app/rag_agent-test/resources:/app/resources:ro
+    user: "1000:1000"
+    init: true
+    restart: unless-stopped
+    command: ["--port", "8663", "--reload", "--reload-dir", "/app/src"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/api/health' % os.environ['SCREEN_PORT'], timeout=3)"
+      interval: 15s
+      timeout: 5s
+      start_period: 45s
+      retries: 5
