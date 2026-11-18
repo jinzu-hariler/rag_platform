@@ -6,7 +6,7 @@ services:
     container_name: rag-agent-screen-demo
     network_mode: host
     env_file:
-      - ../.env
+      - /home/kali/app/rag_agent/.env
     environment:
       SCREEN_PORT: "9663"
       RAG_SOURCE_ROOT: /home/kali/app/original_knowledge
@@ -36,7 +36,7 @@ services:
     container_name: rag-agent-screen-test
     network_mode: host
     env_file:
-      - ../.env
+      - /home/kali/app/rag_agent/.env
     environment:
       SCREEN_PORT: "8663"
       RAG_SOURCE_ROOT: /home/kali/app/rag_agent-test-data/knowledge
