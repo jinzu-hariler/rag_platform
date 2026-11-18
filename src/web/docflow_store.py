@@ -83,8 +83,11 @@ def _default_database_url() -> tuple[str, str] | None:
         return target, admin or target
     if not admin.startswith(("postgresql://", "postgres://")):
         return None
+    database_name = os.environ.get("DOCFLOW_DATABASE_NAME", "docflow").strip()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", database_name):
+        raise DocFlowStoreError("DOCFLOW_DATABASE_NAME 只能包含字母、数字、下划线和连字符")
     parsed = urlsplit(admin)
-    target = urlunsplit((parsed.scheme, parsed.netloc, "/docflow", parsed.query, parsed.fragment))
+    target = urlunsplit((parsed.scheme, parsed.netloc, f"/{database_name}", parsed.query, parsed.fragment))
     return target, admin
 
 

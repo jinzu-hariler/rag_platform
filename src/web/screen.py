@@ -242,7 +242,12 @@ class ScreenContext:
     def __init__(self, root: str | Path, db: str | Path | None, env_file: str | Path) -> None:
         load_env_file(env_file)
         root_value = Path(root).expanduser() if root else Path(os.environ.get("RAG_SOURCE_ROOT", DEFAULT_ROOT))
-        db_value = db or os.environ.get("RAG_DATABASE_URL") or root_value / ".rag-agent-catalog.sqlite3"
+        db_value = (
+            db
+            or os.environ.get("SCREEN_CATALOG_DB")
+            or os.environ.get("RAG_DATABASE_URL")
+            or root_value / ".rag-agent-catalog.sqlite3"
+        )
         self.root = root_value
         self.db = db_value
         self.env_file = env_file

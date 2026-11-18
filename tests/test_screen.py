@@ -6,7 +6,7 @@ import time
 from fastapi.testclient import TestClient
 
 import web.screen as screen_module
-from web.screen import create_app
+from web.screen import ScreenContext, create_app
 
 
 def test_screen_exposes_document_crud_and_dashboard(tmp_path: Path) -> None:
@@ -163,6 +163,17 @@ def test_health_does_not_expose_database_credentials(tmp_path: Path) -> None:
     assert payload["database"] == "sqlite"
     assert "secret-password" not in str(payload)
     assert "secret-redis-password" not in str(payload)
+
+
+def test_screen_catalog_can_use_separate_development_database(tmp_path: Path, monkeypatch) -> None:
+    catalog_path = tmp_path / "dev-catalog.sqlite3"
+    monkeypatch.setenv("SCREEN_CATALOG_DB", str(catalog_path))
+    monkeypatch.setenv("RAG_DATABASE_URL", "postgresql://user:password@db.example:5432/postgres")
+
+    context = ScreenContext(tmp_path / "knowledge", None, None)
+
+    assert context.catalog.database.dialect == "sqlite"
+    assert context.catalog.database.location == catalog_path.resolve()
 
 
 def test_counting_full_scan_candidates_does_not_relabel_documents(tmp_path: Path) -> None:

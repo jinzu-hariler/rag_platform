@@ -167,3 +167,34 @@ screen-service --port 9663
 ```bash
 docflow
 ```
+
+## Screen 演示与开发服务
+
+9663 固定运行带版本标签的 Docker 镜像，不挂载项目源码；8663 从当前 `rag_agent` 工作目录挂载 `src/` 并启用热重载。开发端使用测试用 Screen SQLite、PostgreSQL `docflow_dev` 数据库、独立输出目录和 `docflow-dev` TOS 前缀。
+
+启动开发服务：
+
+```bash
+./script/start-screen-dev.sh
+```
+
+Python 源码通过挂载目录自动重载；只有 Dockerfile 或项目依赖变化时才需重建开发镜像：
+
+```bash
+docker compose -f deploy/screen-compose.yaml -p rag-agent-screen build screen-test
+```
+
+在开发分支完成验收并合并到 `main` 后，从 `main` 发布新镜像。脚本会检查分支和已提交源码、构建版本标签、替换 9663 容器、等待健康检查通过，再创建对应 Git tag：
+
+```bash
+./script/deploy-screen-release.sh v2.0
+git switch -c dev/v3
+```
+
+部署脚本会把当前演示镜像记录在本机 `.env`，后续 Compose 重启仍使用该版本。已发布镜像可用于回滚；例如恢复 v1.0：
+
+```bash
+SCREEN_DEMO_IMAGE=rag-agent-screen:v1.0 docker compose --env-file .env \
+  -f deploy/screen-compose.yaml -p rag-agent-screen \
+  up -d --no-build --force-recreate screen-demo
+```

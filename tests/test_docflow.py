@@ -19,7 +19,7 @@ from web.docflow import (
     _currency_evidence_matches,
     _page_matches_media,
 )
-from web.docflow_store import DB_COLUMNS, PLACEMENT_FIELDS, DocFlowStore
+from web.docflow_store import DB_COLUMNS, PLACEMENT_FIELDS, DocFlowStore, DocFlowStoreError, _default_database_url
 from web.screen import create_app
 
 
@@ -1064,6 +1064,31 @@ def test_tavily_search_uses_configured_api_key(monkeypatch, tmp_path: Path) -> N
     assert captured["url"] == "https://api.tavily.com/search"
     assert captured["body"]["api_key"] == "test-tavily-key"
     assert captured["body"]["query"] == "SLAS media sponsorship"
+
+
+def test_docflow_database_name_uses_admin_postgres_without_sharing_release_db(monkeypatch) -> None:
+    admin_url = "postgresql://user:password@db.example:5432/postgres?sslmode=require"
+    monkeypatch.setenv("RAG_DATABASE_URL", admin_url)
+    monkeypatch.setenv("DOCFLOW_DATABASE_NAME", "docflow_dev")
+    monkeypatch.delenv("DOCFLOW_DATABASE_URL", raising=False)
+
+    assert _default_database_url() == (
+        "postgresql://user:password@db.example:5432/docflow_dev?sslmode=require",
+        admin_url,
+    )
+
+
+def test_docflow_database_name_rejects_invalid_identifier(monkeypatch) -> None:
+    monkeypatch.setenv("RAG_DATABASE_URL", "postgresql://user:password@db.example:5432/postgres")
+    monkeypatch.setenv("DOCFLOW_DATABASE_NAME", "docflow/dev")
+    monkeypatch.delenv("DOCFLOW_DATABASE_URL", raising=False)
+
+    try:
+        _default_database_url()
+    except DocFlowStoreError as exc:
+        assert "DOCFLOW_DATABASE_NAME" in str(exc)
+    else:
+        raise AssertionError("invalid database names must be rejected")
 
 
 def test_postgres_contract_is_persisted_in_isolated_store(tmp_path: Path) -> None:
