@@ -3,6 +3,7 @@ services:
     image: rag-agent-screen:v1.0
     build:
       context: ../../rag_agent-v1.0
+      network: host
     container_name: rag-agent-screen-demo
     network_mode: host
     env_file:
@@ -33,6 +34,7 @@ services:
     image: rag-agent-screen:dev
     build:
       context: ../../rag_agent-test
+      network: host
     container_name: rag-agent-screen-test
     network_mode: host
     env_file:
