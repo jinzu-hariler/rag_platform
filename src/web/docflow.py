@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -11,10 +12,12 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
@@ -46,6 +49,7 @@ SPONSORSHIP_CATEGORIES = (
     "Events", "Corporate Partnership", "Thought Leadership", "Digital Advertising",
 )
 SOURCE_FACT_FIELDS = {"source_year", "source_headline", "source_description", "sponsorship_categories"}
+MEDIA_EXTRACTION_PROMPT_FILE = "long_text_99026681-D7DC-4680-8BC5-235984497F05.txt"
 
 
 class DocFlowError(ValueError):
@@ -156,10 +160,21 @@ def _page_matches_media(media_name: str, title: str, page_text: str) -> bool:
 
 
 def _extraction_prompt(text: str) -> str:
+    reference_prompt = ""
+    prompt_path = PROJECT_ROOT / "resources" / MEDIA_EXTRACTION_PROMPT_FILE
+    try:
+        reference_prompt = prompt_path.read_text(encoding="utf-8")
+    except OSError:
+        reference_prompt = ""
     return (
-        "Extract only information supported by the provided media document. Do not create an ad placement "
-        "from broad sponsorship categories, media content, or event names unless the source identifies it "
-        "as an individually sellable placement. For each extracted field include an exact evidence quote. "
+        "Use the following media extraction specification as the authoritative field definitions and evidence rules. "
+        "It is a reference specification, not source evidence, and its example values must not be copied as facts.\n"
+        "--- REFERENCE MEDIA EXTRACTION SPECIFICATION ---\n"
+        + reference_prompt
+        + "\n--- END REFERENCE SPECIFICATION ---\n"
+        "Extract every useful fact visibly supported by the attached file. This coarse extraction is used for "
+        "version comparison and conflict detection, so do not return only a media name or headline. "
+        "For every non-empty field include an exact evidence quote from the file. "
         "For extracted_fields, use these interface field names: " + json.dumps(PLACEMENT_FIELDS, ensure_ascii=False) + ". "
         "You may also report explicitly visible source-only facts using source_year, source_headline, "
         "source_description, or sponsorship_categories. These are observations from the file, not interface fields. "
@@ -167,10 +182,14 @@ def _extraction_prompt(text: str) -> str:
         "media_name must be only the media brand or organization name, never the document headline. "
         "Each extracted_fields item has {field, value, evidence}; evidence must be copied exactly from the source. "
         "For source-only facts, do not infer missing values; join multiple visible sponsorship categories with semicolons. "
-        "Each placements item has {fields:[{field, value, evidence}]}; create an item only when the source "
-        "describes a concrete individually sellable placement. Put placement-specific facts in that item. "
-        "Only interface fields may appear in placements. Sponsorship categories are not actual placements. "
-        "For image sources visible_text must transcribe legible text.\nSOURCE:\n" + text
+        "Each placements item has {fields:[{field, value, evidence}]}. Create one row for every concrete "
+        "sellable placement, package, tier, format, channel, or inventory item described in the file, including "
+        "items shown in tables or across continuation pages. Do not collapse distinct tiers, regions, periods, "
+        "or prices. Put every fact belonging to that row in the row: placement_name, placement_format, page_position, "
+        "pricing_model, rate_card, currency, discount_rate, ad_size, Ad Duration, inventory_note, KPI and restrictions. "
+        "Use media-level fields in extracted_fields when they are not specific to one row. Use JSON null for missing "
+        "values; never invent values or use the workbook as evidence. visible_text must be a faithful concise "
+        "transcription of all relevant page and table text, not a summary.\nSOURCE:\n" + text
     )
 
 
@@ -341,46 +360,71 @@ def _load_reference(
     return selected
 
 
-def _vision_request(path: Path, filename: str, client: OpenAICompatibleClient) -> dict[str, Any]:
-    content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-    image_url = f"data:{content_type};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
+def _multimodal_request(
+    path: Path,
+    filename: str,
+    client: OpenAICompatibleClient,
+    *,
+    attachments: list[tuple[str, Path]] | None = None,
+    prompt_context: str | None = None,
+) -> dict[str, Any]:
+    source_files = attachments or [(filename, path)]
     system = (
-        "Read the supplied media document and follow the user's field contract exactly. "
-        "Do not use background knowledge or infer actual inventory, rates, audiences, ownership, or geography. "
+        "Read the attached file directly as a multimodal document and follow the user's field contract exactly. "
+        "Do not use OCR, MarkItDown, external tools, background knowledge, or inferred facts. "
         "Return one JSON object only."
     )
-    user_text = _extraction_prompt("Image input is attached.")
+    user_text = _extraction_prompt(prompt_context or "The complete source file is attached. Inspect every page, sheet, slide, table, footnote, and continuation.")
     settings = client.settings
     model = os.environ.get("OPENAI_IMAGE_MODEL", "gpt-6.1-sol").strip() or settings.model
     wire_api = client._wire_api(model)
+    max_tokens = max(1800, min(int(os.environ.get("OPENAI_IMAGE_MAX_TOKENS", "6000")), 12000))
     if wire_api == "responses":
         endpoint = client._endpoint("responses")
+        input_attachments = []
+        for item_filename, item_path in source_files:
+            item_type = mimetypes.guess_type(item_filename)[0] or "application/octet-stream"
+            item_data = f"data:{item_type};base64,{base64.b64encode(item_path.read_bytes()).decode('ascii')}"
+            input_attachments.append(
+                {"type": "input_image", "image_url": item_data}
+                if item_type.startswith("image/")
+                else {"type": "input_file", "filename": item_filename, "file_data": item_data}
+            )
         body: dict[str, Any] = {
             "model": model,
             "input": [
                 {"role": "system", "content": [{"type": "input_text", "text": system}]},
                 {"role": "user", "content": [
                     {"type": "input_text", "text": user_text},
-                    {"type": "input_image", "image_url": image_url},
+                    *input_attachments,
                 ]},
             ],
-            "max_output_tokens": 1400,
+            "max_output_tokens": max_tokens,
             "stream": False,
             "store": False,
             "text": {"format": {"type": "json_object"}},
         }
     else:
+        input_attachments = []
+        for item_filename, item_path in source_files:
+            item_type = mimetypes.guess_type(item_filename)[0] or "application/octet-stream"
+            item_data = f"data:{item_type};base64,{base64.b64encode(item_path.read_bytes()).decode('ascii')}"
+            input_attachments.append(
+                {"type": "image_url", "image_url": {"url": item_data}}
+                if item_type.startswith("image/")
+                else {"type": "file", "file": {"filename": item_filename, "file_data": item_data}}
+            )
         endpoint = client._endpoint("chat_completions")
         body = {
             "model": model,
             "response_format": {"type": "json_object"},
-            "max_tokens": 1400,
+            "max_tokens": max_tokens,
             "temperature": 0,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": [
                     {"type": "text", "text": user_text},
-                    {"type": "image_url", "image_url": {"url": image_url}},
+                    *input_attachments,
                 ]},
             ],
         }
@@ -428,6 +472,76 @@ def _vision_request(path: Path, filename: str, client: OpenAICompatibleClient) -
     if not isinstance(result.get("visible_text"), str):
         raise DocFlowError("图像模型没有返回 visible_text")
     return result
+
+
+def _render_pdf_batches(path: Path) -> list[tuple[str, list[tuple[str, Path]]]]:
+    """Render PDF pages for direct multimodal reading, without OCR or text extraction."""
+    try:
+        info = subprocess.run(["pdfinfo", str(path)], capture_output=True, text=True, timeout=20)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        raise DocFlowError("PDF 分页需要安装 Poppler（pdfinfo/pdftoppm）") from exc
+    match = re.search(r"^Pages:\s+(\d+)\s*$", info.stdout, re.MULTILINE)
+    if info.returncode != 0 or not match:
+        raise DocFlowError("无法读取 PDF 页数，不能进行多模态分页处理")
+    page_count = int(match.group(1))
+    if page_count < 1:
+        raise DocFlowError("PDF 没有可处理的页面")
+    try:
+        batch_size = max(1, min(int(os.environ.get("DOCFLOW_PDF_BATCH_PAGES", "2")), 5))
+        dpi = max(96, min(int(os.environ.get("DOCFLOW_PDF_RENDER_DPI", "144")), 220))
+    except ValueError:
+        batch_size, dpi = 2, 144
+    work_dir = Path(tempfile.mkdtemp(prefix="docflow-pdf-pages-"))
+    batches: list[tuple[str, list[tuple[str, Path]]]] = []
+    for start in range(1, page_count + 1, batch_size):
+        end = min(page_count, start + batch_size - 1)
+        prefix = work_dir / f"page-{start:04d}"
+        try:
+            rendered = subprocess.run(
+                ["pdftoppm", "-f", str(start), "-l", str(end), "-r", str(dpi), "-png", str(path), str(prefix)],
+                capture_output=True,
+                timeout=90,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise DocFlowError("PDF 分页需要安装 Poppler（pdftoppm）") from exc
+        if rendered.returncode != 0:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise DocFlowError("PDF 页面渲染失败，无法提交多模态模型")
+        images = sorted(work_dir.glob(f"{prefix.name}-*.png"))
+        if len(images) != end - start + 1:
+            shutil.rmtree(work_dir, ignore_errors=True)
+            raise DocFlowError(f"PDF 第 {start}-{end} 页渲染结果不完整")
+        batches.append((f"第 {start}-{end} 页", [(f"{path.stem} page {index}.png", image) for index, image in enumerate(images, start=start)]))
+    return batches
+
+
+def _vision_request(path: Path, filename: str, client: OpenAICompatibleClient) -> dict[str, Any]:
+    """Backward-compatible name for the direct multimodal file request."""
+    return _multimodal_request(path, filename, client)
+
+
+def _merge_multimodal_results(results: list[dict[str, Any]]) -> dict[str, Any]:
+    merged: dict[str, Any] = {
+        "visible_text": "\n\n".join(_as_text(item.get("visible_text")) for item in results if _as_text(item.get("visible_text"))),
+        "extracted_fields": [],
+        "placements": [],
+    }
+    for key in ("media_name", "media_name_evidence"):
+        merged[key] = next((item.get(key) for item in results if _as_text(item.get(key))), None)
+    seen_fields: set[tuple[str, str, str]] = set()
+    for item in results:
+        for field in item.get("extracted_fields", []) if isinstance(item.get("extracted_fields"), list) else []:
+            if not isinstance(field, dict):
+                continue
+            key = (str(field.get("field") or ""), str(field.get("value") or ""), str(field.get("evidence") or ""))
+            if key not in seen_fields:
+                merged["extracted_fields"].append(field)
+                seen_fields.add(key)
+        for placement in item.get("placements", []) if isinstance(item.get("placements"), list) else []:
+            if isinstance(placement, dict) and isinstance(placement.get("fields"), list):
+                merged["placements"].append(placement)
+    return merged
 
 
 def _tesseract_image_bytes(image: bytes) -> str:
@@ -513,15 +627,231 @@ def _pdf_fallback_text(path: Path) -> tuple[str, bool]:
     return "\n\n".join(pages).strip(), used_ocr
 
 
-def _vision_from_text(text: str, client: OpenAICompatibleClient) -> dict[str, Any]:
+def _vision_from_text(
+    text: str,
+    client: OpenAICompatibleClient,
+    *,
+    model_name: str | None = None,
+) -> dict[str, Any]:
     result = client.complete(
         "Extract only explicit information from the source and follow the user's field contract. Return JSON only.",
         _extraction_prompt(text),
-        max_tokens=1400,
+        max_tokens=max(1800, min(int(os.environ.get("OPENAI_IMAGE_MAX_TOKENS", "6000")), 12000)),
+        model_name=model_name,
     )
     parsed = OpenAICompatibleClient._json_object(result)
     parsed.setdefault("visible_text", text)
     return parsed
+
+
+def _mineru_headers() -> dict[str, str]:
+    # MinerU's v4 API accepts a console-created API Token.  Access/Secret keys
+    # are retained below as vendor metadata, but are not interchangeable with
+    # that token (using the access key as Bearer yields A0202).
+    token = os.environ.get("MINERU_API_TOKEN", "").strip()
+    headers = {"Accept": "application/json", "User-Agent": "DocFlow/0.1"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    access_key = os.environ.get("MINERU_ACCESS_KEY", "").strip()
+    secret_key = os.environ.get("MINERU_SECRET_KEY", "").strip()
+    if access_key:
+        headers["X-Access-Key"] = access_key
+    if secret_key:
+        headers["X-Secret-Key"] = secret_key
+    return headers
+
+
+def _mineru_extract_text(path: Path, filename: str) -> str:
+    """Parse a local PDF with MinerU and return its Markdown content.
+
+    The precise v4 API is used when a console API token is configured.  When
+    no token is available, the lightweight Agent API is used; it is still
+    MinerU parsing (and is useful for local development), but has a 20-page /
+    10 MB limit documented by MinerU.
+    """
+    base_url = os.environ.get("MINERU_BASE_URL", "https://mineru.net").rstrip("/")
+    try:
+        timeout = max(30, min(int(os.environ.get("MINERU_TIMEOUT_SECONDS", "300")), 900))
+        poll_seconds = max(1, min(int(os.environ.get("MINERU_POLL_SECONDS", "3")), 30))
+    except ValueError:
+        timeout, poll_seconds = 300, 3
+
+    token = os.environ.get("MINERU_API_TOKEN", "").strip()
+    mode = os.environ.get("MINERU_MODE", "auto").strip().casefold()
+    if mode not in {"auto", "precise", "agent"}:
+        mode = "auto"
+    if mode == "agent" or (mode == "auto" and not token):
+        return _mineru_agent_extract_text(path, filename, base_url, timeout, poll_seconds)
+    if not token:
+        raise DocFlowError("PDF 抽取需要配置 MINERU_API_TOKEN，或使用 MINERU_MODE=agent")
+
+    request_headers = {**_mineru_headers(), "Content-Type": "application/json"}
+    request_body = json.dumps({
+        "files": [{"name": filename, "data_id": uuid.uuid4().hex}],
+        "model_version": os.environ.get("MINERU_MODEL_VERSION", "vlm"),
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        f"{base_url}/api/v4/file-urls/batch",
+        data=request_body,
+        headers=request_headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            submitted = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        raise DocFlowError(f"MinerU 提交失败：HTTP {exc.code} {detail}") from None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise DocFlowError(f"MinerU 提交失败：{type(exc).__name__}") from None
+    if submitted.get("code") not in (None, 0):
+        raise DocFlowError(f"MinerU 提交失败：{submitted.get('msg') or submitted.get('code')}")
+    data = submitted.get("data") or {}
+    batch_id = data.get("batch_id")
+    upload_urls = data.get("file_urls") or []
+    if not batch_id or not upload_urls:
+        raise DocFlowError("MinerU 未返回上传地址或批次 ID")
+    upload_request = urllib.request.Request(
+        upload_urls[0], data=path.read_bytes(),
+        # The signed OSS URL generated by MinerU signs an empty content type.
+        # urllib otherwise adds application/x-www-form-urlencoded and OSS
+        # rejects the upload with SignatureDoesNotMatch.
+        headers={"Content-Type": ""}, method="PUT",
+    )
+    try:
+        with urllib.request.urlopen(upload_request, timeout=timeout) as response:
+            if response.status not in (200, 201, 204):
+                raise DocFlowError(f"MinerU 文件上传失败：HTTP {response.status}")
+    except urllib.error.HTTPError as exc:
+        raise DocFlowError(f"MinerU 文件上传失败：HTTP {exc.code}") from None
+    started = time.monotonic()
+    result_url = f"{base_url}/api/v4/extract-results/batch/{urllib.parse.quote(str(batch_id), safe='')}"
+    while time.monotonic() - started < timeout:
+        result_request = urllib.request.Request(result_url, headers=_mineru_headers(), method="GET")
+        try:
+            with urllib.request.urlopen(result_request, timeout=30) as response:
+                result_payload = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code not in (429, 500, 502, 503, 504):
+                raise DocFlowError(f"MinerU 查询失败：HTTP {exc.code}") from None
+            time.sleep(poll_seconds)
+            continue
+        if result_payload.get("code") not in (None, 0):
+            raise DocFlowError(f"MinerU 查询失败：{result_payload.get('msg') or result_payload.get('code')}")
+        result_data = result_payload.get("data") or {}
+        extraction = result_data.get("extract_result") or result_data
+        if isinstance(extraction, list):
+            extraction = next(
+                (item for item in extraction if isinstance(item, dict) and item.get("file_name") == filename),
+                next((item for item in extraction if isinstance(item, dict)), {}),
+            )
+        if not isinstance(extraction, dict):
+            extraction = {}
+        state = str(extraction.get("state") or "").casefold()
+        if state in {"failed", "error"}:
+            raise DocFlowError(f"MinerU 解析失败：{extraction.get('err_msg') or '未知错误'}")
+        if state == "done":
+            zip_url = extraction.get("full_zip_url")
+            if not zip_url:
+                raise DocFlowError("MinerU 已完成但没有返回 full_zip_url")
+            try:
+                with urllib.request.urlopen(urllib.request.Request(zip_url, headers={"User-Agent": "DocFlow/0.1"}), timeout=120) as response:
+                    archive = zipfile.ZipFile(io.BytesIO(response.read()))
+                    with archive:
+                        markdown_name = next((name for name in archive.namelist() if name.endswith("/full.md") or name == "full.md"), None)
+                        if not markdown_name:
+                            raise DocFlowError("MinerU 结果包中没有 full.md")
+                        return archive.read(markdown_name).decode("utf-8", "replace").strip()
+            except (urllib.error.HTTPError, urllib.error.URLError, zipfile.BadZipFile) as exc:
+                raise DocFlowError(f"MinerU 结果下载失败：{type(exc).__name__}") from None
+        time.sleep(poll_seconds)
+    raise DocFlowError(f"MinerU 解析超时（{timeout} 秒）")
+
+
+def _mineru_agent_extract_text(
+    path: Path,
+    filename: str,
+    base_url: str,
+    timeout: int,
+    poll_seconds: int,
+) -> str:
+    """Use MinerU's no-token Agent API (signed local upload + polling)."""
+    request_body: dict[str, Any] = {
+        "file_name": filename,
+        "language": os.environ.get("MINERU_LANGUAGE", "ch"),
+        "enable_table": os.environ.get("MINERU_ENABLE_TABLE", "true").casefold() not in {"0", "false", "no"},
+        "is_ocr": os.environ.get("MINERU_IS_OCR", "false").casefold() in {"1", "true", "yes"},
+        "enable_formula": os.environ.get("MINERU_ENABLE_FORMULA", "true").casefold() not in {"0", "false", "no"},
+    }
+    page_range = os.environ.get("MINERU_PAGE_RANGE", "").strip()
+    if page_range:
+        request_body["page_range"] = page_range
+    request = urllib.request.Request(
+        f"{base_url}/api/v1/agent/parse/file",
+        data=json.dumps(request_body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            submitted = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        raise DocFlowError(f"MinerU Agent 提交失败：HTTP {exc.code} {detail}") from None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise DocFlowError(f"MinerU Agent 提交失败：{type(exc).__name__}") from None
+    if submitted.get("code") not in (None, 0):
+        raise DocFlowError(f"MinerU Agent 提交失败：{submitted.get('msg') or submitted.get('code')}")
+    data = submitted.get("data") or {}
+    task_id = data.get("task_id")
+    upload_url = data.get("file_url")
+    if not task_id or not upload_url:
+        raise DocFlowError("MinerU Agent 未返回上传地址或任务 ID")
+    upload_request = urllib.request.Request(
+        upload_url,
+        data=path.read_bytes(),
+        headers={"Content-Type": ""},
+        method="PUT",
+    )
+    try:
+        with urllib.request.urlopen(upload_request, timeout=timeout) as response:
+            if response.status not in (200, 201, 204):
+                raise DocFlowError(f"MinerU Agent 文件上传失败：HTTP {response.status}")
+    except urllib.error.HTTPError as exc:
+        raise DocFlowError(f"MinerU Agent 文件上传失败：HTTP {exc.code}") from None
+
+    started = time.monotonic()
+    result_url = f"{base_url}/api/v1/agent/parse/{urllib.parse.quote(str(task_id), safe='')}"
+    while time.monotonic() - started < timeout:
+        result_request = urllib.request.Request(result_url, headers={"Accept": "application/json"}, method="GET")
+        try:
+            with urllib.request.urlopen(result_request, timeout=30) as response:
+                result_payload = json.loads(response.read().decode("utf-8"))
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code not in (429, 500, 502, 503, 504):
+                raise DocFlowError(f"MinerU Agent 查询失败：HTTP {exc.code}") from None
+            time.sleep(poll_seconds)
+            continue
+        if result_payload.get("code") not in (None, 0):
+            raise DocFlowError(f"MinerU Agent 查询失败：{result_payload.get('msg') or result_payload.get('code')}")
+        result = result_payload.get("data") or {}
+        state = str(result.get("state") or "").casefold()
+        if state == "failed":
+            raise DocFlowError(f"MinerU Agent 解析失败：{result.get('err_msg') or '未知错误'}")
+        if state == "done":
+            markdown_url = result.get("markdown_url")
+            if not markdown_url:
+                raise DocFlowError("MinerU Agent 已完成但没有返回 markdown_url")
+            try:
+                with urllib.request.urlopen(
+                    urllib.request.Request(markdown_url, headers={"User-Agent": "DocFlow/0.1"}),
+                    timeout=120,
+                ) as response:
+                    return response.read().decode("utf-8", "replace").strip()
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+                raise DocFlowError(f"MinerU Agent 结果下载失败：{type(exc).__name__}") from None
+        time.sleep(poll_seconds)
+    raise DocFlowError(f"MinerU Agent 解析超时（{timeout} 秒）")
 
 
 class DocFlowProcessor:
@@ -559,85 +889,34 @@ class DocFlowProcessor:
     def _extract(self, source: Path, filename: str, raw: bytes) -> dict[str, Any]:
         if self.extractor:
             return self.extractor(source, filename, raw)
-        converted_text = ""
-        conversion_error = None
-        try:
-            from markitdown import MarkItDown
-            converted_text = MarkItDown().convert(str(source)).text_content.strip()
-        except Exception as exc:
-            conversion_error = f"{type(exc).__name__}: {str(exc)[:400]}"
-
-        pdf_fallback_selected = False
-        pdf_ocr_used = False
-        if source.suffix.casefold() == ".pdf":
-            pdf_text, pdf_used_ocr = _pdf_fallback_text(source)
-            if len(pdf_text) > len(converted_text):
-                converted_text = pdf_text
-                pdf_fallback_selected = True
-                pdf_ocr_used = pdf_used_ocr
-
         client = self._get_client()
-        if source.suffix.casefold() in IMAGE_EXTENSIONS:
-            useful_markdown = re.sub(r"(?i)ImageSize:\s*\d+\s*x\s*\d+", "", converted_text).strip()
-            result: dict[str, Any] = {}
-            errors: list[str] = []
-            if useful_markdown and client:
-                try:
-                    result = _vision_from_text(useful_markdown, client)
-                    if len(_as_text(result.get("visible_text"))) < 12:
-                        result = {}
-                except Exception as exc:
-                    errors.append(type(exc).__name__)
-            if not result and client:
-                for _attempt in range(2):
-                    try:
-                        candidate = _vision_request(source, filename, client)
-                        if len(_as_text(candidate.get("visible_text"))) < 4:
-                            raise DocFlowError("图像模型返回的可见文本过短")
-                        result = candidate
-                        break
-                    except DocFlowError as exc:
-                        errors.append(str(exc))
-                        result = {}
-            if not result:
-                fallback = _tesseract_text(source)
-                if fallback and client:
-                    try:
-                        result = _vision_from_text(fallback, client)
-                    except Exception:
-                        errors.append("文本模型无法处理 OCR 结果")
-                        result = {"visible_text": fallback}
-                elif fallback:
-                    result = {"visible_text": fallback}
-            if not result or not _as_text(result.get("visible_text")):
-                detail = f"；模型错误：{'；'.join(errors)}" if errors else ""
-                raise DocFlowError("PNG 无法解析：图像模型不可用，且未找到本机 OCR。请配置支持图像输入的模型端点或安装 Tesseract OCR。" + detail)
-            result.setdefault("visible_text", converted_text)
-            result["extraction_method"] = "markitdown+vision" if client else "markitdown+ocr"
+        if not client:
+            raise DocFlowError(
+                "文件抽取需要配置支持文件输入的 OPENAI_IMAGE_MODEL（当前为 gpt-6.1-sol）"
+            )
+        errors: list[str] = []
+        if source.suffix.casefold() == ".pdf":
+            mineru_text = _mineru_extract_text(source, filename)
+            if len(mineru_text) < 20:
+                raise DocFlowError("MinerU 返回的结构化文本过短")
+            result = _vision_from_text(
+                mineru_text,
+                client,
+                model_name=os.environ.get("OPENAI_IMAGE_MODEL", "gpt-6.1-sol"),
+            )
+            result["extraction_method"] = "mineru+gpt-6.1-sol"
             return result
-
-        if not converted_text:
-            if source.suffix.casefold() == ".pdf":
-                reason = f"MarkItDown: {conversion_error}" if conversion_error else "MarkItDown 未提取到文本"
-                raise DocFlowError(
-                    f"PDF 读取失败（{reason}）；数字 PDF 请安装 markitdown[pdf]，扫描版 PDF 请安装 Poppler 与 Tesseract OCR。"
-                )
-            reason = f"（{conversion_error}）" if conversion_error else ""
-            raise DocFlowError(f"MarkItDown 没有从文件中提取到文本{reason}")
-        if client:
+        for _attempt in range(2):
             try:
-                result = _vision_from_text(converted_text, client)
-                base_method = (
-                    "poppler+tesseract" if pdf_ocr_used else "poppler"
-                ) if pdf_fallback_selected else "markitdown"
-                result["extraction_method"] = f"{base_method}+llm"
+                result = _vision_request(source, filename, client)
+                if len(_as_text(result.get("visible_text"))) < 4:
+                    raise DocFlowError("多模态模型返回的可见文本过短")
+                result["extraction_method"] = "gpt-6.1-sol-multimodal"
                 return result
-            except Exception:
-                pass
-        method = (
-            "poppler+tesseract" if pdf_ocr_used else "poppler"
-        ) if pdf_fallback_selected else "markitdown"
-        return {"visible_text": converted_text, "extraction_method": method}
+            except Exception as exc:
+                errors.append(str(exc) or type(exc).__name__)
+        detail = f"；模型错误：{'；'.join(errors[-2:])}" if errors else ""
+        raise DocFlowError("多格式文件无法由 gpt-6.1-sol 直接解析" + detail)
 
     def _route(self, filename: str, text: str, selected: str) -> dict[str, Any]:
         allowed = {"auto", "media", "knowledge_base", "both"}

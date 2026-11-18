@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import io
 import json
 import sqlite3
-import sys
 import tarfile
+import zipfile
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -264,39 +265,7 @@ def test_progress_callback_reports_processing_stages(tmp_path: Path) -> None:
     assert progress[-1]["percent"] == 100
 
 
-def test_pdf_extraction_falls_back_to_tesseract_after_markitdown_error(tmp_path: Path, monkeypatch) -> None:
-    class BrokenMarkItDown:
-        def convert(self, _path: str) -> None:
-            raise RuntimeError("missing PDF optional dependency")
-
-    monkeypatch.setitem(sys.modules, "markitdown", SimpleNamespace(MarkItDown=BrokenMarkItDown))
-    monkeypatch.setattr(
-        docflow_module,
-        "_pdf_fallback_text",
-        lambda _path: ("Scanned PDF text recognized by OCR", True),
-    )
-    source = tmp_path / "scanned.pdf"
-    source.write_bytes(b"pdf")
-    processor = DocFlowProcessor(
-        store=DocFlowStore(str(tmp_path / "docflow.sqlite3")),
-        client_factory=lambda: None,
-    )
-
-    result = processor._extract(source, source.name, b"pdf")
-
-    assert result == {
-        "visible_text": "Scanned PDF text recognized by OCR",
-        "extraction_method": "poppler+tesseract",
-    }
-
-
-def test_pdf_error_includes_markitdown_dependency_failure(tmp_path: Path, monkeypatch) -> None:
-    class BrokenMarkItDown:
-        def convert(self, _path: str) -> None:
-            raise RuntimeError("missing PDF optional dependency")
-
-    monkeypatch.setitem(sys.modules, "markitdown", SimpleNamespace(MarkItDown=BrokenMarkItDown))
-    monkeypatch.setattr(docflow_module, "_pdf_fallback_text", lambda _path: ("", False))
+def test_multimodal_extraction_requires_configured_model(tmp_path: Path) -> None:
     source = tmp_path / "broken.pdf"
     source.write_bytes(b"pdf")
     processor = DocFlowProcessor(
@@ -307,10 +276,9 @@ def test_pdf_error_includes_markitdown_dependency_failure(tmp_path: Path, monkey
     try:
         processor._extract(source, source.name, b"pdf")
     except DocFlowError as exc:
-        assert "missing PDF optional dependency" in str(exc)
-        assert "markitdown[pdf]" in str(exc)
+        assert "OPENAI_IMAGE_MODEL" in str(exc)
     else:
-        raise AssertionError("PDF extraction should expose the conversion failure")
+        raise AssertionError("Direct multimodal extraction should require the configured model")
 
 
 def test_pdf_fallback_ocr_preserves_short_page_text(tmp_path: Path, monkeypatch) -> None:
@@ -770,6 +738,150 @@ def test_image_request_uses_image_model_and_shared_endpoint(tmp_path: Path, monk
     assert captured["url"] == "https://wawapii.com/v1/chat/completions"
     assert captured["authorization"] == "Bearer shared-test-key"
     assert captured["body"]["model"] == "gpt-6.1-sol"
+
+
+def test_multimodal_file_request_sends_pdf_as_file_without_text_extractors(tmp_path: Path, monkeypatch) -> None:
+    import urllib.request
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        @staticmethod
+        def read():
+            return json.dumps({
+                "choices": [{"message": {"content": json.dumps({"visible_text": "GQ Media Kit", "placements": []})}}],
+            }).encode("utf-8")
+
+    captured = {}
+
+    def fake_urlopen(request, *, timeout):
+        captured["body"] = json.loads(request.data)
+        return Response()
+
+    monkeypatch.setenv("OPENAI_IMAGE_MODEL", "gpt-6.1-sol")
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    pdf_path = tmp_path / "kit.pdf"
+    pdf_path.write_bytes(b"%PDF-test")
+    client = OpenAICompatibleClient(ModelSettings(
+        base_url="https://wawapii.com",
+        api_key="shared-test-key",
+        model="text-model",
+        wire_api="chat_completions",
+    ))
+
+    result = docflow_module._multimodal_request(pdf_path, pdf_path.name, client)
+
+    assert result["visible_text"] == "GQ Media Kit"
+    attachment = captured["body"]["messages"][1]["content"][1]
+    assert attachment["type"] == "file"
+    assert attachment["file"]["filename"] == "kit.pdf"
+    assert attachment["file"]["file_data"].startswith("data:application/pdf;base64,")
+
+
+def test_pdf_extraction_uses_mineru_then_gpt_multimodal_model(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "kit.pdf"
+    source.write_bytes(b"pdf")
+    captured = {}
+    monkeypatch.setattr(docflow_module, "_mineru_extract_text", lambda _path, _filename: "GQ Media Kit\nFull Page $5,000")
+
+    def fake_text(text, _client, *, model_name):
+        captured.update(text=text, model_name=model_name)
+        return {
+            "visible_text": text,
+            "media_name": "GQ",
+            "extracted_fields": [{"field": "标题", "value": "Media Kit", "evidence": "Media Kit"}],
+            "placements": [{"fields": [{"field": "placement_name", "value": "Full Page", "evidence": "Full Page"}]}],
+        }
+
+    monkeypatch.setattr(docflow_module, "_vision_from_text", fake_text)
+    monkeypatch.setenv("OPENAI_IMAGE_MODEL", "gpt-6.1-sol")
+    processor = DocFlowProcessor(
+        store=DocFlowStore(str(tmp_path / "docflow.sqlite3")),
+        client_factory=lambda: object(),
+    )
+
+    result = processor._extract(source, source.name, b"pdf")
+
+    assert result["extraction_method"] == "mineru+gpt-6.1-sol"
+    assert result["media_name"] == "GQ"
+    assert len(result["placements"]) == 1
+    assert captured == {"text": "GQ Media Kit\nFull Page $5,000", "model_name": "gpt-6.1-sol"}
+
+
+def test_mineru_headers_include_configured_credentials(monkeypatch) -> None:
+    monkeypatch.setenv("MINERU_API_TOKEN", "token")
+    monkeypatch.setenv("MINERU_ACCESS_KEY", "access")
+    monkeypatch.setenv("MINERU_SECRET_KEY", "secret")
+
+    headers = docflow_module._mineru_headers()
+
+    assert headers["Authorization"] == "Bearer token"
+    assert headers["X-Access-Key"] == "access"
+    assert headers["X-Secret-Key"] == "secret"
+
+
+def test_mineru_precise_upload_and_list_result_are_supported(tmp_path: Path, monkeypatch) -> None:
+    import urllib.request
+
+    archive_buffer = io.BytesIO()
+    with zipfile.ZipFile(archive_buffer, mode="w") as archive:
+        payload = b"MinerU markdown"
+        archive.writestr("full.md", payload)
+    archive_bytes = archive_buffer.getvalue()
+    responses = iter([
+        {"code": 0, "data": {"batch_id": "batch-1", "file_urls": ["https://upload.test/file"]}},
+        None,
+        {"code": 0, "data": {"extract_result": [{"file_name": "kit.pdf", "state": "done", "full_zip_url": "https://cdn.test/result.zip"}]}},
+        archive_bytes,
+    ])
+
+    class Response:
+        status = 200
+
+        def __init__(self, payload):
+            self.payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            if isinstance(self.payload, bytes):
+                return self.payload
+            return json.dumps(self.payload).encode("utf-8")
+
+    captured = []
+
+    def fake_urlopen(request, *, timeout):
+        captured.append(request)
+        item = next(responses)
+        return Response(item if item is not None else {"uploaded": True})
+
+    monkeypatch.setenv("MINERU_API_TOKEN", "token")
+    monkeypatch.setenv("MINERU_ACCESS_KEY", "access")
+    monkeypatch.setenv("MINERU_SECRET_KEY", "secret")
+    monkeypatch.setenv("MINERU_POLL_SECONDS", "1")
+
+    def fake_open(request, *, timeout):
+        captured.append(request)
+        item = next(responses)
+        return Response(item if item is not None else {"uploaded": True})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_open)
+    source = tmp_path / "kit.pdf"
+    source.write_bytes(b"pdf")
+
+    text = docflow_module._mineru_extract_text(source, source.name)
+
+    assert text == "MinerU markdown"
+    upload = next(request for request in captured if request.full_url == "https://upload.test/file")
+    assert upload.get_header("Content-type") == ""
 
 
 def test_currency_needs_explicit_currency_evidence() -> None:
