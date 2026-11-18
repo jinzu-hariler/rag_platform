@@ -799,6 +799,11 @@ def test_pdf_extraction_uses_mineru_then_gpt_multimodal_model(tmp_path: Path, mo
 
     monkeypatch.setattr(docflow_module, "_vision_from_text", fake_text)
     monkeypatch.setenv("OPENAI_IMAGE_MODEL", "gpt-6.1-sol")
+    for name in (
+        "DOCFLOW_PDF_LLM_MODEL", "DOCFLOW_PDF_LLM_BASE_URL", "DOCFLOW_PDF_LLM_API_KEY",
+        "DOCFLOW_PDF_LLM_WIRE_API",
+    ):
+        monkeypatch.delenv(name, raising=False)
     processor = DocFlowProcessor(
         store=DocFlowStore(str(tmp_path / "docflow.sqlite3")),
         client_factory=lambda: object(),
@@ -810,6 +815,74 @@ def test_pdf_extraction_uses_mineru_then_gpt_multimodal_model(tmp_path: Path, mo
     assert result["media_name"] == "GQ"
     assert len(result["placements"]) == 1
     assert captured == {"text": "GQ Media Kit\nFull Page $5,000", "model_name": "gpt-6.1-sol"}
+
+
+def test_pdf_extraction_uses_dedicated_deepseek_configuration(monkeypatch) -> None:
+    client = OpenAICompatibleClient(ModelSettings(
+        base_url="https://wawapii.com",
+        api_key="shared-test-key",
+        model="codex-auto-review",
+        wire_api="chat_completions",
+    ))
+    monkeypatch.setenv("DOCFLOW_PDF_LLM_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("DOCFLOW_PDF_LLM_API_KEY", "deepseek-test-key")
+    monkeypatch.setenv("DOCFLOW_PDF_LLM_MODEL", "deepseek-flash")
+    monkeypatch.setenv("DOCFLOW_PDF_LLM_TIMEOUT_SECONDS", "120")
+
+    selected, model, timeout, chunk_chars, workers, retries = docflow_module._pdf_extraction_client(client)
+
+    assert model == "deepseek-flash"
+    assert selected.settings.base_url == "https://api.deepseek.com"
+    assert selected.settings.api_key == "deepseek-test-key"
+    assert selected.settings.wire_api == "chat_completions"
+    assert selected.settings.timeout_seconds == timeout == 120
+    assert chunk_chars == 16000
+    assert workers == 1
+    assert retries == 1
+
+
+def test_text_extraction_prompt_has_compact_json_contract_and_keeps_mineru_text() -> None:
+    source = "BCN\n\nBranded Article: €11,250"
+    captured = {}
+
+    class CapturingClient:
+        def complete(self, system, user, *, max_tokens, model_name):
+            captured.update(system=system, request=json.loads(user), max_tokens=max_tokens, model_name=model_name)
+            return json.dumps({
+                "media_name": "BCN",
+                "media_name_evidence": "BCN",
+                "extracted_fields": [],
+                "placements": [],
+            })
+
+    result = docflow_module._vision_from_text(source, CapturingClient(), model_name="deepseek-flash")
+
+    assert result["visible_text"] == source
+    assert captured["model_name"] == "deepseek-flash"
+    assert "visible_text" in captured["system"]
+    assert captured["request"]["source_text"] == source
+    assert set(captured["request"]["allowed_placement_fields"]) == set(PLACEMENT_FIELDS)
+
+
+def test_pdf_markdown_splits_large_tables_with_the_header_repeated() -> None:
+    header = "<tr><td>Offer</td><td>Price</td></tr>"
+    rows = [f"<tr><td>Tier {index}</td><td>{'x' * 1200}</td></tr>" for index in range(3)]
+    source = "<table>" + header + "".join(rows) + "</table>"
+
+    chunks = docflow_module._split_pdf_markdown(source, 2000)
+
+    assert len(chunks) == 3
+    assert all(header in chunk for chunk in chunks)
+    assert all(sum(f"Tier {index}" in chunk for chunk in chunks) == 1 for index in range(3))
+
+
+def test_pdf_markdown_keeps_normal_document_as_single_request() -> None:
+    source = "# Media Kit\n\n" + "A source paragraph. " * 30 + "\n\n<table><tr><td>Offer</td></tr></table>"
+
+    chunks = docflow_module._split_pdf_markdown(source, 16000)
+
+    assert len(chunks) == 1
+    assert docflow_module._normalize_text(chunks[0]) == docflow_module._normalize_text(source)
 
 
 def test_mineru_headers_include_configured_credentials(monkeypatch) -> None:
