@@ -78,4 +78,22 @@ button, input, textarea { font-family: inherit; }
 .docflow-record-fact span { color: #263b4d; overflow-wrap: anywhere; }
 .docflow-record-fact small { grid-column: 2; color: #8996a0; line-height: 1.5; overflow-wrap: anywhere; }
 .docflow-record-fact a, .docflow-record-details section > a { color: #387c76; font-size: 11px; overflow-wrap: anywhere; }
+.docflow-version-target { width: 255px; max-width: 100%; }
+.docflow-candidate { padding: 13px 0; border-top: 1px solid #e6ecee; min-width: 0; }
+.docflow-candidate-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.docflow-candidate-head > div:first-child { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; color: #85939c; font-size: 11px; }
+.docflow-candidate > p { margin: 8px 0 4px; color: #405768; font-size: 12px; }
+.docflow-candidate > small, .docflow-candidate-match > small { display: block; color: #8996a0; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.docflow-candidate-match { margin-top: 10px; padding: 10px 12px; background: #f7f9f9; border-left: 2px solid #739c93; }
+.docflow-candidate-match > strong { display: block; margin-bottom: 7px; color: #3e5c5a; font-size: 12px; overflow-wrap: anywhere; }
+.docflow-difference { display: grid; grid-template-columns: 150px repeat(2, minmax(0, 1fr)); gap: 8px; padding: 6px 0; border-top: 1px solid #e6ecee; color: #516575; font-size: 11px; }
+.docflow-difference b { color: #667e85; }
+.docflow-difference span, .docflow-difference small { min-width: 0; overflow-wrap: anywhere; }
+.docflow-difference small { display: block; margin-top: 3px; color: #8996a0; }
+.docflow-relation-row { display: grid; grid-template-columns: minmax(0, 1fr) 24px minmax(0, 1fr); align-items: center; gap: 12px; padding: 11px 0; border-top: 1px solid #e6ecee; color: #516575; font-size: 11px; }
+.docflow-relation-row > div, .docflow-relation-row > span { min-width: 0; overflow-wrap: anywhere; }
+.docflow-relation-row b, .docflow-relation-row small { display: block; line-height: 1.55; overflow-wrap: anywhere; }
+.docflow-relation-row small { color: #8996a0; margin-top: 3px; }
+@media (max-width: 860px) { .docflow-difference { grid-template-columns: 1fr; gap: 4px; }.docflow-relation-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }.docflow-relation-row > .el-icon { display: none; } }
+@media (max-width: 560px) { .docflow-file-picker, .docflow-target, .docflow-version-target, .docflow-media-id { width: 100%; }.docflow-result-head .toolbar-actions { width: 100%; }.docflow-result-head .toolbar-actions .el-button { margin-left: 0; } }
 @media (max-width: 860px) { .docflow-record-details { grid-template-columns: 1fr; padding: 12px 5px; }.docflow-record-fact { grid-template-columns: 1fr; }.docflow-record-fact small { grid-column: 1; } }

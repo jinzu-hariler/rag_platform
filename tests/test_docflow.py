@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import sqlite3
+import sys
 import tarfile
 import threading
 import zipfile
@@ -48,6 +50,29 @@ def _extractor(_path: Path, _filename: str, _raw: bytes) -> dict:
             },
         ],
         "placements": [],
+        "extraction_method": "test-double",
+    }
+
+
+def _placement_extractor(
+    rate: int,
+    placement_name: str = "Digital Newsletter Sponsorship",
+    inventory_note: str | None = None,
+):
+    price_quote = f"USD {rate:,}"
+    visible_text = f"SLAS {placement_name}. Annual sponsorship rate: {price_quote}. {inventory_note or ''}"
+    fields = [
+        {"field": "placement_name", "value": placement_name, "evidence": placement_name},
+        {"field": "rate_card", "value": rate, "evidence": price_quote},
+    ]
+    if inventory_note:
+        fields.append({"field": "inventory_note", "value": inventory_note, "evidence": inventory_note})
+    return lambda _path, _filename, _raw: {
+        "visible_text": visible_text,
+        "media_name": "SLAS",
+        "media_name_evidence": "SLAS",
+        "extracted_fields": fields,
+        "placements": [{"fields": fields}],
         "extraction_method": "test-double",
     }
 
@@ -232,7 +257,8 @@ def test_sample_extracts_visible_content_and_builds_media_package(tmp_path: Path
     assert len(PLACEMENT_FIELDS) == 37
 
     archive_path = Path(result["archive_path"])
-    assert archive_path == tmp_path / "output" / "1790042799803479.tar.gz"
+    assert archive_path == tmp_path / "output" / ".docflow" / "archives" / result["document_id"] / f"{result['version_id']}.tar.gz"
+    assert (tmp_path / "output" / "1790042799803479.tar.gz").is_file()
     with tarfile.open(archive_path, "r:gz") as archive:
         assert set(archive.getnames()) == {
             "1790042799803479/test1.png",
@@ -386,7 +412,7 @@ def test_docflow_store_lists_records_for_management_page(tmp_path: Path) -> None
     assert items[0]["media_id"] == "1790042799803479"
     assert items[0]["extraction_fields"]
     assert items[0]["web_supplement_fields"]
-    assert items[0]["archive_url"].endswith("/1790042799803479/download")
+    assert items[0]["archive_url"].endswith("/archive")
 
 
 def test_grouped_web_evidence_fills_one_complete_placement_row(tmp_path: Path) -> None:
@@ -937,6 +963,28 @@ def test_text_extraction_prompt_has_compact_json_contract_and_keeps_mineru_text(
     assert set(captured["request"]["allowed_placement_fields"]) == set(PLACEMENT_FIELDS)
 
 
+def test_image_extraction_prompt_uses_compact_reference_sections(tmp_path: Path, monkeypatch) -> None:
+    resources = tmp_path / "resources"
+    resources.mkdir()
+    prompt_file = resources / "long_prompt.txt"
+    prompt_file.write_text(
+        "# Reference\n\n## 核心规则\nkeep this principle\n\n## 术语\nkeep this term\n\n"
+        "## 字段定义与填写规则\nlarge unused table\n"
+        + "unused details " * 500,
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(docflow_module, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(docflow_module, "MEDIA_EXTRACTION_PROMPT_FILE", "long_prompt.txt")
+
+    prompt = docflow_module._extraction_prompt("source image")
+
+    assert "keep this principle" in prompt
+    assert "keep this term" in prompt
+    assert "large unused table" not in prompt
+    assert "unused details" not in prompt
+    assert len(prompt) < 5000
+
+
 def test_pdf_markdown_splits_large_tables_with_the_header_repeated() -> None:
     header = "<tr><td>Offer</td><td>Price</td></tr>"
     rows = [f"<tr><td>Tier {index}</td><td>{'x' * 1200}</td></tr>" for index in range(3)]
@@ -1137,6 +1185,223 @@ def test_docflow_upload_and_download_api_accepts_new_media_id(tmp_path: Path, mo
     assert records.status_code == 200
     assert records.json()["database"].endswith("docflow.sqlite3")
     assert records.json()["items"][0]["route_targets"] == ["media"]
+
+
+def test_docflow_versions_rollback_as_new_immutable_snapshot(tmp_path: Path) -> None:
+    processor = _processor(tmp_path)
+    first = processor.process_bytes(b"version one", "slas-v1.png", target="media")
+    second = processor.process_bytes(
+        b"version two", "slas-v2.png", target="media",
+        version_of_document_id=first["document_id"],
+    )
+
+    restored = processor.rollback_version(first["document_id"], first["version_id"])
+    versions = processor.store.list_versions(first["document_id"])
+    current = processor.store.current_version(first["document_id"])
+    snapshot = processor.store.get_version(first["document_id"], restored["version_id"])
+
+    assert second["version_number"] == 2
+    assert restored["version_number"] == 3
+    assert restored["parent_version_id"] == second["version_id"]
+    assert restored["restored_from_version_id"] == first["version_id"]
+    assert current["version_id"] == restored["version_id"]
+    assert len(versions) == 3
+    assert {item["version_id"] for item in versions} == {first["version_id"], second["version_id"], restored["version_id"]}
+    assert snapshot["content_sha256"] == first["content_sha256"]
+    assert snapshot["extraction_fields"] == first["extracted_fields"]
+    assert snapshot["supplement_json"] == processor.store.get_version(first["document_id"], first["version_id"])["supplement_json"]
+    assert Path(restored["archive_path"]).is_file()
+    with tarfile.open(restored["archive_path"], "r:gz") as archive:
+        names = archive.getnames()
+        restored_file = next(name for name in names if name.endswith("slas-v1.png"))
+        assert archive.extractfile(restored_file).read() == b"version one"
+        explanation = next(name for name in names if name.endswith("说明.md"))
+        assert restored["version_id"] in archive.extractfile(explanation).read().decode("utf-8")
+
+
+def test_stale_parent_cannot_publish_noncurrent_docflow_version(tmp_path: Path) -> None:
+    processor = _processor(tmp_path)
+    first = processor.process_bytes(b"version one", "slas-v1.png", target="media")
+    try:
+        processor.store.save_version(
+            first["document_id"],
+            "version_stale_parent_test",
+            parent_version_id="version_stale_parent_test",
+            restored_from_version_id=None,
+            created_at="2026-11-18T00:00:00+00:00",
+            make_current=True,
+            expected_current_version_id="version_not_current",
+        )
+    except DocFlowStoreError as exc:
+        assert "当前版本已变化" in str(exc)
+    else:
+        raise AssertionError("stale version imports must not silently become non-current history entries")
+    assert [item["version_id"] for item in processor.store.list_versions(first["document_id"])] == [first["version_id"]]
+
+
+def test_rollback_restores_missing_local_object_from_tos(tmp_path: Path, monkeypatch) -> None:
+    content = b"TOS backed original"
+    content_hash = hashlib.sha256(content).hexdigest()
+    processor = _processor(tmp_path)
+    processor.tos_uploader = lambda *_args: {
+        "status": "uploaded",
+        "uri": f"tos://test-bucket/docflow-dev/objects/{content_hash}",
+    }
+    first = processor.process_bytes(content, "tos-original.png", target="media")
+    object_path = processor._content_object_path(content_hash, "tos-original.png")
+    object_path.unlink()
+    captured = {}
+
+    class FakeTosClient:
+        def __init__(self, access_key, secret_key, endpoint, region):
+            captured.update(access_key=access_key, secret_key=secret_key, endpoint=endpoint, region=region)
+
+        def get_object_to_file(self, bucket, key, file_path):
+            captured.update(bucket=bucket, key=key)
+            Path(file_path).write_bytes(content)
+
+    monkeypatch.setenv("TOS_BUCKET", "test-bucket")
+    monkeypatch.setenv("TOS_ACCESS_KEY", "test-access")
+    monkeypatch.setenv("TOS_SECRET_KEY", "test-secret")
+    monkeypatch.setitem(sys.modules, "tos", SimpleNamespace(TosClientV2=FakeTosClient))
+
+    restored = processor.rollback_version(first["document_id"], first["version_id"])
+
+    assert object_path.read_bytes() == content
+    assert restored["content_sha256"] == content_hash
+    assert captured["bucket"] == "test-bucket"
+    assert captured["key"] == f"docflow-dev/objects/{content_hash}"
+
+
+def test_candidate_review_controls_confirmed_relation_only(tmp_path: Path) -> None:
+    processor = _processor(tmp_path)
+    first = processor.process_bytes(b"original media kit", "original.png", target="media")
+    exact = processor.process_bytes(b"original media kit", "copy.png", target="media")
+    exact_candidate = next(item for item in exact["candidates"] if item["candidate_type"] == "exact_duplicate")
+
+    assert exact["document_id"] != first["document_id"]
+    assert exact_candidate["status"] == "pending"
+    assert processor.store.list_relationships() == []
+    processor.store.decide_candidate(exact_candidate["candidate_id"], "rejected")
+    assert processor.store.list_relationships() == []
+    try:
+        processor.store.decide_candidate(exact_candidate["candidate_id"], "confirmed")
+    except DocFlowStoreError:
+        pass
+    else:
+        raise AssertionError("a rejected candidate must not be confirmable later")
+
+    similar_processor = _processor(
+        tmp_path / "placements",
+        extractor=_placement_extractor(5000),
+    )
+    similar_one = similar_processor.process_bytes(b"placement A", "placement-a.png", target="media")
+    similar_two = similar_processor.process_bytes(
+        b"placement B", "placement-b.png", target="media",
+    )
+    near = next(item for item in similar_two["candidates"] if item["candidate_type"] == "near_duplicate")
+    assert near["status"] == "pending"
+    assert near["details"]["placements"][0]["field_differences"] == []
+
+    similar_processor.extractor = _placement_extractor(7500)
+    conflicting = similar_processor.process_bytes(b"placement C", "placement-c.png", target="media")
+    conflict = next(item for item in conflicting["candidates"] if item["candidate_type"] == "conflict")
+    difference = conflict["details"]["placements"][0]["field_differences"][0]
+    assert difference["field"] == "rate_card"
+    assert difference["new_value"] == 7500
+    assert difference["matched_value"] == 5000
+    assert difference["new_source"]["evidence"] == "USD 7,500"
+    assert difference["matched_source"]["evidence"] == "USD 5,000"
+
+    period_processor = _processor(
+        tmp_path / "periods",
+        extractor=_placement_extractor(5000, inventory_note="Valid 2026-01-01 to 2026-03-31"),
+    )
+    period_processor.process_bytes(b"period one", "period-one.png", target="media")
+    period_processor.extractor = _placement_extractor(7500, inventory_note="Valid 2026-04-01 to 2026-06-30")
+    period_result = period_processor.process_bytes(b"period two", "period-two.png", target="media")
+    period_candidate = period_result["candidates"][0]
+    assert period_candidate["candidate_type"] == "low_confidence"
+    assert period_candidate["details"]["placements"][0]["non_overlapping_periods"] is True
+    assert "不直接判为同时冲突" in period_candidate["reason"]
+
+    similar_processor.extractor = _placement_extractor(9000, "Mobile Homepage Takeover")
+    distinct = similar_processor.process_bytes(b"different placement", "different-placement.png", target="media")
+    assert distinct["candidates"] == []
+
+    confirmed = similar_processor.store.decide_candidate(near["candidate_id"], "confirmed")
+    assert confirmed["status"] == "confirmed"
+    relationships = similar_processor.store.list_relationships(document_id=similar_two["document_id"])
+    assert len(relationships) == 1
+    assert {relationships[0]["new_document_id"], relationships[0]["matched_document_id"]} == {
+        similar_one["document_id"], similar_two["document_id"],
+    }
+    assert relationships[0]["new_field_sources"]["placement_name"]["evidence"] == "Digital Newsletter Sponsorship"
+
+
+def test_docflow_api_versions_candidates_and_relationships(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DOCFLOW_DATABASE_URL", str(tmp_path / "api-docflow.sqlite3"))
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3", tmp_path / "missing.env")
+    processor = _processor(tmp_path)
+    app.state.docflow = processor
+    client = TestClient(app)
+
+    one = client.post("/api/docflow/jobs", data={"target": "media"}, files={"file": ("one.png", b"same bytes", "image/png")})
+    two = client.post("/api/docflow/jobs", data={"target": "media"}, files={"file": ("two.png", b"same bytes", "image/png")})
+    assert one.status_code == two.status_code == 201
+    second = two.json()
+    candidate = next(item for item in second["candidates"] if item["candidate_type"] == "exact_duplicate")
+
+    history = client.get(f"/api/docflow/documents/{second['document_id']}/versions")
+    assert history.status_code == 200
+    assert len(history.json()["items"]) == 1
+    assert client.get(f"/api/docflow/relationships?document_id={second['document_id']}").json()["items"] == []
+    rejected = client.post(
+        f"/api/docflow/candidates/{candidate['candidate_id']}/decision",
+        json={"decision": "rejected"},
+    )
+    assert rejected.status_code == 200
+    assert client.get(f"/api/docflow/relationships?document_id={second['document_id']}").json()["items"] == []
+    archive = client.get(second["archive_url"])
+    assert archive.status_code == 200
+    assert archive.content.startswith(b"\x1f\x8b")
+
+    third = client.post("/api/docflow/jobs", data={"target": "media"}, files={"file": ("three.png", b"same bytes", "image/png")}).json()
+    confirmable = next(item for item in third["candidates"] if item["candidate_type"] == "exact_duplicate")
+    confirmed = client.post(
+        f"/api/docflow/candidates/{confirmable['candidate_id']}/decision",
+        json={"decision": "confirmed"},
+    )
+    assert confirmed.status_code == 200
+    relationships = client.get(f"/api/docflow/relationships?document_id={third['document_id']}").json()["items"]
+    assert len(relationships) == 1
+    assert relationships[0]["new_document_id"] == third["document_id"]
+
+
+def test_docflow_rollback_api_creates_new_version_and_keeps_package(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DOCFLOW_DATABASE_URL", str(tmp_path / "api-docflow.sqlite3"))
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3", tmp_path / "missing.env")
+    processor = _processor(tmp_path)
+    app.state.docflow = processor
+    client = TestClient(app)
+    first = processor.process_bytes(b"api version one", "api-v1.png", target="media")
+    second = processor.process_bytes(
+        b"api version two", "api-v2.png", target="media",
+        version_of_document_id=first["document_id"],
+    )
+
+    response = client.post(
+        f"/api/docflow/documents/{first['document_id']}/rollback",
+        json={"target_version_id": first["version_id"]},
+    )
+    assert response.status_code == 200
+    restored = response.json()
+    assert restored["version_number"] == 3
+    assert restored["content_sha256"] == first["content_sha256"]
+    assert restored["restored_from_version_id"] == first["version_id"]
+    assert client.get(restored["archive_url"]).status_code == 200
+    assert processor.store.current_version(first["document_id"])["version_id"] == restored["version_id"]
+    assert processor.store.get_version(first["document_id"], second["version_id"]) is not None
 
 
 def test_docflow_async_api_exposes_progress_and_final_result(tmp_path: Path, monkeypatch) -> None:

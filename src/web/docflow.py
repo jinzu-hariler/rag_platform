@@ -32,6 +32,7 @@ from web.docflow_store import (
     PLACEMENT_FIELDS,
     TEXT_FIELDS,
     DocFlowStore,
+    DocFlowStoreError,
     media_id_is_valid,
 )
 
@@ -168,12 +169,22 @@ def _extraction_prompt(text: str) -> str:
         reference_prompt = prompt_path.read_text(encoding="utf-8")
     except OSError:
         reference_prompt = ""
+    reference_sections = []
+    for section_name in ("核心规则", "术语"):
+        section = re.search(
+            rf"^## {re.escape(section_name)}\s*$\n(.*?)(?=^## |\Z)",
+            reference_prompt,
+            re.MULTILINE | re.DOTALL,
+        )
+        if section:
+            reference_sections.append(f"## {section_name}\n{section.group(1).strip()}")
+    concise_reference = "\n\n".join(reference_sections)
     return (
-        "Use the following media extraction specification as the authoritative field definitions and evidence rules. "
-        "It is a reference specification, not source evidence, and its example values must not be copied as facts.\n"
-        "--- REFERENCE MEDIA EXTRACTION SPECIFICATION ---\n"
-        + reference_prompt
-        + "\n--- END REFERENCE SPECIFICATION ---\n"
+        "Apply the following project reference principles. They are instructions, not source evidence; "
+        "their examples must not be copied as facts. Interface field names and output structure are defined below.\n"
+        "--- REFERENCE EXTRACTION PRINCIPLES ---\n"
+        + concise_reference
+        + "\n--- END REFERENCE PRINCIPLES ---\n"
         "Extract every useful fact visibly supported by the attached file. This coarse extraction is used for "
         "version comparison and conflict detection, so do not return only a media name or headline. "
         "For every non-empty field include an exact evidence quote from the file. "
@@ -380,7 +391,7 @@ def _multimodal_request(
     settings = client.settings
     model = os.environ.get("OPENAI_IMAGE_MODEL", "gpt-6.1-sol").strip() or settings.model
     wire_api = client._wire_api(model)
-    max_tokens = max(1800, min(int(os.environ.get("OPENAI_IMAGE_MAX_TOKENS", "6000")), 12000))
+    max_tokens = max(1800, min(int(os.environ.get("OPENAI_IMAGE_MAX_TOKENS", "3000")), 12000))
     if wire_api == "responses":
         endpoint = client._endpoint("responses")
         input_attachments = []
@@ -658,7 +669,7 @@ def _vision_from_text(
     raw = client.complete(
         system,
         json.dumps(request, ensure_ascii=False),
-        max_tokens=max(1800, min(int(os.environ.get("OPENAI_IMAGE_MAX_TOKENS", "6000")), 12000)),
+        max_tokens=max(1800, min(int(os.environ.get("OPENAI_IMAGE_MAX_TOKENS", "3000")), 12000)),
         model_name=model_name,
     )
     parsed = OpenAICompatibleClient._json_object(raw)
@@ -1726,13 +1737,75 @@ class DocFlowProcessor:
         prefix = os.environ.get("TOS_PREFIX", "docflow").strip("/")
         region = os.environ.get("TOS_REGION", "cn-beijing")
         endpoint = os.environ.get("TOS_ENDPOINT", "tos-cn-beijing.volces.com")
-        key = "/".join(part for part in (prefix, media_id or "documents", document_id, version_id, original.name) if part)
+        digest = hashlib.sha256(original.read_bytes()).hexdigest()
+        key = "/".join(part for part in (prefix, "objects", digest) if part)
         try:
             client = tos.TosClientV2(os.environ["TOS_ACCESS_KEY"], os.environ["TOS_SECRET_KEY"], endpoint, region)
             client.put_object_from_file(bucket, key, str(original))
         except Exception as exc:
             return {"status": "failed", "reason": f"{type(exc).__name__}: {str(exc)[:240]}"}
         return {"status": "uploaded", "uri": f"tos://{bucket}/{key}"}
+
+    def _content_object_path(self, content_hash: str, filename: str) -> Path:
+        del filename
+        return self.output_dir / ".docflow" / "objects" / content_hash[:2] / content_hash
+
+    def _store_content_object(self, source: Path, content_hash: str, filename: str) -> Path:
+        target = self._content_object_path(content_hash, filename)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == content_hash:
+            return target
+        temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            shutil.copyfile(source, temporary)
+            if hashlib.sha256(temporary.read_bytes()).hexdigest() != content_hash:
+                raise DocFlowError("原件内容校验失败，未保存内容对象")
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return target
+
+    def _load_content_object_from_tos(
+        self,
+        content_hash: str,
+        filename: str,
+        tos_uri: str | None,
+    ) -> Path | None:
+        parsed = urllib.parse.urlsplit(tos_uri or "")
+        key = urllib.parse.unquote(parsed.path.lstrip("/"))
+        expected_key = f"objects/{content_hash}"
+        if parsed.scheme != "tos" or not parsed.netloc or not key.endswith(expected_key):
+            return None
+        bucket = os.environ.get("TOS_BUCKET", "").strip()
+        if not bucket or parsed.netloc != bucket:
+            return None
+        access_key = os.environ.get("TOS_ACCESS_KEY", "").strip()
+        secret_key = os.environ.get("TOS_SECRET_KEY", "").strip()
+        if not access_key or not secret_key:
+            raise DocFlowError("TOS 凭据未配置，不能恢复版本原件")
+        try:
+            import tos
+        except ImportError as exc:
+            raise DocFlowError("未安装 TOS SDK，不能恢复版本原件") from exc
+
+        target = self._content_object_path(content_hash, filename)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.download")
+        region = os.environ.get("TOS_REGION", "cn-beijing")
+        endpoint = os.environ.get("TOS_ENDPOINT", "tos-cn-beijing.volces.com")
+        try:
+            client = tos.TosClientV2(access_key, secret_key, endpoint, region)
+            client.get_object_to_file(bucket, key, str(temporary))
+            if hashlib.sha256(temporary.read_bytes()).hexdigest() != content_hash:
+                raise DocFlowError("TOS 原件 SHA-256 校验失败，不能恢复该版本")
+            os.replace(temporary, target)
+        except DocFlowError:
+            raise
+        except Exception as exc:
+            raise DocFlowError(f"无法从 TOS 恢复版本原件：{type(exc).__name__}") from exc
+        finally:
+            temporary.unlink(missing_ok=True)
+        return target
 
     def _validated_fields(self, extraction: dict[str, Any], visible_text: str) -> tuple[str | None, list[dict[str, Any]], list[dict[str, Any]]]:
         media_name = _as_text(extraction.get("media_name")) or None
@@ -1904,6 +1977,7 @@ class DocFlowProcessor:
         *,
         target: str = "auto",
         media_id: str | None = None,
+        version_of_document_id: str | None = None,
         progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if not content:
@@ -1911,15 +1985,26 @@ class DocFlowProcessor:
         if len(content) > MAX_UPLOAD_BYTES:
             raise DocFlowError("单个文件不能超过 20 MB")
         safe_name = _clean_filename(filename)
-        identity = f"media/{safe_name.casefold()}"
-        document_id = _stable_id("doc", identity)
-        version_id = _stable_id("version", hashlib.sha256(content).hexdigest())
+        content_hash = hashlib.sha256(content).hexdigest()
+        parent_version_id = None
+        if version_of_document_id:
+            if not self.store:
+                raise DocFlowError("数据库未配置，不能为已有文档创建新版本")
+            parent = self.store.current_version(version_of_document_id)
+            if not parent:
+                raise DocFlowError("目标文档不存在可用的当前版本")
+            document_id = version_of_document_id
+            parent_version_id = parent["version_id"]
+        else:
+            document_id = _stable_id("doc", uuid.uuid4().hex)
+        version_id = _stable_id("version", uuid.uuid4().hex)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self._progress(progress_callback, "importing", "文件正在导入", 5)
         with tempfile.TemporaryDirectory(prefix="docflow-", dir=self.output_dir) as work_dir:
             work = Path(work_dir)
             source = work / safe_name
             source.write_bytes(content)
+            object_path = self._store_content_object(source, content_hash, safe_name)
             extraction: dict[str, Any]
             extraction_error = None
             try:
@@ -1971,7 +2056,6 @@ class DocFlowProcessor:
             else:
                 web_research = {"status": "not_applicable", "llm_used": False, "query": None, "pages": [], "fields": []}
             created_at = _utc_now()
-            content_hash = hashlib.sha256(content).hexdigest()
             if self.store:
                 self.store.save_document({
                     "document_id": document_id,
@@ -2106,8 +2190,10 @@ class DocFlowProcessor:
                 if {path.name for path in package_dir.iterdir()} != required:
                     raise DocFlowError("归档文件不完整，未更新正式输出")
                 self._validate_media_json(full_supplement_json)
-                archive_path = self.output_dir / f"{media['media_id']}.tar.gz"
-                temporary_archive = self.output_dir / f".{media['media_id']}.{uuid.uuid4().hex}.tmp.tar.gz"
+                archive_dir = self.output_dir / ".docflow" / "archives" / document_id
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                archive_path = archive_dir / f"{version_id}.tar.gz"
+                temporary_archive = archive_dir / f".{version_id}.{uuid.uuid4().hex}.tmp.tar.gz"
                 try:
                     with tarfile.open(temporary_archive, "w:gz") as archive:
                         for item in sorted(package_dir.iterdir(), key=lambda path: path.name):
@@ -2117,12 +2203,22 @@ class DocFlowProcessor:
                         if names != required:
                             raise DocFlowError("tar 包校验失败，未更新正式输出")
                     os.replace(temporary_archive, archive_path)
+                    latest_archive = self.output_dir / f"{media['media_id']}.tar.gz"
+                    latest_temporary = self.output_dir / f".{media['media_id']}.{uuid.uuid4().hex}.tmp.tar.gz"
+                    try:
+                        shutil.copyfile(archive_path, latest_temporary)
+                        os.replace(latest_temporary, latest_archive)
+                    finally:
+                        latest_temporary.unlink(missing_ok=True)
                 finally:
                     temporary_archive.unlink(missing_ok=True)
 
+            job_id = str(uuid.uuid4())
+            version_info: dict[str, Any] = {}
+            candidates: list[dict[str, Any]] = []
             if self.store:
                 self.store.save_job({
-                    "job_id": str(uuid.uuid4()),
+                    "job_id": job_id,
                     "document_id": document_id,
                     "version_id": version_id,
                     "route": route,
@@ -2134,12 +2230,26 @@ class DocFlowProcessor:
                     "archive_path": str(archive_path) if archive_path else None,
                     "created_at": created_at,
                 })
+                version_info = self.store.save_version(
+                    document_id,
+                    version_id,
+                    parent_version_id=parent_version_id,
+                    restored_from_version_id=None,
+                    created_at=created_at,
+                    make_current=extraction_status["status"] == "succeeded",
+                    expected_current_version_id=parent_version_id,
+                )
+                candidates = self.store.detect_candidates_for_version(document_id, version_id)
             self._progress(progress_callback, "completed", "处理完成", 100)
             job_dir = self.jobs_dir / document_id / version_id
             job_dir.mkdir(parents=True, exist_ok=True)
             manifest = {
                 "document_id": document_id,
                 "version_id": version_id,
+                "version_number": version_info.get("version_number"),
+                "parent_version_id": parent_version_id,
+                "is_current": version_info.get("is_current", False),
+                "content_sha256": content_hash,
                 "media_id": media.get("media_id") if media else None,
                 "placement_record_ids": placement_record_ids,
                 "filename": safe_name,
@@ -2152,11 +2262,16 @@ class DocFlowProcessor:
                 "tos_upload": upload_status,
                 "supplement_json": full_supplement_json,
                 "archive_path": str(archive_path) if archive_path else None,
+                "candidates": candidates,
             }
             (job_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             return {
                 "document_id": document_id,
                 "version_id": version_id,
+                "version_number": version_info.get("version_number"),
+                "parent_version_id": parent_version_id,
+                "is_current": version_info.get("is_current", False),
+                "content_sha256": content_hash,
                 "media_id": media.get("media_id") if media else None,
                 "media_name": media.get("media_name") if media else None,
                 "media_created": media.get("created") if media else False,
@@ -2178,9 +2293,127 @@ class DocFlowProcessor:
                 "web_supplement_fields": web_research.get("fields", []),
                 "supplement_json": supplement_json,
                 "tos_upload": upload_status,
-                "archive_url": f"/api/docflow/media/{media['media_id']}/download" if archive_path and media else None,
+                "archive_url": f"/api/docflow/jobs/{job_id}/archive" if archive_path and media else None,
                 "archive_path": str(archive_path) if archive_path else None,
+                "candidates": candidates,
             }
+
+    def rollback_version(self, document_id: str, target_version_id: str) -> dict[str, Any]:
+        if not self.store:
+            raise DocFlowError("数据库未配置，不能回滚文档版本")
+        snapshot = self.store.get_version(document_id, target_version_id)
+        current = self.store.current_version(document_id)
+        if not snapshot or not current:
+            raise DocFlowError("找不到目标文档版本或当前版本")
+
+        content_hash = str(snapshot["content_sha256"])
+        source = self._content_object_path(content_hash, str(snapshot["filename"]))
+        if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != content_hash:
+            source = self._load_content_object_from_tos(
+                content_hash,
+                str(snapshot["filename"]),
+                snapshot.get("tos_uri"),
+            )
+        if not source or not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != content_hash:
+            raise DocFlowError("目标版本的本地和 TOS 原件均不可用或校验失败，无法安全回滚")
+
+        version_id = _stable_id("version", uuid.uuid4().hex)
+        job_id = str(uuid.uuid4())
+        created_at = _utc_now()
+        media_id = snapshot.get("media_id")
+        media = self.store.find_media(media_id=media_id) if media_id else None
+        route = snapshot.get("route") or {
+            "targets": json.loads(snapshot.get("route_targets") or "[]"),
+            "reason": [],
+            "llm_used": False,
+        }
+        extracted_fields = snapshot.get("extraction_fields") or []
+        web_fields = snapshot.get("web_supplement_fields") or []
+        supplement_json = snapshot.get("supplement_json") or {"media_placement_info": []}
+        upload_status = {
+            "status": snapshot.get("tos_upload_status") or "skipped",
+            "uri": snapshot.get("tos_uri"),
+        }
+        archive_path: Path | None = None
+
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if media_id:
+                with tempfile.TemporaryDirectory(prefix="docflow-restore-", dir=self.output_dir) as work_dir:
+                    package_dir = Path(work_dir) / str(media_id)
+                    package_dir.mkdir()
+                    shutil.copyfile(source, package_dir / str(snapshot["filename"]))
+                    (package_dir / "补充.json").write_text(
+                        json.dumps(supplement_json, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                        encoding="utf-8",
+                    )
+                    self._write_explanation(
+                        package_dir / "说明.md",
+                        filename=str(snapshot["filename"]),
+                        document_id=document_id,
+                        version_id=version_id,
+                        media={
+                            "media_id": media_id,
+                            "media_name": (media or {}).get("media_name"),
+                        },
+                        route=route,
+                        extraction_status={"status": snapshot.get("extraction_status", "failed"), "method": "restored_snapshot", "error": None},
+                        extracted_fields=extracted_fields,
+                        web_research={
+                            "status": snapshot.get("job_web_research_status") or snapshot.get("web_research_status", "not_applicable"),
+                            "llm_used": False,
+                            "query": None,
+                            "fields": web_fields,
+                        },
+                        upload_status=upload_status,
+                        supplement_json=supplement_json,
+                    )
+                    self._validate_media_json(supplement_json)
+                    archive_dir = self.output_dir / ".docflow" / "archives" / document_id
+                    archive_dir.mkdir(parents=True, exist_ok=True)
+                    archive_path = archive_dir / f"{version_id}.tar.gz"
+                    temporary_archive = archive_dir / f".{version_id}.{uuid.uuid4().hex}.tmp.tar.gz"
+                    required = {str(snapshot["filename"]), "说明.md", "补充.json"}
+                    try:
+                        with tarfile.open(temporary_archive, "w:gz") as archive:
+                            for item in sorted(package_dir.iterdir(), key=lambda path: path.name):
+                                archive.add(item, arcname=f"{media_id}/{item.name}")
+                        with tarfile.open(temporary_archive, "r:gz") as archive:
+                            names = {Path(name).name for name in archive.getnames()}
+                            if names != required:
+                                raise DocFlowError("回滚版本媒体包校验失败")
+                        os.replace(temporary_archive, archive_path)
+                    finally:
+                        temporary_archive.unlink(missing_ok=True)
+
+            version_info = self.store.create_restored_version(
+                snapshot,
+                version_id=version_id,
+                job_id=job_id,
+                archive_path=str(archive_path) if archive_path else None,
+                created_at=created_at,
+                expected_current_version_id=current["version_id"],
+            )
+        except Exception:
+            if archive_path:
+                archive_path.unlink(missing_ok=True)
+            raise
+
+        if archive_path and media_id:
+            latest_archive = self.output_dir / f"{media_id}.tar.gz"
+            latest_temporary = self.output_dir / f".{media_id}.{uuid.uuid4().hex}.tmp.tar.gz"
+            try:
+                shutil.copyfile(archive_path, latest_temporary)
+                os.replace(latest_temporary, latest_archive)
+            finally:
+                latest_temporary.unlink(missing_ok=True)
+
+        result = self.store.get_version(document_id, version_id) or {}
+        result.update(version_info)
+        result["restored_from_version_id"] = target_version_id
+        result["archive_path"] = str(archive_path) if archive_path else None
+        result["archive_url"] = f"/api/docflow/jobs/{job_id}/archive" if archive_path else None
+        return result
 
     @staticmethod
     def _validate_media_json(payload: dict[str, Any]) -> None:

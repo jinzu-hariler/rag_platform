@@ -23,6 +23,7 @@ from rag_agent.maintenance import MaintenanceStore
 from rag_agent.volcengine import KnowledgeBaseConfig, KnowledgeBaseOperationPlanner
 from rag_agent.workflow import process_changed_documents, refresh_document_labels
 from web.docflow import DocFlowError, DocFlowProcessor
+from web.docflow_store import DocFlowStoreError
 
 
 WEB_ROOT = Path(__file__).resolve().parent
@@ -71,6 +72,14 @@ class ClaimReviewPayload(BaseModel):
 
 class RollbackPayload(BaseModel):
     version: int = Field(ge=1)
+
+
+class DocFlowRollbackPayload(BaseModel):
+    target_version_id: str = Field(min_length=1, max_length=160)
+
+
+class DocFlowCandidateDecision(BaseModel):
+    decision: str
 
 
 class DocumentScanPayload(BaseModel):
@@ -723,6 +732,7 @@ def create_app(
         file: UploadFile = File(...),
         target: str = Form(default="auto"),
         media_id: str | None = Form(default=None),
+        version_of_document_id: str | None = Form(default=None),
     ) -> dict[str, Any]:
         try:
             content = file.file.read(20 * 1024 * 1024 + 1)
@@ -731,6 +741,7 @@ def create_app(
                 file.filename or "upload.bin",
                 target=target,
                 media_id=media_id,
+                version_of_document_id=version_of_document_id,
             )
         except (DocFlowError, OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -740,6 +751,7 @@ def create_app(
         file: UploadFile = File(...),
         target: str = Form(default="auto"),
         media_id: str | None = Form(default=None),
+        version_of_document_id: str | None = Form(default=None),
     ) -> dict[str, Any]:
         try:
             content = file.file.read(20 * 1024 * 1024 + 1)
@@ -763,6 +775,7 @@ def create_app(
                         filename,
                         target=target,
                         media_id=media_id,
+                        version_of_document_id=version_of_document_id,
                         progress_callback=lambda progress: _docflow_run_update(job_id, progress=progress),
                     )
                     _docflow_run_update(job_id, status="completed", progress={"stage": "completed", "label": "处理完成", "percent": 100}, result=result)
@@ -789,6 +802,86 @@ def create_app(
             return {"items": [], "total": 0, "page": page, "page_size": page_size, "database": "未配置"}
         items, total = store.list_jobs(limit=page_size, offset=(page - 1) * page_size)
         return {"items": items, "total": total, "page": page, "page_size": page_size, "database": f"{store.dialect}/{store.database_name}"}
+
+    @app.get("/api/docflow/documents")
+    def docflow_documents(limit: int = Query(default=200, ge=1, le=500)) -> dict[str, Any]:
+        store = getattr(app.state.docflow, "store", None)
+        if store is None:
+            return {"items": []}
+        return {"items": store.list_documents(limit=limit)}
+
+    @app.get("/api/docflow/documents/{document_id}/versions")
+    def docflow_document_versions(document_id: str) -> dict[str, Any]:
+        store = getattr(app.state.docflow, "store", None)
+        if store is None:
+            raise HTTPException(status_code=503, detail="DocFlow 数据库未配置")
+        items = store.list_versions(document_id)
+        if not items:
+            raise HTTPException(status_code=404, detail="找不到该文档版本记录")
+        return {"items": items, "current": store.current_version(document_id)}
+
+    @app.get("/api/docflow/documents/{document_id}/versions/{version_id}")
+    def docflow_version_detail(document_id: str, version_id: str) -> dict[str, Any]:
+        store = getattr(app.state.docflow, "store", None)
+        if store is None:
+            raise HTTPException(status_code=503, detail="DocFlow 数据库未配置")
+        version = store.get_version(document_id, version_id)
+        if version is None:
+            raise HTTPException(status_code=404, detail="找不到该文档版本")
+        return version
+
+    @app.post("/api/docflow/documents/{document_id}/rollback")
+    def rollback_docflow_document(
+        document_id: str,
+        payload: DocFlowRollbackPayload,
+    ) -> dict[str, Any]:
+        try:
+            return app.state.docflow.rollback_version(document_id, payload.target_version_id)
+        except (DocFlowError, DocFlowStoreError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/docflow/candidates")
+    def docflow_candidates(
+        document_id: str | None = None,
+        version_id: str | None = None,
+        status: str | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        store = getattr(app.state.docflow, "store", None)
+        if store is None:
+            return {"items": []}
+        return {"items": store.list_candidates(document_id=document_id, version_id=version_id, status=status, limit=limit)}
+
+    @app.post("/api/docflow/candidates/{candidate_id}/decision")
+    def decide_docflow_candidate(candidate_id: str, payload: DocFlowCandidateDecision) -> dict[str, Any]:
+        store = getattr(app.state.docflow, "store", None)
+        if store is None:
+            raise HTTPException(status_code=503, detail="DocFlow 数据库未配置")
+        try:
+            return store.decide_candidate(candidate_id, payload.decision)
+        except DocFlowStoreError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/docflow/relationships")
+    def docflow_relationships(
+        document_id: str | None = None,
+        media_id: str | None = None,
+        placement_record_id: str | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        store = getattr(app.state.docflow, "store", None)
+        if store is None:
+            return {"items": []}
+        return {"items": store.list_relationships(document_id=document_id, media_id=media_id, placement_record_id=placement_record_id, limit=limit)}
+
+    @app.get("/api/docflow/jobs/{job_id}/archive")
+    def download_docflow_job_archive(job_id: str) -> FileResponse:
+        store = getattr(app.state.docflow, "store", None)
+        archive = store.archive_for_job(job_id) if store else None
+        output_root = Path(app.state.docflow.output_dir).resolve()
+        if not archive or not archive.is_file() or not archive.resolve().is_relative_to(output_root):
+            raise HTTPException(status_code=404, detail="找不到该版本的 DocFlow 归档")
+        return FileResponse(archive, media_type="application/gzip", filename=archive.name)
 
     @app.get("/api/docflow/media/{media_id}/download")
     def download_docflow_archive(media_id: str) -> FileResponse:

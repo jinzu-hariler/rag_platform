@@ -42,6 +42,13 @@ const docflowPreviewUrl = ref('')
 const docflowProgress = ref({ stage: 'idle', label: '', percent: 0 })
 const docflowRecords = ref({ items: [], total: 0, page: 1, page_size: 20, database: '' })
 const docflowRecordPage = ref(1)
+const docflowDocuments = ref([])
+const docflowVersionTarget = ref('')
+const docflowVersionDialog = ref(false)
+const docflowVersionRows = ref([])
+const docflowVersionDocument = ref(null)
+const docflowRelationshipRows = ref([])
+const docflowRelationshipDocumentId = ref('')
 let scanPollTimer = null
 let wasScanRunning = false
 
@@ -93,6 +100,9 @@ async function loadClaims() {
 async function loadDocflowRecords() {
   docflowRecords.value = await api(`/api/docflow/records?page=${docflowRecordPage.value}&page_size=20`)
 }
+async function loadDocflowDocuments() {
+  docflowDocuments.value = (await api('/api/docflow/documents')).items
+}
 async function loadReviews() {
   reviews.value = await api(`/api/reviews?status=pending&search=${encodeURIComponent(reviewSearch.value)}`)
 }
@@ -108,7 +118,7 @@ async function pollScan() {
 async function refreshAll() {
   loading.value = true
   error.value = ''
-  try { await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadReviews(), loadDocflowRecords()]) }
+  try { await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadReviews(), loadDocflowRecords(), loadDocflowDocuments()]) }
   catch (err) { error.value = err.message }
   finally { loading.value = false }
 }
@@ -116,6 +126,7 @@ function switchView(view) {
   activeView.value = view
   if (view === 'reviews') loadReviews()
   if (view === 'claims') loadDocflowRecords()
+  if (view === 'docflow') loadDocflowDocuments()
 }
 function selectDocflowFile(event) {
   const file = event.target.files?.[0] || null
@@ -133,6 +144,7 @@ async function submitDocflow() {
   form.append('file', docflowFile.value)
   form.append('target', docflowTarget.value)
   if (docflowMediaId.value.trim()) form.append('media_id', docflowMediaId.value.trim())
+  if (docflowVersionTarget.value) form.append('version_of_document_id', docflowVersionTarget.value)
   try {
     const payload = await new Promise((resolve, reject) => {
       const request = new XMLHttpRequest()
@@ -160,7 +172,7 @@ async function submitDocflow() {
     if (job.status !== 'completed') throw new Error(job.error || '文件处理失败')
     docflowProgress.value = job.progress || { stage: 'completed', label: '处理完成', percent: 100 }
     docflowResult.value = job.result
-    await loadDocflowRecords()
+    await Promise.all([loadDocflowRecords(), loadDocflowDocuments()])
     ElMessage.success('文件处理完成')
   } catch (err) { ElMessage.error(err.message || '处理失败') }
   finally { docflowRunning.value = false }
@@ -172,6 +184,58 @@ function processStatusLabel(status) {
 }
 function downloadDocflowArchive() {
   if (docflowResult.value?.archive_url) window.location.assign(docflowResult.value.archive_url)
+}
+function candidateLabel(type) {
+  return ({ exact_duplicate: '文件完全重复', near_duplicate: '近似重复', supplement: '字段互补', conflict: '字段冲突', low_confidence: '低置信度' })[type] || type
+}
+function candidateType(type) {
+  return ({ exact_duplicate: 'warning', near_duplicate: 'info', supplement: 'success', conflict: 'danger', low_confidence: 'warning' })[type] || 'info'
+}
+function candidateDecisionLabel(status) {
+  return ({ pending: '待审核', confirmed: '已确认', rejected: '已拒绝' })[status] || status
+}
+function sourceSummary(source) {
+  if (!source) return '无来源证据'
+  if (typeof source === 'string') return source
+  if (source.url) return `${source.title || source.url}${source.evidence ? `：${source.evidence}` : ''}`
+  if (source.evidence) return `${source.kind || '来源'}：${source.evidence}`
+  const entries = Object.entries(source).slice(0, 3).map(([field, item]) => `${field}：${item?.evidence || item?.url || item?.kind || '有记录'}`)
+  return entries.join('；') || '来源证据已保存'
+}
+async function decideDocflowCandidate(candidate, decision) {
+  try {
+    await api(`/api/docflow/candidates/${encodeURIComponent(candidate.candidate_id)}/decision`, { method: 'POST', body: JSON.stringify({ decision }) })
+    if (docflowResult.value?.document_id) {
+      docflowResult.value.candidates = (await api(`/api/docflow/candidates?document_id=${encodeURIComponent(docflowResult.value.document_id)}&version_id=${encodeURIComponent(docflowResult.value.version_id)}`)).items
+      await loadDocflowRelationships(docflowResult.value.document_id)
+    }
+    await Promise.all([loadDocflowRecords(), loadDocflowDocuments()])
+    ElMessage.success(decision === 'confirmed' ? '关联已确认' : '候选已拒绝')
+  } catch (err) { ElMessage.error(err.message || '候选处理失败') }
+}
+async function showDocflowVersions(document) {
+  try {
+    docflowVersionDocument.value = document
+    docflowVersionRows.value = (await api(`/api/docflow/documents/${encodeURIComponent(document.document_id)}/versions`)).items
+    docflowVersionDialog.value = true
+  } catch (err) { ElMessage.error(err.message || '读取版本历史失败') }
+}
+async function rollbackDocflowVersion(version) {
+  try {
+    await ElMessageBox.confirm(`将当前版本回滚到 v${version.version_number}。系统会保留原版本，并创建新的回滚版本。`, '回滚 DocFlow 文档', { type: 'warning', confirmButtonText: '创建回滚版本', cancelButtonText: '取消' })
+    await api(`/api/docflow/documents/${encodeURIComponent(docflowVersionDocument.value.document_id)}/rollback`, {
+      method: 'POST', body: JSON.stringify({ target_version_id: version.version_id }),
+    })
+    docflowVersionRows.value = (await api(`/api/docflow/documents/${encodeURIComponent(docflowVersionDocument.value.document_id)}/versions`)).items
+    await Promise.all([loadDocflowRecords(), loadDocflowDocuments()])
+    ElMessage.success('已创建回滚版本')
+  } catch (err) { if (err !== 'cancel') ElMessage.error(err.message || '回滚失败') }
+}
+async function loadDocflowRelationships(documentId) {
+  docflowRelationshipDocumentId.value = documentId
+  try {
+    docflowRelationshipRows.value = (await api(`/api/docflow/relationships?document_id=${encodeURIComponent(documentId)}`)).items
+  } catch (err) { ElMessage.error(err.message || '读取跨文档来源失败') }
 }
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`
@@ -353,6 +417,7 @@ onUnmounted(() => {
           <div class="docflow-controls">
             <label class="docflow-file-picker"><el-icon><UploadFilled /></el-icon><span>{{ docflowFile?.name || '选择文件' }}</span><input type="file" accept=".png,.jpg,.jpeg,.webp,.bmp,.pdf,.docx,.xlsx,.pptx,.txt,.md,.html" @change="selectDocflowFile"></label>
             <el-select v-model="docflowTarget" aria-label="上传入口" class="docflow-target"><el-option label="自动识别" value="auto" /><el-option label="媒体资料" value="media" /><el-option label="知识库资料" value="knowledge_base" /><el-option label="媒体 + 知识库" value="both" /></el-select>
+            <el-select v-model="docflowVersionTarget" aria-label="文档版本" class="docflow-version-target" filterable placeholder="新建文档"><el-option label="新建逻辑文档" value="" /><el-option v-for="item in docflowDocuments" :key="item.document_id" :label="`${item.filename} · v${item.version_number} · ${item.document_id.slice(0, 12)}`" :value="item.document_id" /></el-select>
             <el-input v-model="docflowMediaId" aria-label="媒体 ID" placeholder="媒体 ID（可选）" class="docflow-media-id" />
             <el-button type="primary" :loading="docflowRunning" :disabled="!docflowFile" @click="submitDocflow"><el-icon><Finished /></el-icon>处理文件</el-button>
           </div>
@@ -367,7 +432,7 @@ onUnmounted(() => {
         <template v-if="docflowResult">
           <section class="docflow-result-head">
             <div><div class="docflow-kicker">处理结果</div><h2>{{ docflowResult.filename }}</h2><p>文档 ID <code>{{ docflowResult.document_id }}</code><span v-if="docflowResult.version_id"> · 版本 ID <code>{{ docflowResult.version_id }}</code></span></p></div>
-            <el-button v-if="docflowResult.archive_url" type="primary" @click="downloadDocflowArchive"><el-icon><Download /></el-icon>下载媒体包</el-button>
+            <div class="toolbar-actions"><el-button plain @click="showDocflowVersions(docflowResult)">版本历史</el-button><el-button v-if="docflowResult.archive_url" type="primary" @click="downloadDocflowArchive"><el-icon><Download /></el-icon>下载媒体包</el-button></div>
           </section>
           <section class="docflow-summary">
             <div class="docflow-summary-row"><span>路由目标</span><div><el-tag v-for="target in docflowResult.route.targets" :key="target" effect="plain" type="success">{{ routeLabel(target) }}</el-tag><el-tag v-if="!docflowResult.route.targets.length" effect="plain" type="warning">待确认</el-tag></div></div>
@@ -377,6 +442,27 @@ onUnmounted(() => {
             <div class="docflow-summary-row"><span>TOS 原件</span><div class="docflow-summary-detail"><el-tag :type="processStatusType(docflowResult.processing.tos_upload.status)" effect="plain">{{ processStatusLabel(docflowResult.processing.tos_upload.status) }}</el-tag><a v-if="docflowResult.processing.tos_upload.uri" :href="docflowResult.processing.tos_upload.uri">{{ docflowResult.processing.tos_upload.uri }}</a><p v-else>{{ docflowResult.processing.tos_upload.reason }}</p></div></div>
             <div v-if="docflowResult.media_id" class="docflow-summary-row"><span>媒体记录</span><div><code>{{ docflowResult.media_id }}</code><p>{{ docflowResult.media_name || '媒体名称尚未识别' }} · {{ docflowResult.media_created ? '已新建' : '已匹配' }}</p></div></div>
             <div v-if="docflowResult.placement_record_ids?.length" class="docflow-summary-row"><span>点位记录 ID</span><div class="docflow-id-list"><code v-for="id in docflowResult.placement_record_ids" :key="id">{{ id }}</code></div></div>
+          </section>
+          <section class="docflow-section">
+            <div class="docflow-section-heading"><div><h3>重复与冲突候选</h3><p>只有人工确认后才会建立跨文档关联，不会自动覆盖字段</p></div></div>
+            <div v-for="candidate in docflowResult.candidates" :key="candidate.candidate_id" class="docflow-candidate">
+              <div class="docflow-candidate-head"><div><el-tag :type="candidateType(candidate.candidate_type)" effect="plain">{{ candidateLabel(candidate.candidate_type) }}</el-tag><el-tag effect="plain">{{ candidateDecisionLabel(candidate.status) }}</el-tag><span>置信分 {{ Math.round((candidate.score || 0) * 100) }}%</span></div><div v-if="candidate.status === 'pending'" class="toolbar-actions"><el-button size="small" type="success" plain @click="decideDocflowCandidate(candidate, 'confirmed')">确认关联</el-button><el-button size="small" type="danger" plain @click="decideDocflowCandidate(candidate, 'rejected')">拒绝</el-button></div></div>
+              <p>{{ candidate.reason }}</p>
+              <small>匹配来源：{{ candidate.matched_filename }} · v{{ candidate.matched_version_number }} · {{ candidate.matched_document_id }}</small>
+              <div v-for="(match, index) in candidate.details?.placements || []" :key="`${candidate.candidate_id}-${index}`" class="docflow-candidate-match">
+                <strong>{{ match.new_placement_name || '未命名点位' }} ↔ {{ match.matched_placement_name || '未命名点位' }}</strong>
+                <div v-for="difference in match.field_differences" :key="`${difference.field}-${difference.new_value}`" class="docflow-difference">
+                  <b>{{ difference.field }}</b><span>新：{{ difference.new_value }} <small>{{ sourceSummary(difference.new_source) }}</small></span><span>已有：{{ difference.matched_value }} <small>{{ sourceSummary(difference.matched_source) }}</small></span>
+                </div>
+                <small v-if="match.new_only_fields?.length">新资料补充字段：{{ match.new_only_fields.join('、') }}</small><small v-if="match.matched_only_fields?.length">已有资料独有字段：{{ match.matched_only_fields.join('、') }}</small>
+              </div>
+            </div>
+            <el-empty v-if="!docflowResult.candidates?.length" description="没有发现重复、近似或冲突候选" :image-size="48" />
+          </section>
+          <section class="docflow-section">
+            <div class="docflow-section-heading"><div><h3>已确认的跨文档来源</h3><p>仅展示人工确认的媒体或点位关联</p></div><el-button text @click="loadDocflowRelationships(docflowResult.document_id)"><el-icon><Refresh /></el-icon>查询来源</el-button></div>
+            <div v-for="item in docflowRelationshipRows" :key="item.relation_id" class="docflow-relation-row"><div><b>{{ item.new_filename }} · {{ item.new_placement_name || item.new_version_id }}</b><small>{{ item.new_document_id }} · {{ item.new_version_id }}</small><small>{{ sourceSummary(item.new_field_sources) }}</small></div><el-icon><ArrowRight /></el-icon><div><b>{{ item.matched_filename }} · {{ item.matched_placement_name || item.matched_version_id }}</b><small>{{ item.matched_document_id }} · {{ item.matched_version_id }}</small><small>{{ sourceSummary(item.matched_field_sources) }}</small></div></div>
+            <el-empty v-if="docflowRelationshipDocumentId === docflowResult.document_id && !docflowRelationshipRows.length" description="该文档目前没有已确认的跨文档关联" :image-size="48" />
           </section>
           <section class="docflow-section">
             <div class="docflow-section-heading"><div><h3>粗提取字段</h3><p>只显示原件支持且通过引句核对的字段</p></div></div>
@@ -435,13 +521,14 @@ onUnmounted(() => {
               <section><h3>粗提取字段</h3><div v-for="item in row.extraction_fields" :key="`${item.field}-${item.value}`" class="docflow-record-fact"><b>{{ item.field }}</b><span>{{ item.value }}</span><small>{{ item.evidence }}</small></div><p v-if="!row.extraction_fields?.length" class="muted">没有非空粗提取字段</p></section>
               <section><h3>联网补充字段</h3><div v-for="item in row.web_supplement_fields" :key="`${item.field}-${item.value}-${item.source_url}`" class="docflow-record-fact"><b>{{ item.field }}</b><span>{{ item.value }}</span><a :href="item.source_url" target="_blank" rel="noreferrer">{{ item.source_title || item.source_url }}</a><small>{{ item.evidence }}</small></div><p v-if="!row.web_supplement_fields?.length" class="muted">没有可核验的公开字段</p></section>
               <section v-if="row.media_id"><h3>媒体服务 JSON</h3><pre class="docflow-json">{{ JSON.stringify(row.supplement_json, null, 2) }}</pre></section>
+              <section><h3>版本与关联</h3><div class="toolbar-actions"><el-button size="small" plain @click="showDocflowVersions(row)">版本历史 · v{{ row.version_number || '?' }}</el-button><el-button size="small" plain @click="loadDocflowRelationships(row.document_id)">查询已确认来源</el-button></div><div v-for="candidate in row.candidates || []" :key="candidate.candidate_id" class="docflow-candidate"><div class="docflow-candidate-head"><div><el-tag :type="candidateType(candidate.candidate_type)" effect="plain">{{ candidateLabel(candidate.candidate_type) }}</el-tag><el-tag effect="plain">{{ candidateDecisionLabel(candidate.status) }}</el-tag></div><div v-if="candidate.status === 'pending'" class="toolbar-actions"><el-button size="small" type="success" plain @click="decideDocflowCandidate(candidate, 'confirmed')">确认</el-button><el-button size="small" type="danger" plain @click="decideDocflowCandidate(candidate, 'rejected')">拒绝</el-button></div></div><p>{{ candidate.reason }}</p><small>{{ candidate.matched_filename }} · v{{ candidate.matched_version_number }} · {{ candidate.matched_document_id }}</small></div><template v-if="docflowRelationshipDocumentId === row.document_id"><div v-for="item in docflowRelationshipRows" :key="item.relation_id" class="docflow-relation-row"><span>{{ item.new_filename }} · {{ item.new_placement_name || item.new_version_id }}</span><el-icon><ArrowRight /></el-icon><span>{{ item.matched_filename }} · {{ item.matched_placement_name || item.matched_version_id }}</span></div><p v-if="!docflowRelationshipRows.length" class="muted">没有已确认的跨文档来源</p></template></section>
               <section><h3>服务目标与标识</h3><p>{{ row.route_targets.map(routeLabel).join(' + ') || '待确认' }}</p><p>文档 {{ row.document_id }} · 版本 {{ row.version_id }}</p><a v-if="row.tos_uri" :href="row.tos_uri">TOS 原件</a></section>
             </div></template></el-table-column>
-            <el-table-column label="文件" min-width="280"><template #default="{ row }"><div class="doc-cell"><div class="file-icon"><el-icon><Document /></el-icon></div><div><b>{{ row.filename }}</b><small>{{ row.document_id }} · {{ row.created_at }}</small></div></div></template></el-table-column>
+            <el-table-column label="文件" min-width="280"><template #default="{ row }"><div class="doc-cell"><div class="file-icon"><el-icon><Document /></el-icon></div><div><b>{{ row.filename }}</b><small>{{ row.document_id }} · v{{ row.version_number || '?' }}{{ row.is_current ? ' 当前' : '' }} · {{ row.created_at }}</small></div></div></template></el-table-column>
             <el-table-column label="服务类型" width="180"><template #default="{ row }"><div class="tag-stack"><el-tag v-for="target in row.route_targets" :key="target" effect="plain" :type="target === 'media' ? 'success' : 'info'">{{ routeLabel(target) }}</el-tag></div></template></el-table-column>
             <el-table-column label="处理状态" min-width="220"><template #default="{ row }"><div class="tag-stack"><el-tag :type="processStatusType(row.extraction_status)" size="small" effect="plain">粗提取 {{ processStatusLabel(row.extraction_status) }}</el-tag><el-tag :type="processStatusType(row.web_research_status)" size="small" effect="plain">联网 {{ processStatusLabel(row.web_research_status) }}</el-tag><el-tag :type="processStatusType(row.tos_upload_status)" size="small" effect="plain">TOS {{ processStatusLabel(row.tos_upload_status) }}</el-tag></div></template></el-table-column>
             <el-table-column label="媒体" min-width="190"><template #default="{ row }"><span v-if="row.media_id">{{ row.media_name || '未命名媒体' }}</span><span v-if="row.media_id" class="block-muted">{{ row.media_id }}</span><span v-else class="muted">{{ row.route_targets.includes('knowledge_base') ? '知识库记录' : '未建立媒体记录' }}</span></template></el-table-column>
-            <el-table-column label="结果" width="120"><template #default="{ row }"><el-button v-if="row.archive_url" text type="primary" tag="a" :href="row.archive_url">下载媒体包</el-button><span v-else class="muted">无媒体包</span></template></el-table-column>
+            <el-table-column label="结果" width="220"><template #default="{ row }"><el-button text type="primary" @click="showDocflowVersions(row)">版本历史</el-button><el-button v-if="row.archive_url" text type="primary" tag="a" :href="row.archive_url">下载媒体包</el-button><span v-else class="muted">无媒体包</span></template></el-table-column>
           </el-table>
           <div class="table-footer"><span>共 {{ docflowRecords.total }} 条</span><el-pagination v-model:current-page="docflowRecordPage" :page-size="docflowRecords.page_size" :total="docflowRecords.total" layout="prev, pager, next" @current-change="loadDocflowRecords" /></div>
         </div>
@@ -452,6 +539,7 @@ onUnmounted(() => {
 
     <el-dialog v-model="documentDialog" :title="documentDialogTitle" width="720px" destroy-on-close><el-form ref="documentFormRef" label-position="top"><el-form-item label="相对路径" required><el-input v-model="documentForm.relative_path" :disabled="Boolean(documentForm.doc_id)" placeholder="例如：行业新闻_文章标题.md（不写扩展名会自动补 .md）" /></el-form-item><el-form-item label="正文" required><el-input v-model="documentForm.content" type="textarea" :rows="16" placeholder="粘贴或输入 Markdown 原文" /></el-form-item></el-form><template #footer><el-button @click="documentDialog = false">取消</el-button><el-button type="primary" @click="saveDocument">保存文档</el-button></template></el-dialog>
     <el-dialog v-model="versionDialog" :title="`${versionDocument?.name || ''} · 版本历史`" width="680px"><el-table :data="versionRows" empty-text="没有版本记录"><el-table-column prop="version" label="版本" width="90"><template #default="{ row }"><el-tag :type="row.version === versionDocument?.version ? 'success' : 'info'">v{{ row.version }}{{ row.version === versionDocument?.version ? ' 当前' : '' }}</el-tag></template></el-table-column><el-table-column prop="created_at" label="创建时间" min-width="190" /><el-table-column prop="size_bytes" label="正文大小" width="110" /><el-table-column label="操作" width="110"><template #default="{ row }"><el-button text type="primary" :disabled="row.version === versionDocument?.version" @click="rollbackVersion(row)">回滚</el-button></template></el-table-column></el-table></el-dialog>
+    <el-dialog v-model="docflowVersionDialog" :title="`${docflowVersionDocument?.filename || ''} · DocFlow 版本历史`" width="900px"><el-table :data="docflowVersionRows" row-key="version_id" empty-text="没有版本记录"><el-table-column label="版本" width="110"><template #default="{ row }"><el-tag :type="row.is_current ? 'success' : 'info'">v{{ row.version_number }}{{ row.is_current ? ' 当前' : '' }}</el-tag></template></el-table-column><el-table-column label="版本关系" min-width="210"><template #default="{ row }"><span>父版本 {{ row.parent_version_id || '无' }}</span><small v-if="row.restored_from_version_id" class="block-muted">恢复自 {{ row.restored_from_version_id }}</small></template></el-table-column><el-table-column label="原件 SHA-256" min-width="210"><template #default="{ row }"><code>{{ row.content_sha256 }}</code></template></el-table-column><el-table-column prop="created_at" label="创建时间" min-width="180" /><el-table-column label="操作" width="180"><template #default="{ row }"><el-button v-if="row.archive_url" text type="primary" tag="a" :href="row.archive_url">下载包</el-button><el-button text type="primary" :disabled="row.is_current" @click="rollbackDocflowVersion(row)">回滚</el-button></template></el-table-column></el-table></el-dialog>
     <el-dialog v-model="scanProgressVisible" title="维护扫描进度" width="520px" :close-on-click-modal="false" :close-on-press-escape="false" :show-close="!dashboard.scan?.running">
       <div class="scan-dialog-copy">{{ dashboard.scan?.run_type === 'batch_scan' ? '正在处理已选文档' : dashboard.scan?.run_type === 'document_scan' ? '正在处理单篇文档' : dashboard.scan?.run_type === 'full_scan' ? '正在执行全量维护' : '正在执行增量维护' }}</div>
       <el-progress :percentage="dashboard.scan?.percent || 0" :status="dashboard.scan?.status === 'failed' ? 'exception' : dashboard.scan?.running ? undefined : 'success'" :stroke-width="12" />
