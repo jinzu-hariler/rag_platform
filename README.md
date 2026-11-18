@@ -170,7 +170,7 @@ docflow
 
 ## Screen 演示与开发服务
 
-9663 固定运行带版本标签的 Docker 镜像，不挂载项目源码；8663 从当前 `rag_agent` 工作目录挂载 `src/` 并启用热重载。开发端使用测试用 Screen SQLite、PostgreSQL `docflow_dev` 数据库、独立输出目录和 `docflow-dev` TOS 前缀。
+9663 固定运行带版本标签的 Docker 镜像，不挂载项目源码；8663 从当前 `rag_agent` 工作目录挂载 `src/` 并启用热重载。开发端使用测试用 Screen SQLite、PostgreSQL `docflow_dev` 数据库、独立输出目录和 `docflow-dev` TOS 前缀。两者共用当前 Git 仓库和配置的 PostgreSQL/TOS 服务，开发数据与演示数据通过数据库名、TOS 前缀和目录隔离。两个容器的 HTTP/HTTPS 出站流量默认走宿主机 `127.0.0.1:10808`，本机回环和 PostgreSQL 主机直接连接；可用 `SCREEN_PROXY` 和 `SCREEN_NO_PROXY` 覆盖。
 
 启动开发服务：
 
@@ -178,20 +178,19 @@ docflow
 ./script/start-screen-dev.sh
 ```
 
-Python 源码通过挂载目录自动重载；只有 Dockerfile 或项目依赖变化时才需重建开发镜像：
+Python 源码通过挂载目录自动重载。启动开发端不重建镜像；只有依赖或 Dockerfile 改动时才运行 `./script/build-screen-dev.sh`，构建流量默认走 `127.0.0.1:10808` 并重启开发容器。代理地址可通过 `SCREEN_BUILD_PROXY` 覆盖。在同一个工作目录中按以下顺序开发和发布，每次发布后再从 `main` 创建下一个开发分支。合并前先在开发分支提交已验收的改动：
 
 ```bash
-docker compose -f deploy/screen-compose.yaml -p rag-agent-screen build screen-test
+git switch dev/v1
+./script/start-screen-dev.sh
+# 在 8663 开发并完成验收
+git switch main
+git merge --no-ff dev/v1
+./script/deploy-screen-release.sh v1.1
+git switch -c dev/v2
 ```
 
-在开发分支完成验收并合并到 `main` 后，从 `main` 发布新镜像。脚本会检查分支和已提交源码、构建版本标签、替换 9663 容器、等待健康检查通过，再创建对应 Git tag：
-
-```bash
-./script/deploy-screen-release.sh v2.0
-git switch -c dev/v3
-```
-
-部署脚本会把当前演示镜像记录在本机 `.env`，后续 Compose 重启仍使用该版本。已发布镜像可用于回滚；例如恢复 v1.0：
+仓库已有 `v1.0` 标签和演示镜像，因此当前 `dev/v1` 验收后使用下一个未占用版本号（示例为 `v1.1`）。后续版本沿用相同流程：验收 `dev/v2`，合并到 `main`，发布 `v2.0`，再创建 `dev/v3`。发布脚本只接受 `main` 上干净且已提交的 Docker 构建输入，为镜像记录 Git commit；只有 9663 健康检查通过后才写入 Git tag 和本机 `.env`。若新容器未通过检查，脚本会自动重建并检查之前运行的镜像。已发布镜像也可手动回滚，例如恢复 v1.0：
 
 ```bash
 sed -i 's/^SCREEN_DEMO_IMAGE=.*/SCREEN_DEMO_IMAGE=rag-agent-screen:v1.0/' .env

@@ -15,9 +15,13 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY pyproject.toml ./
+RUN python -m pip install --no-cache-dir 'setuptools>=68' \
+    && python -c 'import tomllib; print(" ".join(tomllib.load(open("pyproject.toml", "rb"))["project"]["dependencies"]))' \
+        | xargs python -m pip install --no-cache-dir
+
 COPY src ./src
 COPY resources ./resources
-RUN python -m pip install --no-cache-dir . \
+RUN python -m pip install --no-deps --no-build-isolation . \
     && useradd --uid 1000 --create-home screen
 
 USER 1000:1000
