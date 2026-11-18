@@ -194,6 +194,7 @@ git switch -c dev/v3
 部署脚本会把当前演示镜像记录在本机 `.env`，后续 Compose 重启仍使用该版本。已发布镜像可用于回滚；例如恢复 v1.0：
 
 ```bash
+sed -i 's/^SCREEN_DEMO_IMAGE=.*/SCREEN_DEMO_IMAGE=rag-agent-screen:v1.0/' .env
 SCREEN_DEMO_IMAGE=rag-agent-screen:v1.0 docker compose --env-file .env \
   -f deploy/screen-compose.yaml -p rag-agent-screen \
   up -d --no-build --force-recreate screen-demo
