@@ -750,54 +750,77 @@ def _split_pdf_markdown(text: str, limit: int) -> list[str]:
     return packed or [text]
 
 
-def _pdf_extraction_client(
+def _docflow_text_client(
     client: Any,
-) -> tuple[Any, str, int, int, int, int]:
-    model = os.environ.get("DOCFLOW_PDF_LLM_MODEL", "").strip() or os.environ.get(
-        "OPENAI_IMAGE_MODEL", "gpt-6.1-sol",
-    ).strip()
+    *,
+    fallback_model: str | None = None,
+) -> tuple[Any, str | None, int]:
+    settings = getattr(client, "settings", None)
+    model = os.environ.get("DOCFLOW_PDF_LLM_MODEL", "").strip() or fallback_model or getattr(
+        settings, "model", None,
+    ) or os.environ.get("OPENAI_MODEL", "").strip() or None
     base_url = os.environ.get("DOCFLOW_PDF_LLM_BASE_URL", "").strip()
     api_key = os.environ.get("DOCFLOW_PDF_LLM_API_KEY", "").strip()
     wire_api = os.environ.get("DOCFLOW_PDF_LLM_WIRE_API", "").strip()
     try:
         timeout = max(30, min(int(os.environ.get("DOCFLOW_PDF_LLM_TIMEOUT_SECONDS", "180")), 900))
-        chunk_chars = max(2000, min(int(os.environ.get("DOCFLOW_PDF_LLM_CHUNK_CHARS", "16000")), 40000))
-        workers = max(1, min(int(os.environ.get("DOCFLOW_PDF_LLM_WORKERS", "1")), 6))
-        retries = max(0, min(int(os.environ.get("DOCFLOW_PDF_LLM_RETRIES", "1")), 2))
     except ValueError:
-        timeout, chunk_chars, workers, retries = 180, 16000, 1, 1
+        timeout = 180
 
-    settings = getattr(client, "settings", None)
     if base_url or api_key:
+        if not isinstance(settings, ModelSettings):
+            # Keep injected test/custom clients intact; production clients carry
+            # ModelSettings and can be safely rebuilt for the dedicated endpoint.
+            return client, None, timeout
         resolved_base = base_url or getattr(settings, "base_url", "")
         resolved_key = api_key or getattr(settings, "api_key", "")
         if not resolved_base or not resolved_key:
-            raise DocFlowError("PDF 抽取模型配置需要同时提供 DOCFLOW_PDF_LLM_BASE_URL 和 DOCFLOW_PDF_LLM_API_KEY")
-        resolved_wire = wire_api or ("chat_completions" if model.casefold().startswith("deepseek") else "auto")
+            raise DocFlowError("文本模型配置需要同时提供 DOCFLOW_PDF_LLM_BASE_URL 和 DOCFLOW_PDF_LLM_API_KEY")
+        resolved_wire = wire_api or ("chat_completions" if (model or "").casefold().startswith("deepseek") else "auto")
         if isinstance(settings, ModelSettings):
             settings = dataclasses.replace(
                 settings,
                 base_url=resolved_base.rstrip("/"),
                 api_key=resolved_key,
-                model=model,
+                model=model or settings.model,
                 wire_api=resolved_wire,
                 timeout_seconds=timeout,
-                extract_model=model,
-                review_model=model,
+                extract_model=model or settings.model,
+                review_model=model or settings.model,
             )
         else:
             settings = ModelSettings(
-                base_url=resolved_base.rstrip("/"), api_key=resolved_key, model=model,
+                base_url=resolved_base.rstrip("/"), api_key=resolved_key, model=model or "deepseek-chat",
                 wire_api=resolved_wire, timeout_seconds=timeout,
-                extract_model=model, review_model=model,
+                extract_model=model or "deepseek-chat", review_model=model or "deepseek-chat",
             )
         client = OpenAICompatibleClient(settings)
     elif isinstance(settings, ModelSettings):
         settings = dataclasses.replace(
-            settings, model=model, timeout_seconds=timeout,
-            wire_api=wire_api or ("chat_completions" if model.casefold().startswith("deepseek") else settings.wire_api),
+            settings,
+            model=model or settings.model,
+            timeout_seconds=timeout if os.environ.get("DOCFLOW_PDF_LLM_TIMEOUT_SECONDS") else settings.timeout_seconds,
+            wire_api=wire_api or (
+                "chat_completions" if (model or "").casefold().startswith("deepseek") else settings.wire_api
+            ),
         )
-        client = OpenAICompatibleClient(settings)
+        if settings != getattr(client, "settings", None):
+            client = OpenAICompatibleClient(settings)
+    return client, model, timeout
+
+
+def _pdf_extraction_client(
+    client: Any,
+) -> tuple[Any, str, int, int, int, int]:
+    fallback_model = os.environ.get("OPENAI_IMAGE_MODEL", "gpt-6.1-sol").strip()
+    client, selected_model, timeout = _docflow_text_client(client, fallback_model=fallback_model)
+    model = selected_model or fallback_model
+    try:
+        chunk_chars = max(2000, min(int(os.environ.get("DOCFLOW_PDF_LLM_CHUNK_CHARS", "16000")), 40000))
+        workers = max(1, min(int(os.environ.get("DOCFLOW_PDF_LLM_WORKERS", "1")), 6))
+        retries = max(0, min(int(os.environ.get("DOCFLOW_PDF_LLM_RETRIES", "1")), 2))
+    except ValueError:
+        chunk_chars, workers, retries = 16000, 1, 1
     return client, model, timeout, chunk_chars, workers, retries
 
 
@@ -1164,7 +1187,14 @@ class DocFlowProcessor:
         detail = f"；模型错误：{'；'.join(errors[-2:])}" if errors else ""
         raise DocFlowError("多格式文件无法由 gpt-6.1-sol 直接解析" + detail)
 
-    def _route(self, filename: str, text: str, selected: str) -> dict[str, Any]:
+    def _route(
+        self,
+        filename: str,
+        text: str,
+        selected: str,
+        *,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         allowed = {"auto", "media", "knowledge_base", "both"}
         if selected not in allowed:
             raise DocFlowError("上传入口只支持自动、媒体资料或知识库资料")
@@ -1214,14 +1244,25 @@ class DocFlowProcessor:
         client = self._get_client()
         if client:
             try:
+                client, model, _timeout = _docflow_text_client(client)
+                self._progress(
+                    progress_callback,
+                    "routing",
+                    f"正在调用 {model or '文本模型'} 判断路由",
+                    79,
+                )
+                options: dict[str, Any] = {"max_tokens": 500}
+                if model:
+                    options["model_name"] = model
                 raw = client.complete(
                     "Classify a document for routing. Return JSON with targets (media and/or knowledge_base), reason, and evidence. Use only the supplied filename and text.",
                     json.dumps({"filename": filename, "text": text[:12000]}, ensure_ascii=False),
-                    max_tokens=500,
+                    **options,
                 )
                 model_result = OpenAICompatibleClient._json_object(raw)
                 targets = [target for target in model_result.get("targets", []) if target in {"media", "knowledge_base"}]
                 if targets:
+                    self._progress(progress_callback, "routing", f"{model or '文本模型'} 路由判断完成", 80)
                     return {
                         "targets": list(dict.fromkeys(targets)), "confidence": "low",
                         "reason": [str(model_result.get("reason") or "LLM 路由建议"), str(model_result.get("evidence") or "")],
@@ -1308,15 +1349,18 @@ class DocFlowProcessor:
         extracted_fields: list[dict[str, Any]],
         *,
         seed_url: str | None = None,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if not media_name:
             return {"status": "not_applicable", "llm_used": False, "query": None, "pages": [], "fields": []}
         query = f"{media_name} official media website sponsorship advertising"
+        self._progress(progress_callback, "web_search", "正在调用 Tavily 搜索媒体官网", 83)
         search_result = self.web_searcher(query)
         urls = list(search_result.get("urls", [])) if isinstance(search_result, dict) else []
         if seed_url:
             urls.insert(0, seed_url)
-        pages: list[dict[str, Any]] = []
+        self._progress(progress_callback, "web_search", f"搜索完成，找到 {len(urls)} 个候选网页", 84)
+        candidates: list[tuple[int, str]] = []
         seen_roots: set[str] = set()
         for url in urls:
             parsed = urllib.parse.urlsplit(url)
@@ -1324,13 +1368,54 @@ class DocFlowProcessor:
             if not root or root in seen_roots:
                 continue
             seen_roots.add(root)
-            page = self.web_fetcher(url)
-            if page.get("status") == "fetched":
-                if _page_matches_media(media_name, str(page.get("title") or ""), str(page.get("page_text") or "")):
-                    pages.append(page)
-            if len(pages) == 4:
+            candidates.append((len(candidates), url))
+            if len(candidates) == 4:
                 break
+        pages_by_index: dict[int, dict[str, Any]] = {}
+        if candidates:
+            self._progress(
+                progress_callback,
+                "web_fetch",
+                f"正在并行抓取 {len(candidates)} 个官网页面",
+                85,
+            )
+            completed = 0
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(4, len(candidates)),
+                thread_name_prefix="docflow-web-fetch",
+            ) as executor:
+                futures = {
+                    executor.submit(self.web_fetcher, url): (index, url)
+                    for index, url in candidates
+                }
+                for future in concurrent.futures.as_completed(futures):
+                    index, url = futures[future]
+                    try:
+                        page = future.result()
+                    except Exception as exc:
+                        page = {"status": "request_failed", "reason": type(exc).__name__}
+                    if (
+                        isinstance(page, dict)
+                        and page.get("status") == "fetched"
+                        and _page_matches_media(
+                            media_name,
+                            str(page.get("title") or ""),
+                            str(page.get("page_text") or ""),
+                        )
+                    ):
+                        pages_by_index[index] = page
+                    completed += 1
+                    percent = 85 + round(completed / len(candidates) * 5)
+                    host = urllib.parse.urlsplit(url).hostname or "网页"
+                    self._progress(
+                        progress_callback,
+                        "web_fetch",
+                        f"官网页面抓取完成（{completed}/{len(candidates)}）：{host}",
+                        percent,
+                    )
+        pages = [pages_by_index[index] for index, _url in candidates if index in pages_by_index]
         if not pages:
+            self._progress(progress_callback, "web_research", "没有找到可访问的媒体官网页面", 94)
             return {
                 "status": "failed" if search_result.get("status") == "failed" else "no_pages",
                 "llm_used": False,
@@ -1342,8 +1427,20 @@ class DocFlowProcessor:
             }
         client = self._get_client()
         if not client:
+            self._progress(progress_callback, "web_research", "网页已抓取，文本模型不可用", 94)
             return {
                 "status": "llm_unavailable", "llm_used": False, "query": query,
+                "pages": [{key: value for key, value in page.items() if key != "page_text"} for page in pages],
+                "fields": [],
+                "placements": [],
+            }
+        try:
+            client, model, _timeout = _docflow_text_client(client)
+        except Exception as exc:
+            self._progress(progress_callback, "web_research", "文本模型配置不可用", 94)
+            return {
+                "status": "llm_failed", "llm_used": False, "query": query,
+                "reason": type(exc).__name__,
                 "pages": [{key: value for key, value in page.items() if key != "page_text"} for page in pages],
                 "fields": [],
                 "placements": [],
@@ -1377,13 +1474,23 @@ class DocFlowProcessor:
             ),
         }
         try:
+            self._progress(
+                progress_callback,
+                "web_research",
+                f"正在调用 {model or '文本模型'} 提取公开字段",
+                91,
+            )
+            options: dict[str, Any] = {"max_tokens": 1800}
+            if model:
+                options["model_name"] = model
             raw = client.complete(
                 "You are a web evidence extractor. Search results are not evidence. Use only the fetched page text supplied by the user. Return JSON only.",
                 json.dumps(user, ensure_ascii=False),
-                max_tokens=1800,
+                **options,
             )
             payload = OpenAICompatibleClient._json_object(raw)
         except Exception as exc:
+            self._progress(progress_callback, "web_research", f"{model or '文本模型'} 字段补充失败", 94)
             return {
                 "status": "llm_failed", "llm_used": True, "query": query,
                 "reason": type(exc).__name__,
@@ -1444,6 +1551,12 @@ class DocFlowProcessor:
                     if key not in existing:
                         verified.append(item)
                         existing.add(key)
+        self._progress(
+            progress_callback,
+            "web_research",
+            f"{model or '文本模型'} 字段补充完成，确认 {len(verified)} 个字段",
+            94,
+        )
         return {
             "status": "succeeded" if verified else "succeeded_no_fields",
             "llm_used": True,
@@ -1830,8 +1943,13 @@ class DocFlowProcessor:
                     "method": None,
                     "error": extraction_error,
                 }
-            route = self._route(safe_name, visible_text, target)
             self._progress(progress_callback, "routing", "正在判断路由", 78)
+            route = self._route(
+                safe_name,
+                visible_text,
+                target,
+                progress_callback=progress_callback,
+            )
             extracted_media_name, extracted_fields, placement_candidates = self._validated_fields(extraction, visible_text)
             media = None
             if "media" in route["targets"] and (
@@ -1841,11 +1959,12 @@ class DocFlowProcessor:
 
             self._progress(progress_callback, "tos", "正在写入 TOS", 82)
             upload_status = self.tos_uploader(source, media.get("media_id") if media else None, document_id, version_id)
-            self._progress(progress_callback, "researching", "正在联网搜索公开字段", 88)
+            self._progress(progress_callback, "researching", "准备联网搜索公开字段", 82)
             if media and extraction_status["status"] == "succeeded":
                 web_research = self._research_web(
                     media.get("media_name"), visible_text, extracted_fields,
                     seed_url=media.get("seed_url"),
+                    progress_callback=progress_callback,
                 )
             elif "media" in route["targets"] and extraction_status["status"] != "succeeded":
                 web_research = {"status": "skipped_extraction_failed", "llm_used": False, "query": None, "pages": [], "fields": []}

@@ -259,9 +259,9 @@ def test_progress_callback_reports_processing_stages(tmp_path: Path) -> None:
 
     processor.process_bytes(b"sample-image", "test1.png", progress_callback=progress.append)
 
-    assert [item["stage"] for item in progress] == [
-        "importing", "extracting", "routing", "tos", "researching", "packaging", "completed",
-    ]
+    stages = [item["stage"] for item in progress]
+    assert stages[:5] == ["importing", "extracting", "routing", "tos", "researching"]
+    assert {"web_search", "web_fetch", "web_research", "packaging", "completed"}.issubset(stages)
     assert progress[-1]["percent"] == 100
 
 
@@ -839,6 +839,50 @@ def test_pdf_extraction_uses_dedicated_deepseek_configuration(monkeypatch) -> No
     assert chunk_chars == 16000
     assert workers == 1
     assert retries == 1
+
+
+def test_text_routing_and_web_research_use_dedicated_deepseek(monkeypatch, tmp_path: Path) -> None:
+    original_client = docflow_module.OpenAICompatibleClient
+    calls = []
+
+    class CapturingClient:
+        def __init__(self, settings):
+            self.settings = settings
+
+        def complete(self, system, _user, *, max_tokens, model_name=None):
+            calls.append((system, self.settings.model, self.settings.base_url, model_name, max_tokens))
+            if system.startswith("Classify a document"):
+                return json.dumps({"targets": ["media"], "reason": "test", "evidence": "test"})
+            return json.dumps({"fields": []})
+
+        @staticmethod
+        def _json_object(value):
+            return original_client._json_object(value)
+
+    monkeypatch.setattr(docflow_module, "OpenAICompatibleClient", CapturingClient)
+    monkeypatch.setenv("DOCFLOW_PDF_LLM_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("DOCFLOW_PDF_LLM_API_KEY", "deepseek-test-key")
+    monkeypatch.setenv("DOCFLOW_PDF_LLM_MODEL", "deepseek-flash")
+    monkeypatch.setenv("DOCFLOW_PDF_LLM_WIRE_API", "chat_completions")
+    source_client = original_client(ModelSettings(
+        base_url="https://wawapii.com",
+        api_key="shared-test-key",
+        model="gpt-6.1-sol",
+        wire_api="chat_completions",
+    ))
+    processor = _processor(
+        tmp_path,
+        client_factory=lambda: source_client,
+    )
+
+    route = processor._route("ambiguous.pdf", "media kit", "auto")
+    research = processor._research_web("SLAS", SAMPLE_TEXT, [], seed_url=PAGE_URL)
+
+    assert route["targets"] == ["media"]
+    assert route["llm_used"] is True
+    assert research["status"] == "succeeded"
+    assert len(calls) == 2
+    assert all(call[1:4] == ("deepseek-flash", "https://api.deepseek.com", "deepseek-flash") for call in calls)
 
 
 def test_text_extraction_prompt_has_compact_json_contract_and_keeps_mineru_text() -> None:
