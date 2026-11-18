@@ -4,6 +4,7 @@ import io
 import json
 import sqlite3
 import tarfile
+import threading
 import zipfile
 from types import SimpleNamespace
 from pathlib import Path
@@ -883,6 +884,34 @@ def test_text_routing_and_web_research_use_dedicated_deepseek(monkeypatch, tmp_p
     assert research["status"] == "succeeded"
     assert len(calls) == 2
     assert all(call[1:4] == ("deepseek-flash", "https://api.deepseek.com", "deepseek-flash") for call in calls)
+
+
+def test_web_research_fetches_candidate_sites_concurrently(tmp_path: Path) -> None:
+    urls = ["https://publisher.example.com/", "https://publisher.example.net/"]
+    barrier = threading.Barrier(len(urls))
+
+    def fetch(url: str) -> dict:
+        barrier.wait(timeout=2)
+        return {
+            "candidate_url": url,
+            "final_url": url,
+            "status": "fetched",
+            "title": "SLAS Sponsorship Opportunities",
+            "fetched_at": "2026-11-18T00:00:00+00:00",
+            "page_text": "SLAS Sponsorship Opportunities",
+        }
+
+    processor = _processor(
+        tmp_path,
+        web_fetcher=fetch,
+        client_factory=lambda: None,
+    )
+    processor.web_searcher = lambda _query: {"status": "succeeded", "urls": urls}
+
+    result = processor._research_web("SLAS", SAMPLE_TEXT, [])
+
+    assert result["status"] == "llm_unavailable"
+    assert len(result["pages"]) == len(urls)
 
 
 def test_text_extraction_prompt_has_compact_json_contract_and_keeps_mineru_text() -> None:
