@@ -37,6 +37,8 @@ from web.docflow import (
 )
 from web.knowledge_sync import ArkKnowledgeSyncer, KnowledgeSyncError
 from web.docflow_store import DocFlowStoreError
+from web.tos_storage import router as tos_router
+from web.knowledge_cloud import router as knowledge_cloud_router
 
 
 WEB_ROOT = Path(__file__).resolve().parent
@@ -1237,6 +1239,8 @@ def create_app(
 ) -> FastAPI:
     context = ScreenContext(root or os.environ.get("RAG_SOURCE_ROOT", DEFAULT_ROOT), db, env_file)
     app = FastAPI(title="Screen 知识库维护平台", version="0.1.0")
+    app.include_router(tos_router)
+    app.include_router(knowledge_cloud_router)
     app.state.context = context
     app.state.docflow = DocFlowProcessor()
     context.docflow_store = app.state.docflow.store

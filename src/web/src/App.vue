@@ -1,6 +1,11 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import TosStorage from './components/TosStorage.vue'
+import KnowledgeCloud from './components/KnowledgeCloud.vue'
+
+const tosStorage = ref(null)
+const knowledgeCloud = ref(null)
 
 const activeView = ref('docflow')
 const loading = ref(false)
@@ -224,6 +229,7 @@ const navItems = [
   { key: 'reviews', label: '人工审批', icon: 'Warning', hint: '待处理队列' },
   { key: 'deletions', label: '待删除文件', icon: 'Delete', hint: '待删除与恢复保留' },
   { key: 'knowledgeSync', label: '知识库同步', icon: 'Upload', hint: '火山方舟同步状态' },
+  { key: 'tos', label: '火山云存储', icon: 'Cloudy', hint: 'TOS 连接与文件增删改查' },
 ]
 
 const viewMeta = computed(() => navItems.find((item) => item.key === activeView.value) || navItems[0])
@@ -279,9 +285,12 @@ async function loadKnowledgeSync() { knowledgeSync.value = await api('/api/docfl
 async function runKnowledgeSync() {
   kbSyncRunning.value = true
   try {
-    await api('/api/docflow/knowledge-sync', { method: 'POST' })
-    ElMessage.success('知识库同步完成')
+    const result = await api('/api/docflow/knowledge-sync', { method: 'POST' })
+    if (result.failed) ElMessage.warning('部分文档同步失败，请查看同步记录')
+    else if (!result.eligible) ElMessage.info('本地没有通过维护门禁的待发布文档，本次未发布任何文件')
+    else ElMessage.success('知识库同步完成')
     await loadKnowledgeSync()
+    await knowledgeCloud.value?.reload()
   } catch (err) { ElMessage.error(err.message) }
   finally { kbSyncRunning.value = false }
 }
@@ -325,6 +334,8 @@ async function refreshCurrentView() {
       await loadPendingDeleteRecords()
     } else if (activeView.value === 'knowledgeSync') {
       await loadKnowledgeSync()
+    } else if (activeView.value === 'tos') {
+      await tosStorage.value?.reload()
     } else {
       await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadPendingDeleteRecords()])
     }
@@ -799,7 +810,7 @@ onUnmounted(() => {
     </aside>
 
     <main class="main-stage">
-      <header class="topbar"><div><div class="eyebrow">{{ activeView === 'docflow' ? 'DOCFLOW / ROUTING OPS' : 'SCREEN / KNOWLEDGE OPS' }}</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台{{ dashboard.scan.run_type === 'incremental_scan' ? '增量' : dashboard.scan.run_type === 'document_scan' ? '单篇' : dashboard.scan.run_type === 'batch_scan' ? '批量' : '全量' }}扫描中 {{ dashboard.scan.percent || 0 }}%</el-tag><el-tag v-else-if="dashboard.scan?.status === 'interrupted'" type="danger" size="small" effect="plain" class="scan-badge">上次扫描已中断</el-tag></p></div><div class="top-actions"><el-button v-if="dashboard.scan?.run_id" plain @click="openScanProgress"><el-icon><View /></el-icon>{{ dashboard.scan.running ? '查看扫描进度' : '最近扫描' }}</el-button><el-button circle text :loading="loading" @click="refreshCurrentView" title="刷新当前页面"><el-icon><Refresh /></el-icon></el-button><template v-if="activeView !== 'docflow' && activeView !== 'claims' && activeView !== 'deletions'"><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></template></div></header>
+      <header class="topbar"><div><div class="eyebrow">{{ activeView === 'docflow' ? 'DOCFLOW / ROUTING OPS' : 'SCREEN / KNOWLEDGE OPS' }}</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台{{ dashboard.scan.run_type === 'incremental_scan' ? '增量' : dashboard.scan.run_type === 'document_scan' ? '单篇' : dashboard.scan.run_type === 'batch_scan' ? '批量' : '全量' }}扫描中 {{ dashboard.scan.percent || 0 }}%</el-tag><el-tag v-else-if="dashboard.scan?.status === 'interrupted'" type="danger" size="small" effect="plain" class="scan-badge">上次扫描已中断</el-tag></p></div><div class="top-actions"><el-button v-if="dashboard.scan?.run_id" plain @click="openScanProgress"><el-icon><View /></el-icon>{{ dashboard.scan.running ? '查看扫描进度' : '最近扫描' }}</el-button><el-button circle text :loading="loading" @click="refreshCurrentView" title="刷新当前页面"><el-icon><Refresh /></el-icon></el-button><template v-if="activeView !== 'docflow' && activeView !== 'claims' && activeView !== 'deletions' && activeView !== 'tos'"><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></template></div></header>
       <el-alert v-if="error" :title="error" type="error" show-icon closable @close="error = ''" class="page-alert" />
 
       <section v-if="activeView === 'dashboard'" class="view-content dashboard-view">
@@ -945,7 +956,11 @@ onUnmounted(() => {
         </section>
       </section>
 
+      <TosStorage v-else-if="activeView === 'tos'" ref="tosStorage" />
+
       <section v-else-if="activeView === 'knowledgeSync'" class="view-content knowledge-sync-view">
+        <KnowledgeCloud ref="knowledgeCloud" />
+        <el-alert v-if="knowledgeSync.latest_run && !knowledgeSync.latest_run.summary?.eligible" title="最近发布任务没有符合条件的本地文档（0 篇）；任务完成不代表发生了同步，也不代表知识库已连通。云端连接以本页上方实时检查为准。" type="info" :closable="false" show-icon />
         <div class="integrity-page-heading"><div><h2>火山方舟知识库同步</h2><p>仅同步通过维护门禁的知识库当前版本。</p></div><el-button type="primary" :loading="kbSyncRunning" @click="runKnowledgeSync"><el-icon><Refresh /></el-icon>立即同步</el-button></div>
         <section class="content-panel sync-run-summary"><div><small>最近任务</small><strong><el-tag v-if="knowledgeSync.latest_run" :type="syncStatusType(knowledgeSync.latest_run.status)" effect="plain">{{ syncStatusLabel(knowledgeSync.latest_run.status) }}</el-tag><span v-else>尚无记录</span></strong></div><div><small>开始时间</small><strong>{{ knowledgeSync.latest_run?.started_at || '—' }}</strong></div><div><small>结果</small><strong>{{ JSON.stringify(knowledgeSync.latest_run?.summary || {}) }}</strong></div><p v-if="knowledgeSync.latest_run?.error">{{ knowledgeSync.latest_run.error }}</p></section>
         <section class="content-panel sync-object-list"><div class="panel-heading"><div><h2>文档同步状态</h2><p>按文章版本显示原件、知识库及远端清理状态</p></div><el-tag effect="plain">{{ knowledgeSync.objects.length }} 个版本</el-tag></div><el-table :data="knowledgeSync.objects" row-key="version_id" empty-text="还没有同步过的知识库文档"><el-table-column prop="filename" label="文件名" min-width="280" show-overflow-tooltip /><el-table-column prop="document_id" label="文档 ID" min-width="230" /><el-table-column label="版本" min-width="110"><template #default="{ row }">{{ knowledgeVersionLabel(row.version_id) }}</template></el-table-column><el-table-column label="状态" width="160"><template #default="{ row }"><el-tag :type="syncStatusType(row.status)" effect="plain">{{ syncStatusLabel(row.status) }}</el-tag></template></el-table-column><el-table-column prop="last_synced_at" label="最近同步" min-width="200" /><el-table-column prop="reason" label="说明" min-width="260" show-overflow-tooltip /></el-table></section>
