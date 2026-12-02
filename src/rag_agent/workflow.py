@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 from .catalog import LocalDocumentCatalog, utc_now
 from .maintenance import MaintenancePipeline, MaintenanceStore
+from .models import ReconcileReport
 from .volcengine import KnowledgeBaseOperationPlanner
 
 
@@ -20,10 +21,15 @@ def _document_labels(
     metadata: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
     claims = store.list_claims(doc_id=doc_id, limit=10000)
+    current_version = (metadata or {}).get("version")
+    current_version_id = None
+    if current_version is not None:
+        current_version_id = f"{doc_id}:v{current_version}"
+        claims = [claim for claim in claims if claim.version_id == current_version_id]
     claim_ids = {claim.claim_id for claim in claims}
     pending = [
         detail
-        for detail in store.pending_review_details(limit=10000)
+        for detail in (store.pending_review_details(limit=10000, version_id=current_version_id) if claim_ids else [])
         if detail["claim_id"] in claim_ids or detail.get("other_claim_id") in claim_ids
     ]
     override = (metadata or {}).get("maintenance_manual_label")
@@ -31,6 +37,8 @@ def _document_labels(
     if override and override_version == (metadata or {}).get("version", override_version):
         return [override], _claim_summaries(claims), pending
     labels: list[str] = []
+    if current_version is not None and (metadata or {}).get("article_duplicate_version") == current_version:
+        labels.append("duplicate")
     for task in pending:
         labels.append("pending_review")
         relation = task.get("proposed_relation")
@@ -41,13 +49,22 @@ def _document_labels(
 
     claim_summaries: list[dict[str, Any]] = []
     for claim in claims:
-        relation_types = {item["relation_type"] for item in store.relations_for(claim.claim_id)}
+        relations = [
+            relation for relation in store.relations_for(claim.claim_id)
+            # A prior version of the same article is history, not a competing
+            # article in the current knowledge base.
+            if not (
+                relation.get("related_doc_id") == doc_id
+                and relation.get("related_version_id") != current_version_id
+            )
+        ]
+        relation_types = {item["relation_type"] for item in relations}
         if "contradicts" in relation_types:
             labels.extend(("conflict", "contested"))
         if "supersedes" in relation_types and any(
             relation["relation_type"] == "supersedes"
             and relation["target_claim_id"] == claim.claim_id
-            for relation in store.relations_for(claim.claim_id)
+            for relation in relations
         ):
             labels.append("superseded")
         if "duplicate" in relation_types:
@@ -97,6 +114,11 @@ def process_changed_documents(
     max_documents: int | None = None,
     reconcile_relations: bool = True,
     document_ids: set[str] | None = None,
+    stage_callback: Callable[[str, str, int], None] | None = None,
+    scan_run_id: str | None = None,
+    reconciliation: ReconcileReport | None = None,
+    fast_markdown: bool = False,
+    candidate_version_ids: set[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Process changed source files and emit explicit provider operations.
 
@@ -107,9 +129,14 @@ def process_changed_documents(
     """
 
     planner = planner or KnowledgeBaseOperationPlanner()
-    reconciliation = catalog.reconcile()
+    if reconciliation is None:
+        reconciliation = catalog.reconcile(document_ids) if document_ids is not None else catalog.reconcile()
     deferred_deleted: list[str] = []
-    for record in catalog.list(lifecycle="active"):
+    active_records = (
+        catalog.list(lifecycle="active") if document_ids is None
+        else [record for record in (*reconciliation.modified, *reconciliation.unchanged) if record.lifecycle == "active"]
+    )
+    for record in active_records:
         if "to_delete" in record.metadata.get("maintenance_labels", []):
             catalog.soft_delete(record.doc_id)
             deferred_deleted.append(record.doc_id)
@@ -123,18 +150,22 @@ def process_changed_documents(
         changed = [(record, "added") for record in reconciliation.added]
         changed.extend((record, "modified") for record in reconciliation.modified)
         known_ids = {record.doc_id for record, _ in changed}
-        for record in catalog.list(lifecycle="active"):
+        for record in active_records:
             if record.doc_id in known_ids:
                 continue
-            if record.metadata.get("maintenance_needs_scan") is True:
+            if document_ids is not None or record.metadata.get("maintenance_needs_scan") is True:
                 changed.append((record, "modified"))
                 maintenance_modified += 1
                 maintenance_modified_ids.add(record.doc_id)
     if document_ids is not None:
         changed = [item for item in changed if item[0].doc_id in document_ids]
-    pipeline = MaintenancePipeline(catalog, store, agent)
+    pipeline = MaintenancePipeline(
+        catalog, store, agent, candidate_version_ids=candidate_version_ids,
+    )
     extraction_results: dict[str, dict[str, Any]] = {}
-    parallel_extraction = not force_all and len(changed) > 1
+    # In the fast incremental scan, publish each article's result before the
+    # next candidate lookup so two new articles in the same batch can match.
+    parallel_extraction = not force_all and not fast_markdown and len(changed) > 1
     if (force_all or parallel_extraction) and changed:
         worker_env = "RAG_FULL_SCAN_WORKERS" if force_all else "RAG_SCAN_WORKERS"
         default_workers = 8 if force_all else 4 if catalog.database.dialect == "postgresql" else 1
@@ -173,9 +204,16 @@ def process_changed_documents(
         try:
             extraction = extraction_results.get(record.doc_id) if (force_all or parallel_extraction) else None
             if extraction is None:
-                extraction = pipeline.extract_document(record.doc_id)
+                extraction = pipeline.extract_document(
+                    record.doc_id,
+                    fast_markdown=fast_markdown or (document_ids is not None and len(document_ids) == 1),
+                    stage_callback=stage_callback,
+                )
             if force_all and reconcile_relations and "error" not in extraction:
                 pipeline.reconcile_document_relations(record.doc_id)
+            latest = catalog.get(record.doc_id)
+            if latest.version == record.version:
+                record = latest
             labels, claim_summaries, pending = _document_labels(
                 store, record.doc_id, change_type,
                 {**record.metadata, "version": record.version},
@@ -208,6 +246,7 @@ def process_changed_documents(
         maintenance_gate = (
             "blocked" if scan_failed
             else "pending_review" if pending
+            else "blocked" if "duplicate" in labels
             else "ready"
         )
         metadata = {
@@ -217,11 +256,13 @@ def process_changed_documents(
             "maintenance_status": (
                 "scan_error" if scan_failed
                 else "pending_review" if pending
+                else "duplicate" if "duplicate" in labels
                 else "normal"
             ),
             "maintenance_attempted_version": record.version,
             "maintenance_attempted_at": extraction.get("extracted_at") or utc_now(),
             "pending_review_count": len(pending),
+            "maintenance_run_id": scan_run_id,
         }
         if metadata.get("maintenance_manual_label_version") != record.version:
             metadata.pop("maintenance_manual_label", None)
@@ -233,7 +274,7 @@ def process_changed_documents(
             metadata.pop("maintenance_needs_scan", None)
             metadata["maintenance_version"] = record.version
             metadata["maintenance_scanned_at"] = extraction.get("extracted_at") or utc_now()
-        record = catalog.update_metadata(record.doc_id, metadata)
+        record = catalog.update_metadata(record.doc_id, metadata, expected_version=record.version)
         operation = planner.plan_add_or_replace(
             record,
             labels=tuple(labels),
@@ -248,11 +289,8 @@ def process_changed_documents(
             for relation in store.relations_for(claim_id):
                 related_claim_ids.add(relation["source_claim_id"])
                 related_claim_ids.add(relation["target_claim_id"])
-        refresh_document_labels(
-            catalog,
-            store,
-            store.document_ids_for_claims(related_claim_ids),
-        )
+        related_doc_ids = store.document_ids_for_claims(related_claim_ids)
+        refresh_document_labels(catalog, store, related_doc_ids - {record.doc_id})
         documents.append({
             "change_type": change_type,
             "doc_id": record.doc_id,
@@ -313,6 +351,8 @@ def refresh_document_labels(
 
     for doc_id in sorted(doc_ids):
         record = catalog.get(doc_id)
+        if record.metadata.get("maintenance_needs_scan") is True:
+            continue
         change_type = "full_scan"
         labels, _, pending = _document_labels(
             store, doc_id, change_type,
@@ -330,11 +370,13 @@ def refresh_document_labels(
                 "maintenance_gate": (
                     "blocked" if record.metadata.get("maintenance_error")
                     else "pending_review" if pending
+                    else "blocked" if "duplicate" in labels
                     else "ready"
                 ),
                 "maintenance_status": (
                     "scan_error" if record.metadata.get("maintenance_error")
                     else "pending_review" if pending
+                    else "duplicate" if "duplicate" in labels
                     else "normal"
                 ),
                 "pending_review_count": len(pending),

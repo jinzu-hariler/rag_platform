@@ -7,8 +7,17 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
+
+from .knowledge_prompts import (
+    KNOWLEDGE_ARTICLE_REVIEW_PROMPT,
+    KNOWLEDGE_CLAIM_EXTRACTION_SYSTEM_PROMPT,
+    KNOWLEDGE_RELATION_SYSTEM_PROMPT,
+    claim_output_schema,
+    relation_output_schema,
+)
 
 
 class ModelConfigurationError(RuntimeError):
@@ -53,6 +62,7 @@ class ModelSettings:
     review_model: str | None = None
     extract_max_tokens: int = 1600
     review_max_tokens: int = 1800
+    extract_timeout_seconds: int = 30
 
     @classmethod
     def from_environment(cls, env_file: str | Path | None = ".env") -> "ModelSettings":
@@ -84,6 +94,7 @@ class ModelSettings:
             review_model=os.environ.get("OPENAI_REVIEW_MODEL") or model,
             extract_max_tokens=env_int("OPENAI_EXTRACT_MAX_TOKENS", 1600, 400, 8000),
             review_max_tokens=env_int("OPENAI_REVIEW_MAX_TOKENS", 1800, 400, 8000),
+            extract_timeout_seconds=env_int("OPENAI_EXTRACT_TIMEOUT_SECONDS", 30, 30, 30),
         )
 
 
@@ -132,6 +143,7 @@ class OpenAICompatibleClient:
         *,
         max_tokens: int = 3000,
         model_name: str | None = None,
+        request_timeout_seconds: int | None = None,
     ) -> str:
         selected_model = model_name or self.settings.model
         model = selected_model.casefold()
@@ -177,7 +189,8 @@ class OpenAICompatibleClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.settings.timeout_seconds) as response:
+            request_timeout = request_timeout_seconds or self.settings.timeout_seconds
+            with urllib.request.urlopen(request, timeout=request_timeout) as response:
                 if wire_api == "responses":
                     return self._read_responses_stream(response)
                 payload = json.loads(response.read().decode("utf-8"))
@@ -185,9 +198,16 @@ class OpenAICompatibleClient:
             detail = self._http_error_detail(exc)
             raise ModelRequestError(f"model endpoint {endpoint} returned HTTP {exc.code}: {detail}") from None
         except urllib.error.URLError as exc:
+            request_timeout = request_timeout_seconds or self.settings.timeout_seconds
+            reason = exc.reason
+            if isinstance(reason, TimeoutError) or "timed out" in str(reason).casefold():
+                raise ModelRequestError(f"model endpoint request timed out after {request_timeout} seconds") from None
             raise ModelRequestError(f"model endpoint connection failed: {exc.reason}") from None
-        except (TimeoutError, json.JSONDecodeError) as exc:
-            raise ModelRequestError(f"invalid model response: {type(exc).__name__}") from None
+        except TimeoutError:
+            request_timeout = request_timeout_seconds or self.settings.timeout_seconds
+            raise ModelRequestError(f"model endpoint request timed out after {request_timeout} seconds") from None
+        except json.JSONDecodeError:
+            raise ModelRequestError("invalid model response: response body is not valid JSON") from None
         if wire_api == "responses":
             content = payload.get("output_text")
             if not isinstance(content, str):
@@ -294,89 +314,105 @@ class OpenAICompatibleClient:
             raise ModelRequestError("model connection check returned an unexpected result")
         return result
 
-    def extract_claims(self, chunk: str, metadata: dict[str, Any]) -> list[dict[str, Any]]:
-        system = (
-            "Extract explicit, independently checkable factual claims from the source. "
-            "Do not decide whether they are true. Do not infer missing dates, scope, or facts. "
-            "Do not extract document wrapper metadata such as 日期、发布日期、来源、作者、标题、分类、"
-            "原文链接、URL or navigation/table headers as claims. "
-            "Do not extract slogans, lyrics, greetings, isolated fragments, or generic statements about '本文' or '该文档'. "
-            "The subject must be a concrete entity, the predicate must describe a meaningful relation, "
-            "and the object must be a concrete value or state. "
-            "Return each fact once; do not emit both a broad summary and a detailed restatement "
-            "of the same fact. Every quote must be copied exactly from the source text. Return JSON only."
-        )
-        schema = {
-            "claims": [{
-                "subject": "string",
-                "predicate": "string",
-                "object": "string",
-                "scope": {"description": "string"},
-                "market": "string or null",
-                "platform": "string or null",
-                "objective": "string or null",
-                "valid_from": "YYYY-MM-DD or null",
-                "valid_to": "YYYY-MM-DD or null",
-                "published_at": "YYYY-MM-DD or null",
-                "observed_at": "YYYY-MM-DD or null",
-                "authority_level": "official|primary|research|media|expert|opinion|unknown",
-                "confidence": 0.0,
-                "quote": "exact source excerpt",
-            }]
-        }
+    def extract_claim_bundle(
+        self, chunk: str, metadata: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
         user = json.dumps({
-            "output_schema": schema,
+            "output_schema": claim_output_schema(),
             "document_metadata": metadata,
             "source_text": chunk,
         }, ensure_ascii=False)
-        parsed = None
-        for attempt in range(3):
-            try:
-                parsed = self._json_object(self.complete(
-                    system,
-                    user,
-                    max_tokens=self.settings.extract_max_tokens,
-                    model_name=self.settings.extract_model,
-                ))
-                break
-            except ModelRequestError:
-                if attempt == 2:
-                    raise
-                time.sleep(0.8 * (attempt + 1))
-        assert parsed is not None
+        parsed = self._json_object(self.complete(
+            KNOWLEDGE_CLAIM_EXTRACTION_SYSTEM_PROMPT,
+            user,
+            max_tokens=self.settings.extract_max_tokens,
+            model_name=self.settings.extract_model,
+            request_timeout_seconds=min(self.settings.extract_timeout_seconds, 30),
+        ))
         claims = parsed.get("claims")
-        if not isinstance(claims, list):
-            raise ModelRequestError("claim extraction response has no claims array")
-        return [item for item in claims if isinstance(item, dict)]
+        if isinstance(claims, list):
+            items = claims
+        elif all(isinstance(parsed.get(field), str) for field in ("subject", "predicate", "object", "quote")):
+            # Some compatible providers return the one requested claim directly
+            # instead of wrapping it in {"claims": [...]}.
+            items = [parsed]
+        else:
+            raise ModelRequestError("claim extraction response has neither a claims array nor one valid claim")
+        normalized = [
+            normalized for item in items
+            if isinstance(item, dict)
+            and (normalized := self._normalize_claim_output(item, chunk)) is not None
+        ]
+        fast_raw = parsed.get("fast_match_fields")
+        fast_fields = {
+            key: str(fast_raw.get(key) or "").strip()
+            for key in ("title", "summary", "key_points", "claim_terms")
+        } if isinstance(fast_raw, dict) else {}
+        return normalized, fast_fields
+
+    def extract_claims(self, chunk: str, metadata: dict[str, Any]) -> list[dict[str, Any]]:
+        claims, _fast_fields = self.extract_claim_bundle(chunk, metadata)
+        return claims
+
+    @staticmethod
+    def _normalize_claim_output(item: dict[str, Any], source_text: str) -> dict[str, Any] | None:
+        required = ("subject", "predicate", "object", "quote")
+        if any(not isinstance(item.get(field), str) or not item[field].strip() for field in required):
+            return None
+        if item["quote"] not in source_text:
+            return None
+        normalized = dict(item)
+        normalized["subject"] = item["subject"].strip()
+        normalized["predicate"] = item["predicate"].strip()
+        normalized["object"] = item["object"].strip()
+        normalized["quote"] = item["quote"].strip()
+        if not isinstance(item.get("source_unit_id"), str) or not item["source_unit_id"].strip():
+            normalized["source_unit_id"] = None
+        else:
+            normalized["source_unit_id"] = item["source_unit_id"].strip()
+        confidence = item.get("confidence", 0.0)
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+            confidence = 0.0
+        normalized["confidence"] = float(confidence)
+        normalized["scope"] = item.get("scope") if isinstance(item.get("scope"), dict) else {}
+        for field in ("market", "platform", "objective"):
+            if not isinstance(item.get(field), str):
+                normalized[field] = None
+        for field in ("valid_from", "valid_to", "published_at", "observed_at"):
+            value = item.get(field)
+            if value in (None, ""):
+                normalized[field] = None
+                continue
+            if not isinstance(value, str):
+                normalized[field] = None
+                continue
+            try:
+                normalized[field] = date.fromisoformat(value[:10]).isoformat()
+            except ValueError:
+                normalized[field] = None
+        if normalized.get("valid_from") and normalized.get("valid_to") and normalized["valid_from"] > normalized["valid_to"]:
+            normalized["valid_from"] = None
+            normalized["valid_to"] = None
+        if normalized.get("claim_type") not in {"fact", "opinion"}:
+            normalized["claim_type"] = "fact"
+        if normalized.get("source_section") not in {"核心摘要", "关键要点", "行业观察", "其他"}:
+            normalized["source_section"] = "其他"
+        if normalized.get("authority_level") not in {"official", "primary", "research", "media", "expert", "opinion", "unknown"}:
+            normalized["authority_level"] = "unknown"
+        return normalized
 
     def classify_relations(self, pairs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not pairs:
             return []
-        system = (
-            "Compare each new claim with one existing claim. Check time and scope before deciding. "
-            "A later publication alone is not a contradiction or supersession. Choose one relation: "
-            "duplicate, supports, contradicts, qualifies, supersedes, none. "
-            "Mark explicit_supersession true only when the source explicitly says the old claim "
-            "is replaced or no longer applies. Return JSON only."
-        )
         user = json.dumps({
             "pairs": pairs,
-            "output_schema": {
-                "results": [{
-                    "pair_id": "string",
-                    "relation": "duplicate|supports|contradicts|qualifies|supersedes|none",
-                    "confidence": 0.0,
-                    "reason": "string",
-                    "explicit_supersession": False,
-                    "effective_at": "YYYY-MM-DD or null",
-                }]
-            },
+            "output_schema": relation_output_schema(),
         }, ensure_ascii=False)
         parsed = None
         for attempt in range(3):
             try:
                 parsed = self._json_object(self.complete(
-                    system,
+                    KNOWLEDGE_RELATION_SYSTEM_PROMPT,
                     user,
                     max_tokens=self.settings.review_max_tokens,
                     model_name=self.settings.review_model,
@@ -391,3 +427,15 @@ class OpenAICompatibleClient:
         if not isinstance(results, list):
             raise ModelRequestError("relation classification response has no results array")
         return [item for item in results if isinstance(item, dict)]
+
+    def review_knowledge_article(self, text: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        result = self._json_object(self.complete(
+            KNOWLEDGE_ARTICLE_REVIEW_PROMPT,
+            json.dumps({"article": text, "candidates": candidates}, ensure_ascii=False),
+            max_tokens=1200,
+            model_name=self.settings.review_model,
+            request_timeout_seconds=min(25, self.settings.timeout_seconds),
+        )).get("results")
+        if not isinstance(result, list):
+            raise ModelRequestError("知识库健康核对未返回候选结果")
+        return result

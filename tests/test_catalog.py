@@ -80,3 +80,41 @@ def test_path_id_is_stable_and_ark_compatible() -> None:
     assert doc_id.startswith("doc_")
     assert len(doc_id) <= 128
     assert doc_id == stable_doc_id("中文目录\\文章.md")
+
+
+def test_versions_metadata_rollback_and_reconcile_are_idempotent(tmp_path: Path) -> None:
+    root = tmp_path / "knowledge"
+    catalog = LocalDocumentCatalog(root, tmp_path / "catalog.sqlite3")
+    record = catalog.create("article.md", "version one", metadata={"owner": "media"})
+
+    updated = catalog.update(record.doc_id, "version two", metadata={"owner": "growth"})
+    assert updated.version == 2
+    assert catalog.get(record.doc_id).metadata["owner"] == "growth"
+    assert [item["version"] for item in catalog.list_versions(record.doc_id)] == [2, 1]
+
+    catalog.update_metadata(record.doc_id, {"owner": "growth", "review": "pending"})
+    assert catalog.get(record.doc_id).metadata["review"] == "pending"
+    rolled_back = catalog.rollback(record.doc_id, 1)
+    assert rolled_back.version == 3
+    assert catalog.read(record.doc_id) == "version one"
+    assert catalog.read_version(f"{record.doc_id}:v2") == "version two"
+
+    first = catalog.reconcile()
+    second = catalog.reconcile()
+    assert len(first.unchanged) == 1
+    assert second.added == ()
+    assert second.modified == ()
+    assert len(second.unchanged) == 1
+
+
+def test_external_file_change_marks_document_for_maintenance(tmp_path: Path) -> None:
+    root = tmp_path / "knowledge"
+    catalog = LocalDocumentCatalog(root, tmp_path / "catalog.sqlite3")
+    record = catalog.create("article.md", "version one")
+    catalog.update_metadata(record.doc_id, {"maintenance_version": 1})
+
+    (root / "article.md").write_text("version two", encoding="utf-8")
+    changed = catalog.reconcile()
+
+    assert [item.doc_id for item in changed.modified] == [record.doc_id]
+    assert catalog.get(record.doc_id).metadata["maintenance_needs_scan"] is True

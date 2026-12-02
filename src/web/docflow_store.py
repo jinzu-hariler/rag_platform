@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import calendar
+import math
 import os
 import re
 import sqlite3
@@ -83,6 +84,17 @@ def _normalized(value: Any) -> str:
         return ""
     text = unicodedata.normalize("NFKC", str(value)).casefold()
     return "".join(character for character in text if character.isalnum())
+
+
+def _match_tokens(value: Any) -> list[str]:
+    text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    tokens = re.findall(r"[a-z0-9]+", text)
+    for run in re.findall(r"[\u3400-\u9fff]+", text):
+        tokens.extend(run[index:index + 2] for index in range(max(0, len(run) - 1)))
+        tokens.extend(run[index:index + 3] for index in range(max(0, len(run) - 2)))
+        if len(run) == 1:
+            tokens.append(run)
+    return tokens
 
 
 def _similarity(left: Any, right: Any) -> float:
@@ -229,9 +241,12 @@ def _schema_sql() -> str:
             web_research_status TEXT NOT NULL,
             tos_upload_status TEXT NOT NULL,
             tos_uri TEXT,
+            media_package_status TEXT NOT NULL DEFAULT 'not_applicable',
+            media_package_uri TEXT,
             created_at TEXT NOT NULL,
             PRIMARY KEY (document_id, version_id)
         );
+        CREATE INDEX IF NOT EXISTS idx_docflow_documents_hash ON docflow_documents(content_sha256);
         CREATE INDEX IF NOT EXISTS idx_docflow_documents_media ON docflow_documents(media_id);
         CREATE TABLE IF NOT EXISTS docflow_placements (
             placement_record_id TEXT PRIMARY KEY,
@@ -254,11 +269,29 @@ def _schema_sql() -> str:
             web_research_status TEXT NOT NULL,
             web_supplement_fields TEXT NOT NULL,
             supplement_json TEXT NOT NULL,
+            processed_markdown TEXT,
             archive_path TEXT,
             created_at TEXT NOT NULL,
             FOREIGN KEY(document_id, version_id)
                 REFERENCES docflow_documents(document_id, version_id)
         );
+        CREATE TABLE IF NOT EXISTS docflow_media_claims (
+            claim_id TEXT PRIMARY KEY,
+            document_id TEXT NOT NULL,
+            version_id TEXT NOT NULL,
+            source_kind TEXT NOT NULL,
+            field TEXT NOT NULL,
+            value_text TEXT NOT NULL,
+            evidence TEXT,
+            placement_name TEXT,
+            search_text TEXT NOT NULL,
+            tokens_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(document_id, version_id)
+                REFERENCES docflow_documents(document_id, version_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_docflow_media_claims_version
+            ON docflow_media_claims(document_id, version_id);
         CREATE INDEX IF NOT EXISTS idx_docflow_jobs_document
             ON docflow_jobs(document_id, created_at DESC);
         CREATE TABLE IF NOT EXISTS docflow_versions (
@@ -333,6 +366,63 @@ def _schema_sql() -> str:
             ON docflow_relations(media_id, identity_key);
         CREATE INDEX IF NOT EXISTS idx_docflow_relations_new
             ON docflow_relations(new_document_id, new_version_id);
+        CREATE TABLE IF NOT EXISTS docflow_record_states (
+            document_id TEXT NOT NULL,
+            version_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            reason TEXT,
+            updated_at TEXT NOT NULL,
+            delete_after TEXT,
+            purge_after TEXT,
+            PRIMARY KEY(document_id, version_id),
+            FOREIGN KEY(document_id, version_id)
+                REFERENCES docflow_documents(document_id, version_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_docflow_record_states_cleanup
+            ON docflow_record_states(status, delete_after, purge_after);
+        CREATE TABLE IF NOT EXISTS docflow_health_tasks (
+            candidate_id TEXT PRIMARY KEY REFERENCES docflow_candidates(candidate_id),
+            status TEXT NOT NULL DEFAULT 'queued',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            reason TEXT,
+            decision_json TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            started_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_docflow_health_tasks_status
+            ON docflow_health_tasks(status, updated_at);
+        CREATE TABLE IF NOT EXISTS docflow_kb_sync_objects (
+            document_id TEXT PRIMARY KEY,
+            version_id TEXT NOT NULL,
+            object_key TEXT NOT NULL UNIQUE,
+            content_sha256 TEXT NOT NULL,
+            remote_document_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued',
+            reason TEXT,
+            last_synced_at TEXT,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS docflow_kb_sync_version_objects (
+            document_id TEXT NOT NULL,
+            version_id TEXT NOT NULL,
+            object_key TEXT NOT NULL UNIQUE,
+            content_sha256 TEXT NOT NULL,
+            remote_document_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued',
+            reason TEXT,
+            last_synced_at TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(document_id, version_id)
+        );
+        CREATE TABLE IF NOT EXISTS docflow_kb_sync_runs (
+            run_id TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            summary_json TEXT NOT NULL DEFAULT '{}',
+            error TEXT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT
+        );
     """
 
 
@@ -376,11 +466,14 @@ class DocFlowStore:
                 connection.execute(
                     "INSERT INTO docflow_schema_meta(schema_name, schema_version, updated_at) VALUES (%s, %s, %s) "
                     "ON CONFLICT(schema_name) DO UPDATE SET schema_version=EXCLUDED.schema_version, updated_at=EXCLUDED.updated_at",
-                    ("docflow", 2, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                    ("docflow", 7, datetime.now(timezone.utc).isoformat(timespec="seconds")),
                 )
         except Exception as exc:
             raise DocFlowStoreError(f"无法初始化 DocFlow PostgreSQL schema：{type(exc).__name__}") from exc
         self._backfill_legacy_versions()
+        self._migrate_kb_sync_objects()
+        self._migrate_media_package_columns()
+        self._migrate_processed_markdown_column()
 
     def _initialize_sqlite(self) -> None:
         assert self.sqlite_path is not None
@@ -393,9 +486,62 @@ class DocFlowStore:
             connection.execute(
                 "INSERT INTO docflow_schema_meta(schema_name, schema_version, updated_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(schema_name) DO UPDATE SET schema_version=excluded.schema_version, updated_at=excluded.updated_at",
-                ("docflow", 2, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                ("docflow", 7, datetime.now(timezone.utc).isoformat(timespec="seconds")),
             )
         self._backfill_legacy_versions()
+        self._migrate_kb_sync_objects()
+        self._migrate_media_package_columns()
+        self._migrate_processed_markdown_column()
+
+    def _migrate_processed_markdown_column(self) -> None:
+        """Add the processed source text to existing version snapshots."""
+        with self._connect() as connection:
+            if self.dialect == "sqlite":
+                columns = {row["name"] for row in connection.execute("PRAGMA table_info(docflow_jobs)").fetchall()}
+                if "processed_markdown" not in columns:
+                    connection.execute("ALTER TABLE docflow_jobs ADD COLUMN processed_markdown TEXT")
+            else:
+                connection.execute("ALTER TABLE docflow_jobs ADD COLUMN IF NOT EXISTS processed_markdown TEXT")
+
+    def _migrate_media_package_columns(self) -> None:
+        """Add per-version delivery archive tracking to existing installations."""
+        with self._connect() as connection:
+            if self.dialect == "sqlite":
+                columns = {row["name"] for row in connection.execute("PRAGMA table_info(docflow_documents)").fetchall()}
+                if "media_package_status" not in columns:
+                    connection.execute(
+                        "ALTER TABLE docflow_documents ADD COLUMN media_package_status TEXT NOT NULL DEFAULT 'not_applicable'"
+                    )
+                if "media_package_uri" not in columns:
+                    connection.execute("ALTER TABLE docflow_documents ADD COLUMN media_package_uri TEXT")
+            else:
+                connection.execute(
+                    "ALTER TABLE docflow_documents ADD COLUMN IF NOT EXISTS media_package_status TEXT NOT NULL DEFAULT 'not_applicable'"
+                )
+                connection.execute(
+                    "ALTER TABLE docflow_documents ADD COLUMN IF NOT EXISTS media_package_uri TEXT"
+                )
+
+    def _migrate_kb_sync_objects(self) -> None:
+        """Copy the old per-document sync ledger into the versioned ledger."""
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as connection:
+            rows = connection.execute("SELECT * FROM docflow_kb_sync_objects").fetchall()
+            for row in rows:
+                item = dict(row)
+                connection.execute(
+                    f"""INSERT INTO docflow_kb_sync_version_objects(
+                        document_id, version_id, object_key, content_sha256,
+                        remote_document_id, status, reason, last_synced_at, updated_at
+                    ) VALUES ({', '.join([placeholder] * 9)})
+                    ON CONFLICT(document_id, version_id) DO NOTHING""",
+                    (
+                        item["document_id"], item["version_id"], item["object_key"],
+                        item["content_sha256"], item["remote_document_id"], item["status"],
+                        item.get("reason"), item.get("last_synced_at"), item.get("updated_at") or now,
+                    ),
+                )
 
     def _backfill_legacy_versions(self) -> None:
         placeholder = "?" if self.dialect == "sqlite" else "%s"
@@ -429,6 +575,13 @@ class DocFlowStore:
                         ) VALUES ({placeholder}, {placeholder}, {placeholder}, {placeholder}, NULL, {placeholder})""",
                         (document_id, version_id, int(number or 0) + 1, parent, item["created_at"]),
                     )
+                connection.execute(
+                    f"""INSERT INTO docflow_record_states(
+                        document_id, version_id, status, updated_at
+                    ) VALUES ({placeholder}, {placeholder}, 'active', {placeholder})
+                    ON CONFLICT(document_id, version_id) DO NOTHING""",
+                    (document_id, version_id, item["created_at"]),
+                )
                 previous_by_document[document_id] = version_id
                 if item["extraction_status"] == "succeeded":
                     latest_success_by_document[document_id] = (version_id, item["created_at"])
@@ -477,6 +630,27 @@ class DocFlowStore:
                 ).fetchone()
         return dict(row) if row else None
 
+    def find_successful_document_by_hash(self, content_sha256: str) -> dict[str, Any] | None:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            row = connection.execute(
+                f"""SELECT d.document_id, d.version_id, d.filename, d.created_at
+                    FROM docflow_documents d
+                    JOIN docflow_versions v
+                      ON v.document_id=d.document_id AND v.version_id=d.version_id
+                    LEFT JOIN docflow_record_states s
+                      ON s.document_id=d.document_id AND s.version_id=d.version_id
+                    WHERE d.content_sha256={placeholder}
+                      AND d.extraction_status='succeeded'
+                      AND (COALESCE(s.status, 'active')<>'deleted'
+                           OR COALESCE(s.reason, '')<>'用户从录入记录中删除')
+                      AND COALESCE(s.status, 'active')<>'purged'
+                    ORDER BY d.created_at DESC
+                    LIMIT 1""",
+                (content_sha256,),
+            ).fetchone()
+        return dict(row) if row else None
+
     def upsert_media(self, media_id: str, media_name: str | None, status: str = "active") -> dict[str, Any]:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         sql = (
@@ -493,13 +667,13 @@ class DocFlowStore:
         return {"media_id": media_id, "media_name": media_name, "status": status}
 
     def save_document(self, record: dict[str, Any]) -> None:
-        placeholders = ", ".join("?" if self.dialect == "sqlite" else "%s" for _ in range(11))
+        placeholders = ", ".join("?" if self.dialect == "sqlite" else "%s" for _ in range(13))
         with self._connect() as connection:
             connection.execute(
                 f"""INSERT INTO docflow_documents(
                     document_id, version_id, filename, content_sha256, media_id,
                     route_targets, extraction_status, web_research_status,
-                    tos_upload_status, tos_uri, created_at
+                    tos_upload_status, tos_uri, media_package_status, media_package_uri, created_at
                 ) VALUES ({placeholders})
                 ON CONFLICT(document_id, version_id) DO UPDATE SET
                     media_id=COALESCE(excluded.media_id, docflow_documents.media_id),
@@ -513,13 +687,18 @@ class DocFlowStore:
                     tos_upload_status=CASE
                         WHEN excluded.tos_upload_status != 'uploaded' AND docflow_documents.tos_upload_status = 'uploaded'
                         THEN docflow_documents.tos_upload_status ELSE excluded.tos_upload_status END,
-                    tos_uri=COALESCE(excluded.tos_uri, docflow_documents.tos_uri)""",
+                    tos_uri=COALESCE(excluded.tos_uri, docflow_documents.tos_uri),
+                    media_package_status=CASE
+                        WHEN excluded.media_package_status != 'uploaded' AND docflow_documents.media_package_status = 'uploaded'
+                        THEN docflow_documents.media_package_status ELSE excluded.media_package_status END,
+                    media_package_uri=COALESCE(excluded.media_package_uri, docflow_documents.media_package_uri)""",
                 (
                     record["document_id"], record["version_id"], record["filename"],
                     record["content_sha256"], record.get("media_id"),
                     json.dumps(record["route_targets"]), record["extraction_status"],
                     record["web_research_status"], record["tos_upload_status"],
-                    record.get("tos_uri"), record["created_at"],
+                    record.get("tos_uri"), record.get("media_package_status", "not_applicable"),
+                    record.get("media_package_uri"), record["created_at"],
                 ),
             )
 
@@ -552,7 +731,7 @@ class DocFlowStore:
         names = (
             "job_id", "document_id", "version_id", "route_json", "extraction_status",
             "extraction_fields", "web_research_status", "web_supplement_fields",
-            "supplement_json", "archive_path", "created_at",
+            "supplement_json", "processed_markdown", "archive_path", "created_at",
         )
         placeholders = ", ".join("?" if self.dialect == "sqlite" else "%s" for _ in names)
         values = [
@@ -560,7 +739,8 @@ class DocFlowStore:
             json.dumps(record["route"], ensure_ascii=False), record["extraction_status"],
             json.dumps(record["extraction_fields"], ensure_ascii=False), record["web_research_status"],
             json.dumps(record["web_supplement_fields"], ensure_ascii=False),
-            json.dumps(record["supplement_json"], ensure_ascii=False), record.get("archive_path"), record["created_at"],
+            json.dumps(record["supplement_json"], ensure_ascii=False), record.get("processed_markdown"),
+            record.get("archive_path"), record["created_at"],
         ]
         with self._connect() as connection:
             connection.execute(
@@ -568,6 +748,190 @@ class DocFlowStore:
                 ON CONFLICT(job_id) DO NOTHING""",
                 values,
             )
+
+    def upsert_media_claims(
+        self,
+        document_id: str,
+        version_id: str,
+        *,
+        extracted_fields: list[dict[str, Any]],
+        web_supplement_fields: list[dict[str, Any]],
+        placements: list[dict[str, Any]],
+    ) -> int:
+        """Store media declarations separately from knowledge-base claims."""
+        entries: list[dict[str, Any]] = []
+
+        def add(field: Any, value: Any, evidence: Any, source_kind: str, placement_name: Any = None) -> None:
+            if value is None or not str(value).strip():
+                return
+            field_name = str(field or "").strip()
+            if not field_name:
+                return
+            value_text = str(value).strip()
+            evidence_text = str(evidence).strip() if evidence is not None else None
+            placement = str(placement_name).strip() if placement_name else None
+            search_text = " ".join(part for part in (field_name, placement, value_text) if part)
+            tokens = _match_tokens(search_text)
+            if not tokens:
+                return
+            entries.append({
+                "source_kind": source_kind,
+                "field": field_name,
+                "value_text": value_text,
+                "evidence": evidence_text,
+                "placement_name": placement,
+                "search_text": search_text,
+                "tokens_json": json.dumps(tokens, ensure_ascii=False),
+            })
+
+        for item in extracted_fields:
+            add(item.get("field"), item.get("value"), item.get("evidence"), "extracted", item.get("placement_name"))
+        for item in web_supplement_fields:
+            add(
+                item.get("field"), item.get("value"), item.get("evidence"),
+                "web_supplement", item.get("placement_name"),
+            )
+        for placement in placements:
+            sources = placement.get("field_sources") or {}
+            for field, source in sources.items():
+                if not isinstance(source, dict):
+                    continue
+                add(
+                    field, placement.get(DB_COLUMNS.get(field, field)), source.get("evidence"),
+                    str(source.get("kind") or "placement"), placement.get(DB_COLUMNS["placement_name"]),
+                )
+
+        unique: dict[tuple[str, str, str, str | None, str | None], dict[str, Any]] = {}
+        for entry in entries:
+            key = (
+                entry["source_kind"], entry["field"], entry["value_text"],
+                entry["evidence"], entry["placement_name"],
+            )
+            unique[key] = entry
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            connection.execute(
+                f"DELETE FROM docflow_media_claims WHERE document_id={placeholder} AND version_id={placeholder}",
+                (document_id, version_id),
+            )
+            for index, entry in enumerate(unique.values()):
+                claim_id = "mclaim_" + hashlib.sha256(
+                    f"{document_id}:{version_id}:{index}:{entry['field']}:{entry['value_text']}".encode("utf-8")
+                ).hexdigest()[:32]
+                connection.execute(
+                    f"""INSERT INTO docflow_media_claims(
+                        claim_id, document_id, version_id, source_kind, field, value_text,
+                        evidence, placement_name, search_text, tokens_json, created_at
+                    ) VALUES ({', '.join([placeholder] * 11)})""",
+                    (
+                        claim_id, document_id, version_id, entry["source_kind"], entry["field"],
+                        entry["value_text"], entry["evidence"], entry["placement_name"],
+                        entry["search_text"], entry["tokens_json"], now,
+                    ),
+                )
+        return len(unique)
+
+    def find_media_claim_candidates(
+        self,
+        fields: list[dict[str, Any]] | str,
+        *,
+        exclude_document_id: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Rank current media versions with a compact in-process BM25 index."""
+        query_text = fields if isinstance(fields, str) else " ".join(
+            str(value)
+            for item in fields
+            for value in (item.get("field"), item.get("value"))
+            if value is not None
+        )
+        query_tokens = set(_match_tokens(query_text))
+        if not query_tokens:
+            return []
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        filters = [
+            "h.current_version_id=c.version_id",
+            "COALESCE(s.status, 'active') NOT IN ('pending_delete', 'deleted', 'purged')",
+        ]
+        params: list[Any] = []
+        if exclude_document_id:
+            filters.append("c.document_id<>" + placeholder)
+            params.append(exclude_document_id)
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""SELECT c.* FROM docflow_media_claims c
+                    JOIN docflow_document_heads h ON h.document_id=c.document_id
+                    LEFT JOIN docflow_record_states s
+                      ON s.document_id=c.document_id AND s.version_id=c.version_id
+                    WHERE {' AND '.join(filters)}""",
+                params,
+            ).fetchall()
+        if not rows:
+            return []
+
+        documents: list[dict[str, Any]] = []
+        document_frequency: dict[str, int] = {}
+        total_length = 0
+        for row in rows:
+            item = dict(row)
+            try:
+                tokens = json.loads(item.get("tokens_json") or "[]")
+            except (TypeError, json.JSONDecodeError):
+                tokens = _match_tokens(item.get("search_text"))
+            item["tokens"] = [str(token) for token in tokens]
+            item["term_frequency"] = {}
+            for token in item["tokens"]:
+                item["term_frequency"][token] = item["term_frequency"].get(token, 0) + 1
+            total_length += len(item["tokens"])
+            for token in set(item["tokens"]):
+                document_frequency[token] = document_frequency.get(token, 0) + 1
+            documents.append(item)
+        average_length = total_length / len(documents) or 1.0
+        scores: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        k1, b = 1.5, 0.75
+        for item in documents:
+            frequency = item["term_frequency"]
+            length = max(1, len(item["tokens"]))
+            score = 0.0
+            for token in query_tokens:
+                tf = frequency.get(token, 0)
+                if not tf:
+                    continue
+                df = document_frequency.get(token, 0)
+                inverse = math.log(1 + (len(documents) - df + 0.5) / (df + 0.5))
+                score += inverse * (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * length / average_length))
+            if score <= 0:
+                continue
+            key = (item["document_id"], item["version_id"])
+            scores.setdefault(key, []).append({
+                "claim_id": item["claim_id"], "source_kind": item["source_kind"],
+                "field": item["field"], "value": item["value_text"],
+                "evidence": item["evidence"], "placement_name": item["placement_name"],
+                "score": score,
+            })
+        ranked = []
+        for (document_id, version_id), matches in scores.items():
+            ranked.append({
+                "document_id": document_id,
+                "version_id": version_id,
+                "score": round(sum(item["score"] for item in matches), 6),
+                "matched_fields": sorted(matches, key=lambda item: -item["score"]),
+            })
+        return sorted(ranked, key=lambda item: (-item["score"], item["document_id"]))[:max(1, limit)]
+
+    def media_claims_for_version(self, document_id: str, version_id: str) -> list[dict[str, Any]]:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""SELECT claim_id, source_kind, field, value_text AS value, evidence,
+                           placement_name, search_text, tokens_json
+                    FROM docflow_media_claims
+                    WHERE document_id={placeholder} AND version_id={placeholder}
+                    ORDER BY created_at, claim_id""",
+                (document_id, version_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def save_version(
         self,
@@ -617,6 +981,13 @@ class DocFlowStore:
                     restored_from_version_id, created_at,
                 ),
             )
+            connection.execute(
+                f"""INSERT INTO docflow_record_states(
+                    document_id, version_id, status, updated_at
+                ) VALUES ({placeholder}, {placeholder}, 'active', {placeholder})
+                ON CONFLICT(document_id, version_id) DO NOTHING""",
+                (document_id, version_id, created_at),
+            )
             is_current = False
             if make_current and expected_current_version_id is None:
                 inserted = connection.execute(
@@ -644,7 +1015,8 @@ class DocFlowStore:
             row = connection.execute(
                 f"""SELECT v.document_id, v.version_id, v.version_number,
                            v.parent_version_id, v.restored_from_version_id,
-                           v.created_at, d.content_sha256, d.tos_uri
+                           v.created_at, d.content_sha256, d.tos_uri,
+                           d.media_package_status, d.media_package_uri
                     FROM docflow_document_heads h
                     JOIN docflow_versions v
                       ON v.document_id=h.document_id AND v.version_id=h.current_version_id
@@ -661,6 +1033,7 @@ class DocFlowStore:
         with self._connect() as connection:
             rows = connection.execute(
                 f"""SELECT d.document_id, d.filename, d.media_id,
+                           d.media_package_status, d.media_package_uri,
                            h.current_version_id, v.version_number,
                            d.content_sha256, h.updated_at,
                            (SELECT COUNT(*) FROM docflow_versions all_versions
@@ -670,6 +1043,8 @@ class DocFlowStore:
                       ON v.document_id=h.document_id AND v.version_id=h.current_version_id
                     JOIN docflow_documents d
                       ON d.document_id=v.document_id AND d.version_id=v.version_id
+                    JOIN docflow_record_states s
+                      ON s.document_id=d.document_id AND s.version_id=d.version_id AND s.status='active'
                     ORDER BY h.updated_at DESC
                     LIMIT {placeholder}""",
                 (limit,),
@@ -684,7 +1059,8 @@ class DocFlowStore:
                            v.parent_version_id, v.restored_from_version_id,
                            v.created_at, d.filename, d.content_sha256, d.media_id,
                            d.tos_uri, d.extraction_status, d.web_research_status,
-                           d.tos_upload_status, h.current_version_id,
+                           d.tos_upload_status, d.media_package_status, d.media_package_uri, h.current_version_id,
+                           COALESCE(s.status, 'active') AS record_state,
                            (SELECT j.job_id FROM docflow_jobs j
                             WHERE j.document_id=v.document_id AND j.version_id=v.version_id
                             ORDER BY j.created_at DESC LIMIT 1) AS job_id,
@@ -695,6 +1071,8 @@ class DocFlowStore:
                     JOIN docflow_documents d
                       ON d.document_id=v.document_id AND d.version_id=v.version_id
                     LEFT JOIN docflow_document_heads h ON h.document_id=v.document_id
+                    LEFT JOIN docflow_record_states s
+                      ON s.document_id=v.document_id AND s.version_id=v.version_id
                     WHERE v.document_id={placeholder}
                     ORDER BY v.version_number DESC""",
                 (document_id,),
@@ -703,7 +1081,8 @@ class DocFlowStore:
         for item in items:
             item["is_current"] = item.pop("current_version_id") == item["version_id"]
             item["archive_url"] = (
-                f"/api/docflow/jobs/{item['job_id']}/archive" if item.get("archive_path") else None
+                f"/api/docflow/jobs/{item['job_id']}/archive"
+                if item.get("archive_path") and item.get("record_state") != "purged" else None
             )
         return items
 
@@ -711,17 +1090,21 @@ class DocFlowStore:
         placeholder = "?" if self.dialect == "sqlite" else "%s"
         with self._connect() as connection:
             row = connection.execute(
-                f"""SELECT d.*, v.version_number, v.parent_version_id,
+                    f"""SELECT d.*, v.version_number, v.parent_version_id,
                            v.restored_from_version_id,
                            h.current_version_id,
+                           COALESCE(s.status, 'active') AS record_state,
                            j.job_id, j.route_json, j.extraction_fields,
                            j.web_research_status AS job_web_research_status,
                            j.web_supplement_fields, j.supplement_json,
+                           j.processed_markdown,
                            j.archive_path, j.created_at AS job_created_at
                     FROM docflow_documents d
                     JOIN docflow_versions v
                       ON v.document_id=d.document_id AND v.version_id=d.version_id
                     LEFT JOIN docflow_document_heads h ON h.document_id=d.document_id
+                    LEFT JOIN docflow_record_states s
+                      ON s.document_id=d.document_id AND s.version_id=d.version_id
                     LEFT JOIN docflow_jobs j ON j.job_id=(
                         SELECT latest.job_id FROM docflow_jobs latest
                         WHERE latest.document_id=d.document_id AND latest.version_id=d.version_id
@@ -734,6 +1117,7 @@ class DocFlowStore:
                 return None
             result = dict(row)
             result["is_current"] = result.pop("current_version_id") == version_id
+            result["processed_markdown"] = result.get("processed_markdown") or ""
             for field, default in (
                 ("route_json", {}),
                 ("extraction_fields", []),
@@ -795,14 +1179,15 @@ class DocFlowStore:
                 snapshot.get("media_id"), json.dumps(snapshot.get("route", {}).get("targets", [])),
                 snapshot.get("extraction_status", "failed"),
                 snapshot.get("web_research_status", "not_applicable"),
-                snapshot.get("tos_upload_status", "skipped"), snapshot.get("tos_uri"), created_at,
+                snapshot.get("tos_upload_status", "skipped"), snapshot.get("tos_uri"),
+                snapshot.get("media_package_status", "not_applicable"), snapshot.get("media_package_uri"), created_at,
             )
             connection.execute(
                 f"""INSERT INTO docflow_documents(
                     document_id, version_id, filename, content_sha256, media_id,
                     route_targets, extraction_status, web_research_status,
-                    tos_upload_status, tos_uri, created_at
-                ) VALUES ({', '.join([placeholder] * 11)})""",
+                    tos_upload_status, tos_uri, media_package_status, media_package_uri, created_at
+                ) VALUES ({', '.join([placeholder] * 13)})""",
                 document_values,
             )
 
@@ -834,16 +1219,39 @@ class DocFlowStore:
                 snapshot.get("job_web_research_status") or snapshot.get("web_research_status", "not_applicable"),
                 json.dumps(snapshot.get("web_supplement_fields") or [], ensure_ascii=False, default=str),
                 json.dumps(snapshot.get("supplement_json") or {"media_placement_info": []}, ensure_ascii=False, default=str),
-                archive_path, created_at,
+                snapshot.get("processed_markdown") or None, archive_path, created_at,
             )
             connection.execute(
                 f"""INSERT INTO docflow_jobs(
                     job_id, document_id, version_id, route_json, extraction_status,
                     extraction_fields, web_research_status, web_supplement_fields,
-                    supplement_json, archive_path, created_at
-                ) VALUES ({', '.join([placeholder] * 11)})""",
+                    supplement_json, processed_markdown, archive_path, created_at
+                ) VALUES ({', '.join([placeholder] * 12)})""",
                 job_values,
             )
+            media_claims = connection.execute(
+                f"""SELECT claim_id, source_kind, field, value_text, evidence, placement_name,
+                           search_text, tokens_json
+                    FROM docflow_media_claims
+                    WHERE document_id={placeholder} AND version_id={placeholder}""",
+                (document_id, snapshot["version_id"]),
+            ).fetchall()
+            for claim in media_claims:
+                item = dict(claim)
+                copied_claim_id = "mclaim_" + hashlib.sha256(
+                    f"{document_id}:{version_id}:{item['claim_id']}".encode("utf-8")
+                ).hexdigest()[:32]
+                connection.execute(
+                    f"""INSERT INTO docflow_media_claims(
+                        claim_id, document_id, version_id, source_kind, field, value_text,
+                        evidence, placement_name, search_text, tokens_json, created_at
+                    ) VALUES ({', '.join([placeholder] * 11)})""",
+                    (
+                        copied_claim_id, document_id, version_id, item["source_kind"], item["field"],
+                        item["value_text"], item["evidence"], item["placement_name"],
+                        item["search_text"], item["tokens_json"], created_at,
+                    ),
+                )
             connection.execute(
                 f"""INSERT INTO docflow_versions(
                     document_id, version_id, version_number, parent_version_id,
@@ -853,6 +1261,13 @@ class DocFlowStore:
                     document_id, version_id, version_number, expected_current_version_id,
                     snapshot["version_id"], created_at,
                 ),
+            )
+            connection.execute(
+                f"""INSERT INTO docflow_record_states(
+                    document_id, version_id, status, updated_at
+                ) VALUES ({placeholder}, {placeholder}, 'active', {placeholder})
+                ON CONFLICT(document_id, version_id) DO NOTHING""",
+                (document_id, version_id, created_at),
             )
             updated = connection.execute(
                 f"""UPDATE docflow_document_heads
@@ -875,6 +1290,61 @@ class DocFlowStore:
             return None
         raw = row[0] if self.dialect == "sqlite" else row["archive_path"]
         return Path(raw) if raw else None
+
+    def archive_for_version(self, document_id: str, version_id: str) -> Path | None:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            row = connection.execute(
+                f"""SELECT archive_path FROM docflow_jobs
+                    WHERE document_id={placeholder} AND version_id={placeholder}
+                    ORDER BY created_at DESC LIMIT 1""",
+                (document_id, version_id),
+            ).fetchone()
+        raw = row[0] if row and self.dialect == "sqlite" else row["archive_path"] if row else None
+        return Path(raw) if raw else None
+
+    def set_record_state(
+        self,
+        document_id: str,
+        version_id: str,
+        status: str,
+        *,
+        reason: str | None = None,
+        delete_after: str | None = None,
+        purge_after: str | None = None,
+    ) -> None:
+        if status not in {"active", "processed", "pending_delete", "deleted", "pending_review", "purged"}:
+            raise DocFlowStoreError("无效的录入记录状态")
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as connection:
+            connection.execute(
+                f"""INSERT INTO docflow_record_states(
+                    document_id, version_id, status, reason, updated_at, delete_after, purge_after
+                ) VALUES ({', '.join([placeholder] * 7)})
+                ON CONFLICT(document_id, version_id) DO UPDATE SET
+                    status=excluded.status, reason=excluded.reason, updated_at=excluded.updated_at,
+                    delete_after=excluded.delete_after, purge_after=excluded.purge_after""",
+                (document_id, version_id, status, reason, now, delete_after, purge_after),
+            )
+
+    def due_record_state_transitions(self, now: str) -> list[dict[str, Any]]:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""SELECT s.*, d.content_sha256, d.filename, d.tos_uri, d.media_id,
+                           (SELECT j.archive_path FROM docflow_jobs j
+                            WHERE j.document_id=d.document_id AND j.version_id=d.version_id
+                            ORDER BY j.created_at DESC LIMIT 1) AS archive_path
+                    FROM docflow_record_states s
+                    JOIN docflow_documents d
+                      ON d.document_id=s.document_id AND d.version_id=s.version_id
+                    WHERE (s.status='pending_delete' AND s.delete_after<={placeholder})
+                       OR (s.status='deleted' AND s.purge_after<={placeholder})
+                    ORDER BY s.updated_at LIMIT 200""",
+                (now, now),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     @staticmethod
     def _placement_match(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any] | None:
@@ -981,8 +1451,11 @@ class DocFlowStore:
                     FROM docflow_documents d
                     JOIN docflow_versions v
                       ON v.document_id=d.document_id AND v.version_id=d.version_id
+                    LEFT JOIN docflow_record_states rs
+                      ON rs.document_id=d.document_id AND rs.version_id=d.version_id
                     WHERE d.content_sha256={placeholder}
                       AND d.document_id<>{placeholder}
+                      AND COALESCE(rs.status, 'active') NOT IN ('deleted', 'purged', 'pending_delete', 'processed')
                     ORDER BY d.created_at DESC""",
                 (current["content_sha256"], document_id),
             ).fetchall()
@@ -1025,9 +1498,12 @@ class DocFlowStore:
                           ON d.document_id=p.source_document_id AND d.version_id=p.source_version_id
                         JOIN docflow_versions v
                           ON v.document_id=p.source_document_id AND v.version_id=p.source_version_id
+                        JOIN docflow_record_states rs
+                          ON rs.document_id=p.source_document_id AND rs.version_id=p.source_version_id
                         WHERE p.media_id={placeholder}
                           AND NOT (p.source_document_id={placeholder} AND p.source_version_id={placeholder})
                           AND p.source_document_id<>{placeholder}
+                          AND rs.status IN ('active', 'pending_review')
                         ORDER BY p.created_at DESC LIMIT 500""",
                     (media_id, document_id, version_id, document_id),
                 ).fetchall()
@@ -1061,10 +1537,72 @@ class DocFlowStore:
             }
             for entry in grouped.values():
                 matches = entry["details"]["placements"]
-                highest = max(matches, key=lambda item: priority[item["candidate_type"]])
-                entry["candidate_type"] = highest["candidate_type"]
-                entry["score"] = max(item["score"] for item in matches)
-                entry["reason"] = highest["reason"]
+                if matches:
+                    highest = max(matches, key=lambda item: priority[item["candidate_type"]])
+                    entry["candidate_type"] = highest["candidate_type"]
+                    entry["score"] = max(item["score"] for item in matches)
+                    entry["reason"] = highest["reason"]
+
+            new_claims = self.media_claims_for_version(document_id, version_id)
+            for match in self.find_media_claim_candidates(
+                new_claims, exclude_document_id=document_id, limit=100,
+            ):
+                if match["score"] < 0.8:
+                    continue
+                new_placements = {item.get("placement_name") for item in new_claims if item.get("placement_name")}
+                old_placements = {item.get("placement_name") for item in match["matched_fields"] if item.get("placement_name")}
+                if (new_placements and old_placements
+                        and max(_similarity(new, old) for new in new_placements for old in old_placements) < 0.25):
+                    continue
+                key = (match["document_id"], match["version_id"])
+                if key in exact_keys:
+                    continue
+                existing_values: dict[str, list[str]] = {}
+                for field in match["matched_fields"]:
+                    existing_values.setdefault(field["field"], []).append(str(field["value"]))
+                conflicts = []
+                new_period = {
+                    DB_COLUMNS.get(item["field"], item["field"]): item["value"]
+                    for item in new_claims
+                }
+                old_period = {
+                    DB_COLUMNS.get(field["field"], field["field"]): field["value"]
+                    for field in match["matched_fields"]
+                }
+                if not _non_overlapping_periods(new_period, old_period):
+                    for new_claim in new_claims:
+                        for old_value in existing_values.get(new_claim["field"], []):
+                            if _value_equal(new_claim["field"], new_claim["value"], old_value):
+                                continue
+                            similarity = _similarity(new_claim["value"], old_value)
+                            if new_claim["field"] in NUMERIC_FIELDS or similarity >= 0.3:
+                                conflicts.append({
+                                    "field": new_claim["field"],
+                                    "new_value": new_claim["value"],
+                                    "old_value": old_value,
+                                    "new_evidence": new_claim.get("evidence"),
+                                })
+                entry = grouped.setdefault(key, {
+                    "matched_document_id": key[0],
+                    "matched_version_id": key[1],
+                    "candidate_type": "low_confidence",
+                    "score": match["score"],
+                    "reason": "媒体快速匹配字段命中，需核对完整处理后原文",
+                    "details": {"placements": []},
+                })
+                entry["score"] = max(float(entry["score"]), float(match["score"]))
+                entry["details"]["quick_match"] = {
+                    "method": "BM25",
+                    "score": match["score"],
+                    "matched_fields": match["matched_fields"],
+                    "conflicting_fields": conflicts,
+                }
+                if conflicts:
+                    entry["candidate_type"] = "conflict"
+                    entry["reason"] = "媒体快速匹配字段发现相同字段的不同取值，需人工核验原文"
+                elif (entry["candidate_type"] == "low_confidence"
+                      and not any(item.get("non_overlapping_periods") for item in entry["details"].get("placements", []))):
+                    entry["candidate_type"] = "near_duplicate"
             candidates = exact_candidates + list(grouped.values())
 
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -1091,11 +1629,251 @@ class DocFlowStore:
                         "pending", now,
                     ),
                 )
+                if candidate["candidate_type"] in {"near_duplicate", "supplement", "conflict", "low_confidence"}:
+                    connection.execute(
+                        f"""INSERT INTO docflow_health_tasks(
+                            candidate_id, status, created_at, updated_at
+                        ) VALUES ({placeholder}, 'queued', {placeholder}, {placeholder})
+                        ON CONFLICT(candidate_id) DO NOTHING""",
+                        (candidate_id, now, now),
+                    )
+            if candidate["candidate_type"] == "exact_duplicate":
+                self.decide_candidate(candidate_id, "confirmed")
         return self.list_candidates(document_id=document_id, version_id=version_id)
+
+    def claim_health_tasks(self, *, stale_before: str, limit: int = 10) -> list[dict[str, Any]]:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""SELECT t.candidate_id, c.new_document_id, c.new_version_id
+                    FROM docflow_health_tasks t
+                    JOIN docflow_candidates c ON c.candidate_id=t.candidate_id
+                    WHERE t.status='queued' OR (t.status='processing' AND t.updated_at<={placeholder})
+                    ORDER BY t.created_at LIMIT {placeholder}""",
+                (stale_before, max(1, min(limit, 100))),
+            ).fetchall()
+            claimed = []
+            for row in rows:
+                item = dict(row)
+                updated = connection.execute(
+                    f"""UPDATE docflow_health_tasks
+                        SET status='processing', attempts=attempts+1, updated_at={placeholder}, started_at={placeholder}
+                        WHERE candidate_id={placeholder}
+                          AND (status='queued' OR (status='processing' AND updated_at<={placeholder}))""",
+                    (now, now, item["candidate_id"], stale_before),
+                )
+                if updated.rowcount == 1:
+                    claimed.append(item)
+        return claimed
+
+    def finish_health_task(
+        self,
+        candidate_id: str,
+        status: str,
+        *,
+        reason: str | None = None,
+        decision: dict[str, Any] | None = None,
+    ) -> None:
+        if status not in {"completed", "pending_review", "failed"}:
+            raise DocFlowStoreError("无效的健康检测任务状态")
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as connection:
+            connection.execute(
+                f"""UPDATE docflow_health_tasks SET status={placeholder}, reason={placeholder},
+                    decision_json={placeholder}, updated_at={placeholder}
+                    WHERE candidate_id={placeholder}""",
+                (
+                    status,
+                    reason,
+                    json.dumps(decision, ensure_ascii=False, default=str) if decision else None,
+                    now,
+                    candidate_id,
+                ),
+            )
+
+    def upsert_kb_sync_object(self, item: dict[str, Any]) -> None:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as connection:
+            connection.execute(
+                f"""INSERT INTO docflow_kb_sync_version_objects(
+                    document_id, version_id, object_key, content_sha256,
+                    remote_document_id, status, reason, last_synced_at, updated_at
+                ) VALUES ({', '.join([placeholder] * 9)})
+                ON CONFLICT(document_id, version_id) DO UPDATE SET
+                    object_key=excluded.object_key,
+                    content_sha256=excluded.content_sha256,
+                    remote_document_id=excluded.remote_document_id,
+                    status=excluded.status, reason=excluded.reason,
+                    last_synced_at=excluded.last_synced_at, updated_at=excluded.updated_at""",
+                (
+                    item["document_id"], item["version_id"], item["object_key"],
+                    item["content_sha256"], item["remote_document_id"], item["status"],
+                    item.get("reason"), item.get("last_synced_at"), now,
+                ),
+            )
+
+    def list_kb_sync_objects(self, *, limit: int = 1000) -> list[dict[str, Any]]:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"SELECT * FROM docflow_kb_sync_version_objects ORDER BY updated_at DESC LIMIT {placeholder}",
+                (max(1, min(int(limit), 5000)),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_kb_sync_versions_pending_delete(self, document_id: str, keep_version_id: str) -> int:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as connection:
+            cursor = connection.execute(
+                f"""UPDATE docflow_kb_sync_version_objects
+                    SET status='pending_delete', reason='人工冲突裁定后移出当前知识库；下一次同步时清理远端版本', updated_at={placeholder}
+                    WHERE document_id={placeholder} AND version_id<>{placeholder} AND status<>'deleted'""",
+                (now, document_id, keep_version_id),
+            )
+            return int(cursor.rowcount or 0)
+
+    def start_kb_sync_run(self, run_id: str) -> None:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as connection:
+            connection.execute(
+                f"INSERT INTO docflow_kb_sync_runs(run_id, status, started_at) VALUES ({placeholder}, 'running', {placeholder})",
+                (run_id, now),
+            )
+
+    def finish_kb_sync_run(self, run_id: str, *, status: str, summary: dict[str, Any], error: str | None = None) -> None:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as connection:
+            connection.execute(
+                f"""UPDATE docflow_kb_sync_runs SET status={placeholder}, summary_json={placeholder},
+                    error={placeholder}, finished_at={placeholder} WHERE run_id={placeholder}""",
+                (status, json.dumps(summary, ensure_ascii=False, default=str), error, now, run_id),
+            )
+
+    def latest_kb_sync_run(self) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM docflow_kb_sync_runs ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        try:
+            item["summary"] = json.loads(item.pop("summary_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            item["summary"] = {}
+        return item
+
+    def list_health_tasks(self, limit: int = 100) -> list[dict[str, Any]]:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""SELECT t.*, c.status AS candidate_status, c.candidate_type, c.score, c.reason AS candidate_reason, c.details_json,
+                           c.new_document_id, c.new_version_id, c.matched_document_id, c.matched_version_id,
+                           nd.filename AS new_filename, md.filename AS matched_filename,
+                           nv.version_number AS new_version_number, mv.version_number AS matched_version_number,
+                           (nh.current_version_id=c.new_version_id) AS new_is_current,
+                           (mh.current_version_id=c.matched_version_id) AS matched_is_current
+                    FROM docflow_health_tasks t
+                    JOIN docflow_candidates c ON c.candidate_id=t.candidate_id
+                    JOIN docflow_documents nd
+                      ON nd.document_id=c.new_document_id AND nd.version_id=c.new_version_id
+                    JOIN docflow_documents md
+                      ON md.document_id=c.matched_document_id AND md.version_id=c.matched_version_id
+                    LEFT JOIN docflow_versions nv
+                      ON nv.document_id=c.new_document_id AND nv.version_id=c.new_version_id
+                    LEFT JOIN docflow_versions mv
+                      ON mv.document_id=c.matched_document_id AND mv.version_id=c.matched_version_id
+                    LEFT JOIN docflow_document_heads nh ON nh.document_id=c.new_document_id
+                    LEFT JOIN docflow_document_heads mh ON mh.document_id=c.matched_document_id
+                    ORDER BY t.updated_at DESC LIMIT {placeholder}""",
+                (max(1, min(int(limit), 500)),),
+            ).fetchall()
+        items = [dict(row) for row in rows]
+        for item in items:
+            try:
+                item["decision"] = json.loads(item.pop("decision_json") or "null")
+            except (TypeError, json.JSONDecodeError):
+                item["decision"] = None
+            try:
+                item["details"] = json.loads(item.pop("details_json") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                item["details"] = {}
+        return items
+
+    def object_reference_count(
+        self,
+        tos_uri: str,
+        *,
+        excluding: set[tuple[str, str]] | None = None,
+    ) -> int:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        excluding = excluding or set()
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""SELECT d.document_id, d.version_id, s.status, s.reason
+                    FROM docflow_documents d
+                    LEFT JOIN docflow_record_states s
+                      ON s.document_id=d.document_id AND s.version_id=d.version_id
+                    WHERE d.tos_uri={placeholder}""",
+                (tos_uri,),
+            ).fetchall()
+        return sum(
+            1 for row in rows
+            if (row["document_id"], row["version_id"]) not in excluding
+            and (
+                (row["status"] or "active") in {"active", "pending_review", "pending_delete"}
+                or ((row["status"] or "active") == "deleted" and not str(row["reason"] or "").startswith("用户从录入记录中删除"))
+            )
+        )
+
+    def content_reference_count(
+        self,
+        content_sha256: str,
+        *,
+        excluding: set[tuple[str, str]] | None = None,
+    ) -> int:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        excluding = excluding or set()
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""SELECT d.document_id, d.version_id, s.status, s.reason
+                    FROM docflow_documents d
+                    LEFT JOIN docflow_record_states s
+                      ON s.document_id=d.document_id AND s.version_id=d.version_id
+                    WHERE d.content_sha256={placeholder}""",
+                (content_sha256,),
+            ).fetchall()
+        return sum(
+            1 for row in rows
+            if (row["document_id"], row["version_id"]) not in excluding
+            and (
+                (row["status"] or "active") in {"active", "pending_review", "pending_delete"}
+                or ((row["status"] or "active") == "deleted" and row["reason"] != "用户从录入记录中删除")
+            )
+        )
+
+    def mark_purged(self, document_id: str, version_id: str, *, reason: str | None = None) -> None:
+        self.set_record_state(document_id, version_id, "purged", reason=reason)
+
+    def record_state(self, document_id: str, version_id: str) -> dict[str, Any] | None:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT * FROM docflow_record_states WHERE document_id={placeholder} AND version_id={placeholder}",
+                (document_id, version_id),
+            ).fetchone()
+        return dict(row) if row else None
 
     def list_candidates(
         self,
         *,
+        candidate_id: str | None = None,
         document_id: str | None = None,
         version_id: str | None = None,
         status: str | None = None,
@@ -1105,6 +1883,9 @@ class DocFlowStore:
         placeholder = "?" if self.dialect == "sqlite" else "%s"
         conditions: list[str] = []
         params: list[Any] = []
+        if candidate_id:
+            conditions.append(f"c.candidate_id={placeholder}")
+            params.append(candidate_id)
         if document_id:
             conditions.append(f"(c.new_document_id={placeholder} OR c.matched_document_id={placeholder})")
             params.extend((document_id, document_id))
@@ -1118,7 +1899,8 @@ class DocFlowStore:
         params.append(limit)
         with self._connect() as connection:
             rows = connection.execute(
-                f"""SELECT c.*, nd.filename AS new_filename, md.filename AS matched_filename,
+                f"""SELECT c.*, ht.status AS health_status, ht.reason AS health_reason,
+                           nd.filename AS new_filename, md.filename AS matched_filename,
                            nv.version_number AS new_version_number,
                            mv.version_number AS matched_version_number
                     FROM docflow_candidates c
@@ -1130,6 +1912,7 @@ class DocFlowStore:
                       ON nv.document_id=c.new_document_id AND nv.version_id=c.new_version_id
                     LEFT JOIN docflow_versions mv
                       ON mv.document_id=c.matched_document_id AND mv.version_id=c.matched_version_id
+                    LEFT JOIN docflow_health_tasks ht ON ht.candidate_id=c.candidate_id
                     {where}
                     ORDER BY c.created_at DESC
                     LIMIT {placeholder}""",
@@ -1144,6 +1927,22 @@ class DocFlowStore:
                 item["details"] = {}
             items.append(item)
         return items
+
+    def resolve_exact_duplicate_candidates(self, *, limit: int = 500) -> int:
+        pending = self.list_candidates(status="pending", limit=limit)
+        resolved = 0
+        for candidate in pending:
+            if candidate["candidate_type"] != "exact_duplicate":
+                continue
+            new_state = self.record_state(candidate["new_document_id"], candidate["new_version_id"])
+            matched_state = self.record_state(candidate["matched_document_id"], candidate["matched_version_id"])
+            if new_state and new_state.get("status") != "active":
+                continue
+            if matched_state and matched_state.get("status") != "active":
+                continue
+            self.decide_candidate(candidate["candidate_id"], "confirmed")
+            resolved += 1
+        return resolved
 
     def decide_candidate(self, candidate_id: str, decision: str) -> dict[str, Any]:
         if decision not in {"confirmed", "rejected"}:
@@ -1278,20 +2077,98 @@ class DocFlowStore:
             items.append(item)
         return items
 
-    def list_jobs(self, *, limit: int = 50, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
+    def list_jobs(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        search: str | None = None,
+        route_target: str | None = None,
+        status: str | None = None,
+        extraction_status: str | None = None,
+        processing_status: str | None = None,
+        created_from: str | None = None,
+        created_to: str | None = None,
+        job_ids: list[str] | None = None,
+        include_terminal: bool = False,
+    ) -> tuple[list[dict[str, Any]], int]:
         limit = max(1, min(int(limit), 200))
         offset = max(0, int(offset))
         placeholder = "?" if self.dialect == "sqlite" else "%s"
+        conditions: list[str] = []
+        params: list[Any] = []
+        if search:
+            conditions.append(f"(d.filename LIKE {placeholder} OR j.document_id LIKE {placeholder} OR d.media_id LIKE {placeholder})")
+            params.extend((f"%{search}%", f"%{search}%", f"%{search}%"))
+        if route_target:
+            conditions.append(f"j.route_json LIKE {placeholder}")
+            params.append(f'%"{route_target}"%')
+        if status:
+            if status == "terminal":
+                conditions.append("COALESCE(s.status, 'active') IN ('pending_delete', 'deleted', 'purged')")
+            elif status == "pending_delete":
+                conditions.append(f"COALESCE(s.status, 'active')={placeholder}")
+                params.append(status)
+            else:
+                conditions.append(f"COALESCE(s.status, 'active')={placeholder}")
+                params.append(status)
+        elif not include_terminal:
+            conditions.append("COALESCE(s.status, 'active') NOT IN ('pending_delete', 'deleted', 'purged')")
+        if extraction_status:
+            conditions.append(f"j.extraction_status={placeholder}")
+            params.append(extraction_status)
+        if processing_status:
+            status_predicates = {
+                "extraction_succeeded": f"j.extraction_status={placeholder}",
+                "extraction_failed": f"j.extraction_status IN ({placeholder}, {placeholder})",
+                "web_failed": f"j.web_research_status IN ({placeholder}, {placeholder}, {placeholder})",
+                "tos_uploaded": f"d.tos_upload_status={placeholder}",
+                "tos_failed": f"d.tos_upload_status={placeholder}",
+            }
+            predicate = status_predicates.get(processing_status)
+            if not predicate:
+                raise DocFlowStoreError("无效的处理状态筛选")
+            conditions.append(f"({predicate})")
+            params.extend({
+                "extraction_succeeded": ("succeeded",),
+                "extraction_failed": ("failed", "llm_failed"),
+                "web_failed": ("failed", "llm_failed", "llm_unavailable"),
+                "tos_uploaded": ("uploaded",),
+                "tos_failed": ("failed",),
+            }[processing_status])
+        if created_from:
+            conditions.append(f"substr(j.created_at, 1, 10)>={placeholder}")
+            params.append(created_from)
+        if created_to:
+            conditions.append(f"substr(j.created_at, 1, 10)<={placeholder}")
+            params.append(created_to)
+        if job_ids is not None:
+            if not job_ids:
+                return [], 0
+            conditions.append(f"j.job_id IN ({', '.join([placeholder] * len(job_ids))})")
+            params.extend(job_ids)
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with self._connect() as connection:
-            total_row = connection.execute("SELECT count(*) AS total FROM docflow_jobs").fetchone()
+            total_row = connection.execute(
+                f"""SELECT count(*) AS total
+                    FROM docflow_jobs j
+                    JOIN docflow_documents d ON d.document_id=j.document_id AND d.version_id=j.version_id
+                    LEFT JOIN docflow_record_states s ON s.document_id=j.document_id AND s.version_id=j.version_id
+                    {where}""",
+                params,
+            ).fetchone()
             total = total_row[0] if self.dialect == "sqlite" else total_row["total"]
             rows = connection.execute(
                 f"""SELECT j.job_id, j.document_id, j.version_id, j.route_json,
                            j.extraction_status, j.extraction_fields, j.web_research_status, j.web_supplement_fields,
                            j.supplement_json, j.archive_path, j.created_at,
-                           d.filename, d.media_id, d.tos_upload_status, d.tos_uri,
+                           d.filename, d.media_id, d.content_sha256, d.tos_upload_status, d.tos_uri,
+                           d.media_package_status, d.media_package_uri,
+                           d.media_package_status, d.media_package_uri,
                            m.media_name, v.version_number, v.parent_version_id,
-                           v.restored_from_version_id, h.current_version_id
+                           v.restored_from_version_id, h.current_version_id,
+                           COALESCE(s.status, 'active') AS record_state, s.reason AS record_state_reason,
+                           s.delete_after, s.purge_after
                     FROM docflow_jobs j
                     JOIN docflow_documents d
                       ON d.document_id = j.document_id AND d.version_id = j.version_id
@@ -1299,9 +2176,11 @@ class DocFlowStore:
                     LEFT JOIN docflow_versions v
                       ON v.document_id=j.document_id AND v.version_id=j.version_id
                     LEFT JOIN docflow_document_heads h ON h.document_id=j.document_id
+                    LEFT JOIN docflow_record_states s ON s.document_id=j.document_id AND s.version_id=j.version_id
+                    {where}
                     ORDER BY j.created_at DESC
                     LIMIT {placeholder} OFFSET {placeholder}""",
-                (limit, offset),
+                (*params, limit, offset),
             ).fetchall()
         items = []
         for row in rows:
@@ -1316,13 +2195,180 @@ class DocFlowStore:
             item["route_targets"] = route.get("targets", []) if isinstance(route, dict) else []
             current_version_id = item.pop("current_version_id", None)
             item["is_current"] = current_version_id == item["version_id"]
-            item["archive_url"] = f"/api/docflow/jobs/{item['job_id']}/archive" if item.get("archive_path") else None
+            item["archive_url"] = (
+                f"/api/docflow/jobs/{item['job_id']}/archive"
+                if item.get("archive_path") and item.get("record_state") != "purged" else None
+            )
             item["candidates"] = self.list_candidates(
                 document_id=item["document_id"],
                 version_id=item["version_id"],
             )
             items.append(item)
+
+        if items:
+            pairs = [(item["document_id"], item["version_id"]) for item in items]
+            pair_sql = ", ".join(f"({placeholder}, {placeholder})" for _ in pairs)
+            pair_values = [value for pair in pairs for value in pair]
+            with self._connect() as connection:
+                placement_rows = connection.execute(
+                    f"""SELECT * FROM docflow_placements
+                        WHERE (source_document_id, source_version_id) IN ({pair_sql})
+                        ORDER BY created_at, placement_record_id""",
+                    pair_values,
+                ).fetchall()
+            fields_by_version: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for placement_row in placement_rows:
+                placement = dict(placement_row)
+                try:
+                    sources = json.loads(placement.get("field_sources") or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    sources = {}
+                placement_name = placement.get(DB_COLUMNS["placement_name"])
+                version_key = (placement["source_document_id"], placement["source_version_id"])
+                for field in PLACEMENT_FIELDS:
+                    source = sources.get(field)
+                    if not isinstance(source, dict) or source.get("kind") != "uploaded_file":
+                        continue
+                    value = placement.get(DB_COLUMNS[field])
+                    evidence = source.get("evidence")
+                    if value is None or not evidence:
+                        continue
+                    fields_by_version.setdefault(version_key, []).append({
+                        "field": field,
+                        "value": value,
+                        "evidence": evidence,
+                        "placement_name": placement_name,
+                    })
+            for item in items:
+                version_key = (item["document_id"], item["version_id"])
+                known = {
+                    (field.get("field"), str(field.get("value")), field.get("evidence"), field.get("placement_name"))
+                    for field in item["extraction_fields"]
+                }
+                for field in fields_by_version.get(version_key, []):
+                    key = (field["field"], str(field["value"]), field["evidence"], field["placement_name"])
+                    if key not in known:
+                        item["extraction_fields"].append(field)
+                        known.add(key)
         return items, int(total or 0)
+
+    def physically_delete_terminal_versions(
+        self,
+        versions: set[tuple[str, str]],
+        *,
+        validate_only: bool = False,
+    ) -> dict[str, int]:
+        if not versions:
+            return {"versions": 0, "documents": 0}
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            target_versions = set(versions)
+            for document_id, version_id in versions:
+                state = connection.execute(
+                    f"SELECT status FROM docflow_record_states WHERE document_id={placeholder} AND version_id={placeholder}",
+                    (document_id, version_id),
+                ).fetchone()
+                state_value = (state[0] if self.dialect == "sqlite" else state["status"]) if state else None
+                if state_value not in {"pending_delete", "deleted", "purged"}:
+                    raise DocFlowStoreError("只有待删除或已删除的记录可以彻底删除")
+                children = connection.execute(
+                    f"""SELECT version_id FROM docflow_versions
+                        WHERE document_id={placeholder}
+                          AND (parent_version_id={placeholder} OR restored_from_version_id={placeholder})""",
+                    (document_id, version_id, version_id),
+                ).fetchall()
+                if any(
+                    (document_id, row[0] if self.dialect == "sqlite" else row["version_id"]) not in target_versions
+                    for row in children
+                ):
+                    raise DocFlowStoreError(f"版本 {version_id} 仍被后续版本引用，不能彻底删除版本历史")
+            if validate_only:
+                return {"versions": len(versions), "documents": 0}
+
+            def version_order(pair: tuple[str, str]) -> int:
+                row = connection.execute(
+                    f"SELECT version_number FROM docflow_versions WHERE document_id={placeholder} AND version_id={placeholder}",
+                    pair,
+                ).fetchone()
+                return int(row[0]) if row else 0
+
+            ordered_versions = sorted(versions, key=lambda pair: (pair[0], -version_order(pair)))
+            for document_id, version_id in ordered_versions:
+                candidate_rows = connection.execute(
+                    f"""SELECT candidate_id FROM docflow_candidates
+                        WHERE (new_document_id={placeholder} AND new_version_id={placeholder})
+                           OR (matched_document_id={placeholder} AND matched_version_id={placeholder})""",
+                    (document_id, version_id, document_id, version_id),
+                ).fetchall()
+                candidate_ids = [row[0] for row in candidate_rows]
+                if candidate_ids:
+                    marks = ", ".join([placeholder] * len(candidate_ids))
+                    connection.execute(f"DELETE FROM docflow_relations WHERE candidate_id IN ({marks})", candidate_ids)
+                    connection.execute(f"DELETE FROM docflow_health_tasks WHERE candidate_id IN ({marks})", candidate_ids)
+                    connection.execute(f"DELETE FROM docflow_candidates WHERE candidate_id IN ({marks})", candidate_ids)
+                connection.execute(
+                    f"DELETE FROM docflow_placements WHERE source_document_id={placeholder} AND source_version_id={placeholder}",
+                    (document_id, version_id),
+                )
+                connection.execute(
+                    f"DELETE FROM docflow_record_states WHERE document_id={placeholder} AND version_id={placeholder}",
+                    (document_id, version_id),
+                )
+                connection.execute(
+                    f"DELETE FROM docflow_jobs WHERE document_id={placeholder} AND version_id={placeholder}",
+                    (document_id, version_id),
+                )
+                connection.execute(
+                    f"DELETE FROM docflow_media_claims WHERE document_id={placeholder} AND version_id={placeholder}",
+                    (document_id, version_id),
+                )
+                head = connection.execute(
+                    f"SELECT current_version_id FROM docflow_document_heads WHERE document_id={placeholder}",
+                    (document_id,),
+                ).fetchone()
+                head_version_id = (head[0] if self.dialect == "sqlite" else head["current_version_id"]) if head else None
+                if head_version_id == version_id:
+                    replacement = connection.execute(
+                        f"""SELECT v.version_id FROM docflow_versions v
+                            LEFT JOIN docflow_record_states s
+                              ON s.document_id=v.document_id AND s.version_id=v.version_id
+                            WHERE v.document_id={placeholder} AND v.version_id<>{placeholder}
+                              AND COALESCE(s.status, 'active') NOT IN ('deleted', 'purged', 'pending_delete', 'processed')
+                            ORDER BY v.version_number DESC LIMIT 1""",
+                        (document_id, version_id),
+                    ).fetchone()
+                    if replacement:
+                        connection.execute(
+                            f"UPDATE docflow_document_heads SET current_version_id={placeholder} WHERE document_id={placeholder}",
+                            (replacement[0] if self.dialect == "sqlite" else replacement["version_id"], document_id),
+                        )
+                    else:
+                        connection.execute(
+                            f"DELETE FROM docflow_document_heads WHERE document_id={placeholder}",
+                            (document_id,),
+                        )
+                connection.execute(
+                    f"DELETE FROM docflow_versions WHERE document_id={placeholder} AND version_id={placeholder}",
+                    (document_id, version_id),
+                )
+                connection.execute(
+                    f"DELETE FROM docflow_documents WHERE document_id={placeholder} AND version_id={placeholder}",
+                    (document_id, version_id),
+                )
+            document_ids = {document_id for document_id, _ in versions}
+            removed_documents = 0
+            for document_id in document_ids:
+                remaining = connection.execute(
+                    f"SELECT 1 FROM docflow_versions WHERE document_id={placeholder} LIMIT 1",
+                    (document_id,),
+                ).fetchone()
+                if not remaining:
+                    connection.execute(
+                        f"DELETE FROM docflow_document_heads WHERE document_id={placeholder}",
+                        (document_id,),
+                    )
+                    removed_documents += 1
+        return {"versions": len(versions), "documents": removed_documents}
 
 
 def media_id_is_valid(value: str) -> bool:

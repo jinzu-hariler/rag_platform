@@ -1,0 +1,38 @@
+{
+  "document_id": "doc_b8f30a29a71a758145aaa6fb526f14e3",
+  "version_id": "version_74769d708aed1896976656a50949db21",
+  "media_id": null,
+  "placement_record_ids": [],
+  "filename": "KAYAK Media Kit 2025 Generic.pdf",
+  "content_sha256": "44d2208866f5693358a58ceb056c1d1f010b63faea99998b9d0ac6214e79c456",
+  "created_at": "2026-11-18T04:36:06+00:00",
+  "route": {
+    "targets": [],
+    "confidence": "low",
+    "reason": [
+      "规则信号不足，请在上传入口中确认"
+    ],
+    "llm_used": false
+  },
+  "extraction_status": {
+    "status": "failed",
+    "method": null,
+    "error": "invalid model response: TimeoutError"
+  },
+  "extracted_fields": [],
+  "web_research": {
+    "status": "not_applicable",
+    "llm_used": false,
+    "query": null,
+    "pages": [],
+    "fields": []
+  },
+  "tos_upload": {
+    "status": "uploaded",
+    "uri": "tos://fs-my-tos/rag-agent/documents/doc_b8f30a29a71a758145aaa6fb526f14e3/version_74769d708aed1896976656a50949db21/KAYAK Media Kit 2025 Generic.pdf"
+  },
+  "supplement_json": {
+    "media_placement_info": []
+  },
+  "archive_path": null
+}

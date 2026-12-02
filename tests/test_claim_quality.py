@@ -169,7 +169,7 @@ def test_quality_audit_removes_high_confidence_relation_placeholder(tmp_path: Pa
     assert store.pending_reviews() == []
 
 
-def test_model_confidence_is_capped_by_deterministic_quote_support(tmp_path: Path) -> None:
+def test_model_confidence_is_capped_without_creating_claim_review(tmp_path: Path) -> None:
     class WeakEvidenceAgent:
         def extract_claims(self, chunk: str, metadata: dict[str, object]) -> list[dict[str, object]]:
             return [{
@@ -191,5 +191,6 @@ def test_model_confidence_is_capped_by_deterministic_quote_support(tmp_path: Pat
 
     claim, = store.list_claims(doc_id=record.doc_id)
     assert claim.extraction_confidence < 0.65
-    assert result["pending_reviews"] == 1
+    assert result["pending_reviews"] == 0
+    assert store.pending_reviews() == []
     assert "证据校验支持度" in claim.notes

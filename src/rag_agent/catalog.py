@@ -125,6 +125,9 @@ class LocalDocumentCatalog:
                     doc_id TEXT NOT NULL REFERENCES documents(doc_id),
                     version_id TEXT NOT NULL REFERENCES document_versions(version_id),
                     source_chunk_id TEXT NOT NULL,
+                    source_section TEXT NOT NULL DEFAULT '其他',
+                    claim_type TEXT NOT NULL DEFAULT 'fact'
+                        CHECK (claim_type IN ('fact', 'opinion')),
                     quote TEXT NOT NULL,
                     subject TEXT NOT NULL,
                     predicate TEXT NOT NULL,
@@ -224,6 +227,14 @@ class LocalDocumentCatalog:
             if "comparison_key" not in claim_columns:
                 connection.execute(
                     "ALTER TABLE claims ADD COLUMN comparison_key TEXT NOT NULL DEFAULT ''"
+                )
+            if "source_section" not in claim_columns:
+                connection.execute(
+                    "ALTER TABLE claims ADD COLUMN source_section TEXT NOT NULL DEFAULT '其他'"
+                )
+            if "claim_type" not in claim_columns:
+                connection.execute(
+                    "ALTER TABLE claims ADD COLUMN claim_type TEXT NOT NULL DEFAULT 'fact'"
                 )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_claims_comparison_key "
@@ -351,6 +362,7 @@ class LocalDocumentCatalog:
         relative_path: str,
         *,
         metadata: Mapping[str, Any] | None = None,
+        force_version: bool = False,
         now: str | None = None,
     ) -> tuple[DocumentRecord, bool]:
         path = self._path(relative_path)
@@ -377,7 +389,7 @@ class LocalDocumentCatalog:
                 )
                 created = True
             else:
-                created = row["content_hash"] != digest or row["lifecycle"] != "active"
+                created = row["content_hash"] != digest or row["lifecycle"] != "active" or force_version
                 version = row["version"] + (1 if created else 0)
                 # Preserve catalog metadata when a caller does not supply a new value.
                 if metadata is None:
@@ -446,15 +458,32 @@ class LocalDocumentCatalog:
         record, _ = self._upsert_file(normalized, metadata=initial_metadata)
         return record
 
-    def update(self, doc_id: str, content: str, *, metadata: Mapping[str, Any] | None = None) -> DocumentRecord:
+    def update(
+        self,
+        doc_id: str,
+        content: str,
+        *,
+        metadata: Mapping[str, Any] | None = None,
+        force_version: bool = False,
+    ) -> DocumentRecord:
         record = self.get(doc_id)
         path = self._path(record.relative_path)
         self._atomic_write(path, content)
-        updated, _ = self._upsert_file(record.relative_path, metadata=metadata)
+        updated, _ = self._upsert_file(
+            record.relative_path, metadata=metadata, force_version=force_version,
+        )
         if updated.version != record.version:
             # 保存动作已经写入目录台账，但维护 Agent 还没有重新处理新版本。
             # 用明确的未扫描状态让下一次增量扫描继续处理它。
             pending_metadata = dict(updated.metadata)
+            if pending_metadata.get("ingest_source") == "docflow_knowledge_base":
+                for key in (
+                    "knowledge_raw_tos_uri",
+                    "knowledge_raw_tos_sha256",
+                    "knowledge_raw_tos_version_id",
+                ):
+                    pending_metadata.pop(key, None)
+                pending_metadata["knowledge_raw_tos_status"] = "pending_extraction"
             pending_metadata.update({
                 "maintenance_labels": ["unscanned"],
                 "maintenance_status": "unscanned",
@@ -462,18 +491,28 @@ class LocalDocumentCatalog:
                 "maintenance_needs_scan": True,
                 "pending_review_count": 0,
             })
-            for key in ("maintenance_error", "maintenance_version", "maintenance_scanned_at"):
+            for key in ("maintenance_error", "maintenance_version", "maintenance_scanned_at",
+                        "maintenance_manual_label", "maintenance_manual_label_version",
+                        "maintenance_run_id", "article_duplicate_version", "resolution_status"):
                 pending_metadata.pop(key, None)
             updated = self.update_metadata(doc_id, pending_metadata)
         return updated
 
-    def update_metadata(self, doc_id: str, metadata: Mapping[str, Any]) -> DocumentRecord:
+    def update_metadata(
+        self, doc_id: str, metadata: Mapping[str, Any], *, expected_version: int | None = None,
+    ) -> DocumentRecord:
         self.get(doc_id)
         if not isinstance(metadata, Mapping):
             raise TypeError("metadata must be a mapping")
         timestamp = utc_now()
         encoded = json.dumps(dict(metadata), ensure_ascii=False, sort_keys=True)
         with _WRITE_LOCK, self._connect() as connection:
+            if expected_version is not None:
+                current = connection.execute(
+                    "SELECT version, lifecycle FROM documents WHERE doc_id = ?", (doc_id,),
+                ).fetchone()
+                if current is None or current["version"] != expected_version or current["lifecycle"] != "active":
+                    raise ValueError("扫描期间文章版本或状态已变化，请扫描当前版本")
             connection.execute(
                 "UPDATE documents SET metadata_json = ?, updated_at = ? WHERE doc_id = ?",
                 (encoded, timestamp, doc_id),
@@ -481,6 +520,11 @@ class LocalDocumentCatalog:
             row = connection.execute(
                 "SELECT * FROM documents WHERE doc_id = ?", (doc_id,)
             ).fetchone()
+            if expected_version is not None:
+                connection.execute(
+                    "UPDATE document_versions SET metadata_json = ? WHERE version_id = ?",
+                    (encoded, f"{doc_id}:v{expected_version}"),
+                )
         assert row is not None
         return self._record(row)
 
@@ -606,12 +650,14 @@ class LocalDocumentCatalog:
                 path.unlink(missing_ok=True)
             return len(rows)
 
-    def reconcile(self) -> ReconcileReport:
+    def reconcile(self, document_ids: set[str] | None = None) -> ReconcileReport:
         """Hash the source tree and update the catalog without remote side effects."""
 
         observed: dict[str, tuple[Path, os.stat_result, str]] = {}
-        known = {record.relative_path: record for record in self.list()}
-        for path in sorted(self.root.rglob("*")):
+        records = self.list() if document_ids is None else [self.get(doc_id) for doc_id in document_ids]
+        known = {record.relative_path: record for record in records}
+        paths = self.root.rglob("*") if document_ids is None else (self._path(relative) for relative in known)
+        for path in sorted(paths):
             if not path.is_file() or path.is_symlink() or path.resolve() == self.database.sqlite_path:
                 continue
             if path.suffix.lower() not in self.extensions:

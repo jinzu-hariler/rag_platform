@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
-const activeView = ref('dashboard')
+const activeView = ref('docflow')
 const loading = ref(false)
 const error = ref('')
 const dashboard = ref({ categories: [], labels: [] })
@@ -11,7 +11,7 @@ const claims = ref({ items: [], total: 0 })
 const reviews = ref({ items: [], total: 0 })
 const categories = computed(() => dashboard.value.categories || [])
 
-const documentFilters = reactive({ search: '', lifecycle: '', label: '', category: '', page: 1, page_size: 12 })
+const documentFilters = reactive({ search: '', lifecycle: '', label: '', category: '', page: 1, page_size: 100 })
 const claimFilters = reactive({ search: '', lifecycle_status: '', verification_status: '', category: '', page: 1, page_size: 12 })
 const documentDraft = reactive({ search: '', lifecycle: '', label: '', category: '' })
 const claimDraft = reactive({ search: '', lifecycle_status: '', verification_status: '', category: '' })
@@ -22,13 +22,12 @@ const documentFormRef = ref()
 const documentForm = reactive({ doc_id: '', relative_path: '', content: '', metadata: {} })
 const reviewDrawer = ref(false)
 const selectedReview = ref(null)
-const reviewLabel = ref('normal')
-const maintenanceDrawer = ref(false)
-const selectedMaintenance = ref(null)
+const reviewOriginalsOpen = ref(false)
 const processRunning = ref(false)
 const scanningDocumentId = ref('')
 const selectedDocuments = ref([])
 const scanProgressVisible = ref(false)
+const scanPollBusy = ref(false)
 const lastProcess = ref(null)
 const versionDialog = ref(false)
 const versionRows = ref([])
@@ -42,22 +41,189 @@ const docflowPreviewUrl = ref('')
 const docflowProgress = ref({ stage: 'idle', label: '', percent: 0 })
 const docflowRecords = ref({ items: [], total: 0, page: 1, page_size: 20, database: '' })
 const docflowRecordPage = ref(1)
+const unifiedRecordSearch = ref('')
+const docflowRecordFilters = reactive({ search: '', route_target: '', status: '', processing_status: '', created_from: '', created_to: '' })
+const docflowRecordDateRange = ref([])
+const selectedDocflowJobs = ref([])
 const docflowDocuments = ref([])
+const docflowEditDialog = ref(false)
+const docflowEditRecord = ref(null)
+const docflowEditContent = ref('')
+const docflowEditKind = ref('source')
+const docflowEditLoading = ref(false)
+const docflowEditSaving = ref(false)
 const docflowVersionTarget = ref('')
 const docflowVersionDialog = ref(false)
 const docflowVersionRows = ref([])
 const docflowVersionDocument = ref(null)
-const docflowRelationshipRows = ref([])
-const docflowRelationshipDocumentId = ref('')
+const pendingDeleteRecords = ref({ items: [], total: 0 })
+const knowledgeSync = ref({ latest_run: null, objects: [] })
+const kbSyncRunning = ref(false)
+const knowledgeSyncByVersion = computed(() => new Map(
+  (knowledgeSync.value.objects || []).map((item) => [`${item.document_id}:${item.version_id}`, item]),
+))
+function knowledgeVersionSyncStatus(version) {
+  return knowledgeSyncByVersion.value.get(`${version.document_id}:${version.version_id}`)?.status
+    || version.knowledge_version?.knowledge_sync_status
+    || (version.is_current && version.knowledge_document?.metadata?.knowledge_raw_tos_uri ? 'tos_only' : 'awaiting_extraction')
+}
+function knowledgeVersionRawStatus(version) {
+  const metadata = version.is_current ? version.knowledge_document?.metadata : version.knowledge_version?.metadata
+  return metadata?.knowledge_raw_tos_status || (metadata?.knowledge_raw_tos_uri ? 'uploaded' : null)
+}
+function recordStatusTags(version) {
+  if (!version) return []
+  if (version.record_source === 'knowledge_base') {
+    const maintenance = version.knowledge_version?.maintenance_status || version.extraction_status
+    const raw = knowledgeVersionRawStatus(version)
+    const sync = knowledgeVersionSyncStatus(version)
+    return [
+      { label: `维护 ${processStatusLabel(maintenance)}`, type: maintenanceStatusType(maintenance) },
+      ...(raw ? [{ label: `原件 ${processStatusLabel(raw)}`, type: processStatusType(raw) }] : []),
+      { label: `知识库 ${syncStatusLabel(sync)}`, type: sync === 'succeeded' ? 'success' : syncStatusType(sync) },
+      ...(version.is_current && version.knowledge_document?.metadata?.resolution_status === 'human_processed'
+        ? [{ label: '已人工处理', type: 'success' }] : []),
+    ]
+  }
+  return [
+    { label: `粗提取 ${processStatusLabel(version.extraction_status)}`, type: processStatusType(version.extraction_status) },
+    { label: `联网 ${webResearchStatusLabel(version.web_research_status)}`, type: processStatusType(version.web_research_status) },
+    { label: `交付包 ${processStatusLabel(version.media_package_status || 'not_applicable')}`, type: processStatusType(version.media_package_status) },
+  ]
+}
+function isProcessedMarkdownVersion(version) {
+  const extension = String(version?.filename || '').split('.').pop().toLowerCase()
+  return ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp'].includes(extension)
+}
+const groupedDocflowRecords = computed(() => {
+  const groups = new Map()
+  for (const item of docflowRecords.value.items || []) {
+    const groupKey = `document:${item.document_id}`
+    let group = groups.get(groupKey)
+    if (!group) {
+      group = {
+        group_key: groupKey,
+        media_id: item.media_id,
+        media_name: item.media_name,
+        document_id: item.document_id,
+        route_targets: item.route_targets || [],
+        versions: [],
+      }
+      groups.set(groupKey, group)
+    }
+    group.versions.push(item)
+    if (!group.media_name && item.media_name) group.media_name = item.media_name
+    for (const target of item.route_targets || []) {
+      if (!group.route_targets.includes(target)) group.route_targets.push(target)
+    }
+  }
+  return [...groups.values()].map((group) => {
+    group.versions.sort((left, right) => (right.version_number || 0) - (left.version_number || 0))
+    group.current = group.versions.find((item) => item.is_current) || group.versions[0]
+    return group
+  })
+})
+const unifiedArticleGroups = computed(() => {
+  const groups = new Map()
+  const normalizeName = (value) => String(value || '').trim().normalize('NFKC').toLocaleLowerCase()
+  for (const document of documents.value.items || []) {
+    const key = normalizeName(document.name || document.relative_path)
+    groups.set(`article:${key}`, {
+      group_key: `article:${key}`,
+      title: document.name,
+      knowledgeDocument: document,
+      knowledgeVersions: document.versions || [],
+      mediaGroups: [],
+      sources: ['knowledge_base'],
+    })
+  }
+  for (const mediaGroup of groupedDocflowRecords.value) {
+    const filename = mediaGroup.current?.filename || mediaGroup.versions[0]?.filename || ''
+    const key = normalizeName(filename)
+    const articleKey = `article:${key}`
+    let group = groups.get(articleKey)
+    if (!group) {
+      group = { group_key: articleKey, title: filename || mediaGroup.media_name || '未命名文章', knowledgeDocument: null, knowledgeVersions: [], mediaGroups: [], sources: [] }
+      groups.set(articleKey, group)
+    }
+    group.mediaGroups.push(mediaGroup)
+    if (!group.sources.includes('media')) group.sources.push('media')
+  }
+  return [...groups.values()].map((group) => {
+    const knowledgeVersions = group.knowledgeVersions.map((version) => ({
+      job_id: `kb:${group.knowledgeDocument.doc_id}:v${version.version}`,
+      filename: `【知识库】${group.knowledgeDocument.name}`,
+      document_id: group.knowledgeDocument.doc_id,
+      version_id: version.version_id,
+      version_number: version.version,
+      created_at: version.created_at,
+      is_current: version.is_current,
+      extraction_status: version.maintenance_status || 'unscanned',
+      web_research_status: 'not_applicable',
+      tos_upload_status: 'not_applicable',
+      record_source: 'knowledge_base',
+      knowledge_document: group.knowledgeDocument,
+      knowledge_version: version,
+      route_targets: ['knowledge_base'],
+    }))
+    group.versions = [...group.mediaGroups.flatMap((mediaGroup) => mediaGroup.versions), ...knowledgeVersions]
+      .sort((left, right) => (right.version_number || 0) - (left.version_number || 0))
+    group.current = group.mediaGroups[0]?.current || knowledgeVersions.find((version) => version.is_current) || null
+    group.knowledgeCurrent = knowledgeVersions.find((version) => version.is_current) || null
+    group.mediaCurrent = group.mediaGroups.find((mediaGroup) => mediaGroup.current)?.current || null
+    group.document_id = group.knowledgeDocument?.doc_id || group.mediaGroups[0]?.document_id || ''
+    group.media_id = group.mediaGroups[0]?.media_id || null
+    group.media_name = group.mediaGroups[0]?.media_name || null
+    group.route_targets = [...new Set([
+      ...(group.knowledgeDocument ? ['knowledge_base'] : []),
+      ...group.mediaGroups.flatMap((mediaGroup) => mediaGroup.route_targets),
+    ])]
+    return group
+  }).filter((group) => !docflowRecordFilters.route_target || group.route_targets.includes(docflowRecordFilters.route_target))
+    .map((group) => {
+      const target = docflowRecordFilters.route_target
+      if (!target) return group
+      const versions = group.versions.filter((version) =>
+        target === 'knowledge_base' ? version.record_source === 'knowledge_base'
+          : version.record_source !== 'knowledge_base' && (version.route_targets || []).includes('media'))
+      return {
+        ...group,
+        versions,
+        current: versions.find((version) => version.is_current) || versions[0] || null,
+        knowledgeCurrent: target === 'knowledge_base' ? group.knowledgeCurrent : null,
+        mediaCurrent: target === 'media' ? group.mediaCurrent : null,
+        route_targets: [target],
+      }
+    }).filter((group) => group.versions.length)
+    .sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'))
+})
+const groupedReviews = computed(() => {
+  const groups = new Map()
+  for (const item of reviews.value.items || []) {
+    const pairKey = [reviewDocId(item, 'new') || reviewDocTitle(item, 'new'), reviewDocId(item, 'old') || reviewDocTitle(item, 'old')].sort().join('::')
+    const groupKey = item.case_id || `${pairKey}::${reviewVersionId(item, 'new')}::${reviewVersionId(item, 'old')}`
+    let group = groups.get(groupKey)
+    if (!group) {
+      group = {
+        document_id: groupKey,
+        items: [],
+      }
+      groups.set(groupKey, group)
+    }
+    group.items.push(item)
+  }
+  return [...groups.values()]
+})
 let scanPollTimer = null
 let wasScanRunning = false
 
 const navItems = [
   { key: 'dashboard', label: '总览', icon: 'Odometer', hint: '维护健康度' },
   { key: 'docflow', label: '文枢分流', icon: 'UploadFilled', hint: '路由与媒体资料包' },
-  { key: 'documents', label: '原始文档', icon: 'Document', hint: '文件与版本' },
-  { key: 'claims', label: '录入记录', icon: 'DataAnalysis', hint: '文档处理记录' },
+  { key: 'claims', label: '录入记录', icon: 'DataAnalysis', hint: '知识库文章与媒体版本' },
   { key: 'reviews', label: '人工审批', icon: 'Warning', hint: '待处理队列' },
+  { key: 'deletions', label: '待删除文件', icon: 'Delete', hint: '待删除与恢复保留' },
+  { key: 'knowledgeSync', label: '知识库同步', icon: 'Upload', hint: '火山方舟同步状态' },
 ]
 
 const viewMeta = computed(() => navItems.find((item) => item.key === activeView.value) || navItems[0])
@@ -98,7 +264,26 @@ async function loadClaims() {
   claims.value = await api(`/api/claims?${query}`)
 }
 async function loadDocflowRecords() {
-  docflowRecords.value = await api(`/api/docflow/records?page=${docflowRecordPage.value}&page_size=20`)
+  const query = new URLSearchParams({
+    page: String(docflowRecordPage.value),
+    page_size: '100',
+    ...Object.fromEntries(Object.entries(docflowRecordFilters).filter(([, value]) => value)),
+  })
+  docflowRecords.value = await api(`/api/docflow/records?${query}`)
+}
+async function loadPendingDeleteRecords() {
+  const result = await api('/api/docflow/records?status=pending_delete&page=1&page_size=100')
+  pendingDeleteRecords.value = { ...result, items: (result.items || []).filter((item) => item.record_state === 'pending_delete') }
+}
+async function loadKnowledgeSync() { knowledgeSync.value = await api('/api/docflow/knowledge-sync') }
+async function runKnowledgeSync() {
+  kbSyncRunning.value = true
+  try {
+    await api('/api/docflow/knowledge-sync', { method: 'POST' })
+    ElMessage.success('知识库同步完成')
+    await loadKnowledgeSync()
+  } catch (err) { ElMessage.error(err.message) }
+  finally { kbSyncRunning.value = false }
 }
 async function loadDocflowDocuments() {
   docflowDocuments.value = (await api('/api/docflow/documents')).items
@@ -107,31 +292,52 @@ async function loadReviews() {
   reviews.value = await api(`/api/reviews?status=pending&search=${encodeURIComponent(reviewSearch.value)}`)
 }
 async function pollScan() {
+  if (scanPollBusy.value) return
+  scanPollBusy.value = true
   try {
-    await loadDashboard()
+    const state = await api('/api/scan/status')
+    dashboard.value = { ...dashboard.value, scan: state }
     const running = Boolean(dashboard.value.scan?.running)
-    if (running || scanProgressVisible.value) await loadDocuments()
-    if (wasScanRunning && !running) await Promise.all([loadDocuments(), loadClaims(), loadReviews()])
+    if (wasScanRunning && !running) await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadReviews(), loadKnowledgeSync()])
     wasScanRunning = running
   } catch (err) { error.value = err.message }
+  finally { scanPollBusy.value = false }
 }
 async function refreshAll() {
   loading.value = true
   error.value = ''
-  try { await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadReviews(), loadDocflowRecords(), loadDocflowDocuments()]) }
+  try { await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadReviews(), loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords(), loadKnowledgeSync()]) }
   catch (err) { error.value = err.message }
   finally { loading.value = false }
 }
 function switchView(view) {
   activeView.value = view
-  if (view === 'reviews') loadReviews()
-  if (view === 'claims') loadDocflowRecords()
-  if (view === 'docflow') loadDocflowDocuments()
+}
+async function refreshCurrentView() {
+  loading.value = true
+  error.value = ''
+  try {
+    if (activeView.value === 'docflow' || activeView.value === 'claims') {
+      await Promise.all([loadDocflowRecords(), loadDocflowDocuments(), loadDocuments(), loadPendingDeleteRecords()])
+    } else if (activeView.value === 'reviews') {
+      await loadReviews()
+    } else if (activeView.value === 'deletions') {
+      await loadPendingDeleteRecords()
+    } else if (activeView.value === 'knowledgeSync') {
+      await loadKnowledgeSync()
+    } else {
+      await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadPendingDeleteRecords()])
+    }
+  } catch (err) { error.value = err.message }
+  finally { loading.value = false }
 }
 function selectDocflowFile(event) {
   const file = event.target.files?.[0] || null
   docflowFile.value = file
   docflowResult.value = null
+  const extension = String(file?.name || '').split('.').pop().toLowerCase()
+  if (['md', 'txt'].includes(extension)) docflowTarget.value = 'knowledge_base'
+  else if (['pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp'].includes(extension)) docflowTarget.value = 'media'
   if (docflowPreviewUrl.value) URL.revokeObjectURL(docflowPreviewUrl.value)
   docflowPreviewUrl.value = file && file.type.startsWith('image/') ? URL.createObjectURL(file) : ''
 }
@@ -140,29 +346,52 @@ async function submitDocflow() {
   docflowRunning.value = true
   docflowResult.value = null
   docflowProgress.value = { stage: 'queued', label: '已进入处理队列', percent: 1 }
-  const form = new FormData()
-  form.append('file', docflowFile.value)
-  form.append('target', docflowTarget.value)
-  if (docflowMediaId.value.trim()) form.append('media_id', docflowMediaId.value.trim())
-  if (docflowVersionTarget.value) form.append('version_of_document_id', docflowVersionTarget.value)
-  try {
-    const payload = await new Promise((resolve, reject) => {
-      const request = new XMLHttpRequest()
-      request.open('POST', '/api/docflow/jobs/async')
-      request.responseType = 'json'
-      request.upload.addEventListener('progress', (event) => {
-        const percent = event.lengthComputable ? Math.round((event.loaded / event.total) * 12) : 5
-        docflowProgress.value = { stage: 'uploading', label: '正在上传文件', percent: Math.max(2, percent) }
-      })
-      request.addEventListener('load', () => {
-        const result = request.response || {}
-        if (request.status < 200 || request.status >= 300) reject(new Error(result.detail || `请求失败（${request.status}）`))
-        else resolve(result)
-      })
-      request.addEventListener('error', () => reject(new Error('文件上传连接失败')))
-      request.addEventListener('abort', () => reject(new Error('文件上传已取消')))
-      request.send(form)
+  let versionTarget = docflowVersionTarget.value
+  const buildForm = () => {
+    const form = new FormData()
+    form.append('file', docflowFile.value)
+    form.append('target', docflowTarget.value)
+    if (docflowMediaId.value.trim()) form.append('media_id', docflowMediaId.value.trim())
+    if (versionTarget) form.append('version_of_document_id', versionTarget)
+    return form
+  }
+  const upload = (form) => new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest()
+    request.open('POST', '/api/docflow/jobs/async')
+    request.responseType = 'json'
+    request.upload.addEventListener('progress', (event) => {
+      const percent = event.lengthComputable ? Math.round((event.loaded / event.total) * 12) : 5
+      docflowProgress.value = { stage: 'uploading', label: '正在上传文件', percent: Math.max(2, percent) }
     })
+    request.addEventListener('load', () => {
+      const result = request.response || {}
+      if (request.status < 200 || request.status >= 300) {
+        const failure = new Error(typeof result.detail === 'string' ? result.detail : result.detail?.message || `请求失败（${request.status}）`)
+        failure.status = request.status
+        failure.payload = result.detail
+        reject(failure)
+      } else resolve(result)
+    })
+    request.addEventListener('error', () => reject(new Error('文件上传连接失败')))
+    request.addEventListener('abort', () => reject(new Error('文件上传已取消')))
+    request.send(form)
+  })
+  try {
+    let payload
+    try {
+      payload = await upload(buildForm())
+    } catch (err) {
+      const existingDocumentId = err.status === 409 ? err.payload?.document_id : null
+      if (!existingDocumentId) throw err
+      await ElMessageBox.confirm(
+        `${err.message}\n\n确认后将以同一文档 ID 覆盖录入，并新增一个不可变版本。`,
+        '该文件已入库，是否覆盖？',
+        { type: 'warning', confirmButtonText: '覆盖并重录入', cancelButtonText: '取消' },
+      )
+      versionTarget = existingDocumentId
+      docflowVersionTarget.value = existingDocumentId
+      payload = await upload(buildForm())
+    }
     let job = payload
     while (job.status === 'running') {
       await new Promise((resolve) => window.setTimeout(resolve, 700))
@@ -171,54 +400,178 @@ async function submitDocflow() {
     }
     if (job.status !== 'completed') throw new Error(job.error || '文件处理失败')
     docflowProgress.value = job.progress || { stage: 'completed', label: '处理完成', percent: 100 }
-    docflowResult.value = job.result
-    await Promise.all([loadDocflowRecords(), loadDocflowDocuments()])
-    ElMessage.success('文件处理完成')
-  } catch (err) { ElMessage.error(err.message || '处理失败') }
+    docflowResult.value = normalizeDocflowResult(job.result)
+    const waitsForScan = job.result?.scan?.mode === 'awaiting_manual_scan'
+    const extractionSucceeded = job.result?.processing?.extraction?.status === 'succeeded'
+    ElMessage.success(waitsForScan && extractionSucceeded ? '粗提取完成，等待手动扫描' : '文件处理完成')
+    await Promise.all([
+      loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords(),
+      ...(waitsForScan ? [loadDocuments(), loadReviews(), loadKnowledgeSync()] : []),
+    ])
+  } catch (err) {
+    if (err !== 'cancel' && err !== 'close') ElMessage.error(err.message || '处理失败')
+  }
   finally { docflowRunning.value = false }
+}
+function normalizeDocflowResult(result) {
+  const value = result && typeof result === 'object' ? result : {}
+  const route = value.route && typeof value.route === 'object' ? value.route : {}
+  const processing = value.processing && typeof value.processing === 'object' ? value.processing : {}
+  return {
+    ...value,
+    route: {
+      ...route,
+      targets: Array.isArray(route.targets) ? route.targets : [],
+      reason: Array.isArray(route.reason) ? route.reason : route.reason ? [String(route.reason)] : [],
+    },
+    processing: {
+      ...processing,
+      extraction: { status: 'not_applicable', ...(processing.extraction || {}) },
+      web_research: { status: 'not_applicable', ...(processing.web_research || {}) },
+      tos_upload: { status: 'not_applicable', ...(processing.tos_upload || {}) },
+    },
+    extracted_fields: Array.isArray(value.extracted_fields) ? value.extracted_fields : [],
+  }
 }
 function routeLabel(target) { return ({ media: '媒体服务', knowledge_base: '知识库' })[target] || target }
 function processStatusType(status) { return ['succeeded', 'succeeded_no_fields', 'uploaded'].includes(status) ? 'success' : ['failed', 'llm_failed'].includes(status) ? 'danger' : 'warning' }
+function webResearchStatusLabel(status) {
+  return ['succeeded', 'succeeded_no_fields', 'no_results', 'no_pages'].includes(status) ? '已搜索' : processStatusLabel(status)
+}
 function processStatusLabel(status) {
-  return ({ succeeded: '成功', succeeded_no_fields: '已搜索，未发现可补充字段', failed: '失败', llm_failed: 'LLM 处理失败', llm_unavailable: 'LLM 未配置', no_results: '无搜索结果', no_pages: '网页无法访问', not_applicable: '不适用', skipped_extraction_failed: '粗提取失败，已跳过', empty: '未提取到文本', uploaded: '已上传', skipped: '未配置', unavailable: 'SDK 不可用' })[status] || status || '未知'
+  return ({ succeeded: '成功', succeeded_no_fields: '已搜索', no_results: '已搜索', no_pages: '已搜索', failed: '失败', llm_failed: 'LLM 处理失败', llm_unavailable: 'LLM 未配置', not_applicable: '不适用', skipped_extraction_failed: '粗提取失败，已跳过', empty: '未提取到文本', uploaded: '已上传', uploading: '后台上传中', skipped: '未配置', unavailable: 'SDK 不可用', normal: '正常', conflict: '冲突待审', duplicate: '重复待处理', superseded: '已被更替', pending_review: '待人工审批', unscanned: '未扫描', queued: '等待扫描', scan_error: '扫描失败', to_delete: '待删除' })[status] || status || '未知'
+}
+function recordStateLabel(state) {
+  return ({ active: '正常', processed: '已处理', pending_delete: '待删除', deleted: '已删除', pending_review: '待人工审批', purged: '已清理' })[state] || state || '正常'
+}
+function recordStateType(state) {
+  return ({ active: 'success', processed: 'info', pending_delete: 'warning', deleted: 'danger', pending_review: 'warning' })[state] || 'info'
+}
+function resolutionStatusLabel(status) {
+  return ({ agent_processed: '已处理', human_processed: '已人工处理' })[status] || ''
+}
+function resolutionStatusType(status) {
+  return status === 'human_processed' ? 'success' : 'info'
+}
+function syncStatusLabel(status) {
+  return ({
+    running: '同步中', uploading: '上传中', registered: '已登记', succeeded: '已同步',
+    tos_only: '仅存于 TOS', pending_delete: '待清理远端版本', deleted: '已从知识库删除',
+    awaiting_extraction: '等待扫描', pending_extraction: '等待抽取',
+    failed: '失败', partial: '部分成功', completed: '已完成', skipped: '已跳过',
+  })[status] || status || '未知'
+}
+function syncStatusType(status) {
+  return ({
+    running: 'warning', uploading: 'warning', registered: 'success', succeeded: 'success',
+    tos_only: 'warning', pending_delete: 'warning', deleted: 'info', failed: 'danger',
+    partial: 'warning', completed: 'success', skipped: 'info',
+  })[status] || 'info'
+}
+function knowledgeVersionLabel(versionId) {
+  const match = String(versionId || '').match(/:v(\d+)$/)
+  return match ? `v${match[1]}` : versionId || '—'
+}
+function applyDocflowRecordFilters() {
+  docflowRecordFilters.created_from = docflowRecordDateRange.value?.[0] || ''
+  docflowRecordFilters.created_to = docflowRecordDateRange.value?.[1] || ''
+  docflowRecordPage.value = 1
+  loadDocflowRecords()
+}
+async function applyUnifiedRecordFilters() {
+  docflowRecordPage.value = 1
+  docflowRecordFilters.search = unifiedRecordSearch.value.trim()
+  documentFilters.search = unifiedRecordSearch.value.trim()
+  await Promise.all([loadDocflowRecords(), loadDocuments()])
+}
+function handleDocflowJobSelection(rows) {
+  selectedDocflowJobs.value = rows.flatMap((row) => (row.versions || []).filter((version) => version.record_source !== 'knowledge_base').map((version) => version.job_id)).filter(Boolean)
+}
+async function deleteDocflowJobs(rows) {
+  const knowledgeDocument = (rows || []).find((row) => row.record_source === 'knowledge_base')?.knowledge_document
+  if (knowledgeDocument) return deleteDocument(knowledgeDocument)
+  const jobIds = (rows || []).map((row) => typeof row === 'string' ? row : row.job_id).filter(Boolean)
+  if (!jobIds.length) return ElMessage.warning('请先选择录入记录')
+  try {
+    await ElMessageBox.confirm(`将 ${jobIds.length} 条录入记录移入待删除队列，保留 3 天。之后原件还会保留 15 天供手动恢复。`, '移入待删除队列', { type: 'warning', confirmButtonText: '移入队列', cancelButtonText: '取消' })
+    const result = await api('/api/docflow/records', { method: 'DELETE', body: JSON.stringify({ job_ids: jobIds }) })
+    selectedDocflowJobs.value = []
+    await Promise.all([loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords()])
+    if (result.errors?.length) ElMessage.error(`已删除 ${result.deleted} 条，${result.errors.length} 条失败：${result.errors.join('；')}`)
+    else ElMessage.success(`已将 ${result.deleted} 条记录移入待删除队列`)
+  } catch (err) { if (err !== 'cancel') ElMessage.error(err.message || '删除失败') }
+}
+async function copyTosUri(uri) {
+  try {
+    await navigator.clipboard.writeText(uri)
+    ElMessage.success('TOS 对象地址已复制')
+  } catch { ElMessage.error('复制失败，请手动复制对象地址') }
 }
 function downloadDocflowArchive() {
   if (docflowResult.value?.archive_url) window.location.assign(docflowResult.value.archive_url)
 }
-function candidateLabel(type) {
-  return ({ exact_duplicate: '文件完全重复', near_duplicate: '近似重复', supplement: '字段互补', conflict: '字段冲突', low_confidence: '低置信度' })[type] || type
-}
-function candidateType(type) {
-  return ({ exact_duplicate: 'warning', near_duplicate: 'info', supplement: 'success', conflict: 'danger', low_confidence: 'warning' })[type] || 'info'
-}
-function candidateDecisionLabel(status) {
-  return ({ pending: '待审核', confirmed: '已确认', rejected: '已拒绝' })[status] || status
-}
-function sourceSummary(source) {
-  if (!source) return '无来源证据'
-  if (typeof source === 'string') return source
-  if (source.url) return `${source.title || source.url}${source.evidence ? `：${source.evidence}` : ''}`
-  if (source.evidence) return `${source.kind || '来源'}：${source.evidence}`
-  const entries = Object.entries(source).slice(0, 3).map(([field, item]) => `${field}：${item?.evidence || item?.url || item?.kind || '有记录'}`)
-  return entries.join('；') || '来源证据已保存'
-}
-async function decideDocflowCandidate(candidate, decision) {
+async function softDeletePendingRecord(row) {
   try {
-    await api(`/api/docflow/candidates/${encodeURIComponent(candidate.candidate_id)}/decision`, { method: 'POST', body: JSON.stringify({ decision }) })
-    if (docflowResult.value?.document_id) {
-      docflowResult.value.candidates = (await api(`/api/docflow/candidates?document_id=${encodeURIComponent(docflowResult.value.document_id)}&version_id=${encodeURIComponent(docflowResult.value.version_id)}`)).items
-      await loadDocflowRelationships(docflowResult.value.document_id)
-    }
-    await Promise.all([loadDocflowRecords(), loadDocflowDocuments()])
-    ElMessage.success(decision === 'confirmed' ? '关联已确认' : '候选已拒绝')
-  } catch (err) { ElMessage.error(err.message || '候选处理失败') }
+    await ElMessageBox.confirm(
+      `删除“${row.filename}”后，它会从待删除队列和录入记录中隐藏。TOS 原件还会保留 15 天，便于手动恢复。`,
+      '删除待删除文件',
+      { type: 'warning', confirmButtonText: '删除并隐藏', cancelButtonText: '取消' },
+    )
+    const result = await api('/api/docflow/records/soft-delete', {
+      method: 'POST', body: JSON.stringify({ job_ids: [row.job_id] }),
+    })
+    await Promise.all([loadDocflowRecords(), loadPendingDeleteRecords(), loadDocflowDocuments()])
+    if (result.errors?.length) ElMessage.error(result.errors.join('；'))
+    else ElMessage.success('文件已隐藏，TOS 原件仍保留')
+  } catch (err) { if (err !== 'cancel' && err !== 'close') ElMessage.error(err.message || '删除失败') }
 }
 async function showDocflowVersions(document) {
+  if (document.record_source === 'knowledge_base') return showVersions(document.knowledge_document)
   try {
     docflowVersionDocument.value = document
     docflowVersionRows.value = (await api(`/api/docflow/documents/${encodeURIComponent(document.document_id)}/versions`)).items
     docflowVersionDialog.value = true
   } catch (err) { ElMessage.error(err.message || '读取版本历史失败') }
+}
+async function editDocflowRecord(row) {
+  if (row.record_source === 'knowledge_base') return editDocument(row.knowledge_document)
+  const extension = String(row.filename || '').split('.').pop().toLowerCase()
+  const isProcessedFormat = ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp'].includes(extension)
+  if (!['md', 'txt'].includes(extension) && !isProcessedFormat) {
+    await ElMessageBox.alert('目前仅支持编辑 Markdown、TXT，以及 PDF/图片转换后的 Markdown。', '暂不支持该格式', { type: 'info', confirmButtonText: '知道了' })
+    return
+  }
+  if (!row.is_current) {
+    ElMessage.warning('请从当前版本记录进入在线编辑')
+    return
+  }
+  docflowEditLoading.value = true
+  try {
+    const detail = await api(`/api/docflow/documents/${encodeURIComponent(row.document_id)}/versions/${encodeURIComponent(row.version_id)}/content`)
+    docflowEditRecord.value = row
+    docflowEditKind.value = isProcessedFormat ? 'processed_markdown' : 'source'
+    docflowEditContent.value = isProcessedFormat
+      ? (detail.processed_markdown ?? detail.content ?? '')
+      : (detail.content || '')
+    if (isProcessedFormat && !docflowEditContent.value) {
+      throw new Error('该版本没有可编辑的处理后 Markdown')
+    }
+    docflowEditDialog.value = true
+  } catch (err) { ElMessage.error(err.message || '读取文件内容失败') }
+  finally { docflowEditLoading.value = false }
+}
+async function saveDocflowEdit() {
+  if (!docflowEditRecord.value) return
+  docflowEditSaving.value = true
+  try {
+    await api(`/api/docflow/documents/${encodeURIComponent(docflowEditRecord.value.document_id)}/versions/${encodeURIComponent(docflowEditRecord.value.version_id)}/content`, {
+      method: 'PUT', body: JSON.stringify({ content: docflowEditContent.value }),
+    })
+    docflowEditDialog.value = false
+    await Promise.all([loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords()])
+    ElMessage.success(docflowEditKind.value === 'processed_markdown' ? '处理后 Markdown 已保存为新版本' : '已保存为新版本')
+  } catch (err) { ElMessage.error(err.message || '保存失败') }
+  finally { docflowEditSaving.value = false }
 }
 async function rollbackDocflowVersion(version) {
   try {
@@ -231,12 +584,6 @@ async function rollbackDocflowVersion(version) {
     ElMessage.success('已创建回滚版本')
   } catch (err) { if (err !== 'cancel') ElMessage.error(err.message || '回滚失败') }
 }
-async function loadDocflowRelationships(documentId) {
-  docflowRelationshipDocumentId.value = documentId
-  try {
-    docflowRelationshipRows.value = (await api(`/api/docflow/relationships?document_id=${encodeURIComponent(documentId)}`)).items
-  } catch (err) { ElMessage.error(err.message || '读取跨文档来源失败') }
-}
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
@@ -245,8 +592,76 @@ function formatBytes(bytes) {
 function statusType(status) {
   return { active: 'success', historical: 'info', superseded: 'warning', retracted: 'danger', verified: 'success', contested: 'danger', unverified: 'warning', pending_review: 'warning' }[status] || 'info'
 }
+function maintenanceStatusType(status) {
+  return { normal: 'success', conflict: 'danger', scan_error: 'danger', duplicate: 'warning', superseded: 'warning', pending_review: 'warning', unscanned: 'info', to_delete: 'warning' }[status] || 'info'
+}
+function currentDocumentVersion(row) { return (row.versions || []).find((version) => version.is_current) }
 function labelType(label) { return ['冲突', '扫描失败'].includes(label) ? 'danger' : ['重复', '已被更替', '待删除', '未扫描', '待人工审批'].includes(label) ? 'warning' : 'info' }
 function displayStatus(status) { return { active: '活跃', missing: '缺失', deleted: '已软删除', historical: '历史', superseded: '已被更替', retracted: '已撤回', verified: '已核验', contested: '已争议', unverified: '未核验' }[status] || status }
+function reviewConfidencePercent(value) {
+  const numeric = Number(value)
+  return Number.isFinite(numeric) ? Math.round(numeric * 100) : 0
+}
+function reviewDocId(item, side) { return item[`${side}_doc_id`] || item[`${side}_document_id`] || '' }
+function reviewItemKey(item) { return item.task_id || item.case_id || item.candidate_id || `${reviewDocId(item, 'new')}:${reviewVersionId(item, 'new')}:${reviewDocId(item, 'old')}:${reviewVersionId(item, 'old')}` }
+function reviewDocTitle(item, side) { return item[`${side}_document_title`] || item[`${side}_document_name`] || item[`${side}_name`] || '' }
+function reviewVersionId(item, side) { return item[`${side}_version_id`] || item[`${side}_version`] || '' }
+function reviewVersionLabel(item, side) {
+  const number = item[`${side}_version_number`]
+  const versionId = reviewVersionId(item, side)
+  return number ? `v${number}` : versionId ? `· ${String(versionId).slice(-8)}` : ''
+}
+function reviewDocumentLabel(item, side) {
+  const title = reviewDocTitle(item, side) || reviewDocId(item, side) || '未命名文章'
+  const version = reviewVersionLabel(item, side)
+  return version ? `${title} · ${version}` : title
+}
+function reviewContent(item, side) { return item[`${side}_document_content`] || item[`${side}_content`] || '' }
+function reviewQuote(item, side) { return item[`${side}_quote`] || item[`${side}_evidence`] || '' }
+function openReview(item) {
+  selectedReview.value = item
+  reviewOriginalsOpen.value = false
+  reviewDrawer.value = true
+}
+function quoteSegments(content, quote) {
+  const source = String(content || '')
+  const needle = String(quote || '').trim()
+  if (!needle) return [{ text: source, highlighted: false }]
+  const index = source.indexOf(needle)
+  if (index < 0) return [{ text: source, highlighted: false }]
+  return [
+    { text: source.slice(0, index), highlighted: false },
+    { text: source.slice(index, index + needle.length), highlighted: true },
+    { text: source.slice(index + needle.length), highlighted: false },
+  ].filter((segment) => segment.text)
+}
+async function decideReview(item, decision) {
+  try {
+    const keepNew = decision === 'keep_new'
+    const keepTitle = reviewDocumentLabel(item, keepNew ? 'new' : 'old')
+    await ElMessageBox.confirm(
+      `保留“${keepTitle || '所选文章'}”并将另一方移入软删除。${reviewDocId(item, 'new') && reviewDocId(item, 'new') === reviewDocId(item, 'old') ? '两者属于同一逻辑文档，只会撤回败方版本参与维护，不会删除整篇文章。' : ''}`,
+      '确认处理冲突案例',
+      { type: 'warning', confirmButtonText: '确认保留', cancelButtonText: '返回' },
+    )
+    if (item.task_type === 'docflow_health') {
+      const preferredDocumentId = reviewDocId(item, keepNew ? 'new' : 'old')
+      if (!item.candidate_id || !preferredDocumentId) throw new Error('媒体审批任务缺少候选或文档标识')
+      await api(`/api/docflow/health-tasks/${encodeURIComponent(item.candidate_id)}/decision`, {
+        method: 'POST',
+        body: JSON.stringify({ preferred_document_id: preferredDocumentId }),
+      })
+    } else {
+      await api(`/api/reviews/${encodeURIComponent(item.case_id || item.task_id)}/decision`, {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      })
+    }
+    ElMessage.success(`已保留“${keepTitle || '所选文章'}”`)
+    reviewDrawer.value = false
+    await Promise.all([refreshAll(), loadReviews()])
+  } catch (err) { if (err !== 'cancel' && err !== 'close') ElMessage.error(err.message || '审批失败') }
+}
 function editDocument(record) {
   documentDialogTitle.value = '编辑原始文档'
   Object.assign(documentForm, { doc_id: record.doc_id, relative_path: record.relative_path, content: '', metadata: record.metadata || {} })
@@ -279,20 +694,6 @@ async function deleteDocument(record) {
     await api(`/api/documents/${record.doc_id}`, { method: 'DELETE' }); ElMessage.success('文档已删除'); await refreshAll()
   } catch (err) { if (err !== 'cancel') ElMessage.error(err.message || '删除失败') }
 }
-function openReview(item) { selectedReview.value = item; reviewLabel.value = item.proposed_relation === 'contradicts' ? 'conflict' : item.proposed_relation === 'duplicate' ? 'duplicate' : 'normal'; reviewDrawer.value = true }
-async function openMaintenance(record) {
-  try {
-    selectedMaintenance.value = await api(`/api/documents/${encodeURIComponent(record.doc_id)}/maintenance`)
-    maintenanceDrawer.value = true
-  } catch (err) { ElMessage.error(err.message) }
-}
-async function decideReview(item) {
-  try {
-    await api(`/api/reviews/${item.task_id}/decision`, { method: 'POST', body: JSON.stringify({ label: reviewLabel.value }) })
-    ElMessage.success(`文章已标记为“${labelText(reviewLabel.value)}”`); reviewDrawer.value = false; await refreshAll()
-  } catch (err) { ElMessage.error(err.message) }
-}
-function labelText(label) { return ({ normal: '正常', conflict: '冲突', duplicate: '重复', superseded: '已被更替', to_delete: '待删除', scan_error: '扫描失败', unscanned: '未扫描' })[label] || label }
 function handleDocumentSelection(rows) {
   const visibleIds = new Set(documents.value.items.map((item) => item.doc_id))
   selectedDocuments.value = [
@@ -302,15 +703,19 @@ function handleDocumentSelection(rows) {
 }
 async function openScanProgress() {
   scanProgressVisible.value = true
-  await loadDashboard()
+  await pollScan()
 }
 async function scanDocument(record) {
   scanningDocumentId.value = record.doc_id
   try {
     const result = await api(`/api/documents/${encodeURIComponent(record.doc_id)}/scan`, { method: 'POST' })
-    ElMessage.success(`“${record.name}”已加入单篇扫描`)
+    if (result.mode === 'already_scanned') {
+      ElMessage.info(`“${record.name}”当前版本已经扫描完成`)
+      return result
+    }
+    if (result.mode !== 'scan_running') ElMessage.success(`“${record.name}”已开始扫描`)
+    wasScanRunning = true
     await openScanProgress()
-    await refreshAll()
     return result
   } catch (err) { ElMessage.error(err.message || '单篇扫描失败') }
   finally { scanningDocumentId.value = '' }
@@ -324,9 +729,10 @@ async function scanSelectedDocuments() {
       body: JSON.stringify({ document_ids: records.map((item) => item.doc_id) }),
     })
     selectedDocuments.value = []
-    ElMessage.success(`已加入 ${result.queued || records.length} 篇文档的批量扫描`)
+    if (result.mode === 'already_scanned') return ElMessage.info('所选文档的当前版本已经扫描完成')
+    if (result.mode !== 'scan_running') ElMessage.success(`已加入 ${result.queued} 篇文档的批量扫描`)
+    wasScanRunning = true
     await openScanProgress()
-    await refreshAll()
   } catch (err) { ElMessage.error(err.message || '批量扫描失败') }
 }
 async function runProcess(fullScan = false) {
@@ -338,15 +744,14 @@ async function runProcess(fullScan = false) {
   try {
     lastProcess.value = await api(`/api/process?full_scan=${fullScan}`, { method: 'POST' })
     ElMessage.success(fullScan ? `全量扫描已加入后台（${lastProcess.value.queued || 0} 篇）` : `增量扫描已加入后台（${lastProcess.value.queued || 0} 篇）`)
+    wasScanRunning = true
     await openScanProgress()
-    await refreshAll()
   }
   catch (err) { ElMessage.error(err.message) }
   finally { processRunning.value = false }
 }
 function applyDocumentFilters() { Object.assign(documentFilters, { search: documentDraft.search || '', lifecycle: documentDraft.lifecycle || '', label: documentDraft.label || '', category: documentDraft.category || '', page: 1 }); loadDocuments() }
 function applyClaimFilters() { Object.assign(claimFilters, { search: claimDraft.search || '', lifecycle_status: claimDraft.lifecycle_status || '', verification_status: claimDraft.verification_status || '', category: claimDraft.category || '', page: 1 }); loadClaims() }
-function goToReviews() { activeView.value = 'reviews'; loadReviews() }
 async function showVersions(record) {
   try { versionDocument.value = record; versionRows.value = (await api(`/api/documents/${record.doc_id}/versions`)).items; versionDialog.value = true }
   catch (err) { ElMessage.error(err.message) }
@@ -374,7 +779,7 @@ onMounted(async () => {
   wasScanRunning = Boolean(dashboard.value.scan?.running)
   scanPollTimer = window.setInterval(() => {
     if (dashboard.value.scan?.running || scanProgressVisible.value) pollScan()
-  }, 2000)
+  }, 700)
 })
 onUnmounted(() => {
   if (scanPollTimer) window.clearInterval(scanPollTimer)
@@ -394,19 +799,19 @@ onUnmounted(() => {
     </aside>
 
     <main class="main-stage">
-      <header class="topbar"><div><div class="eyebrow">{{ activeView === 'docflow' ? 'DOCFLOW / ROUTING OPS' : 'SCREEN / KNOWLEDGE OPS' }}</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台{{ dashboard.scan.run_type === 'incremental_scan' ? '增量' : dashboard.scan.run_type === 'document_scan' ? '单篇' : dashboard.scan.run_type === 'batch_scan' ? '批量' : '全量' }}扫描中 {{ dashboard.scan.percent || 0 }}%</el-tag><el-tag v-else-if="dashboard.scan?.status === 'interrupted'" type="danger" size="small" effect="plain" class="scan-badge">上次扫描已中断</el-tag></p></div><div v-if="activeView !== 'docflow'" class="top-actions"><el-button circle text @click="refreshAll" title="刷新"><el-icon><Refresh /></el-icon></el-button><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></div></header>
+      <header class="topbar"><div><div class="eyebrow">{{ activeView === 'docflow' ? 'DOCFLOW / ROUTING OPS' : 'SCREEN / KNOWLEDGE OPS' }}</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台{{ dashboard.scan.run_type === 'incremental_scan' ? '增量' : dashboard.scan.run_type === 'document_scan' ? '单篇' : dashboard.scan.run_type === 'batch_scan' ? '批量' : '全量' }}扫描中 {{ dashboard.scan.percent || 0 }}%</el-tag><el-tag v-else-if="dashboard.scan?.status === 'interrupted'" type="danger" size="small" effect="plain" class="scan-badge">上次扫描已中断</el-tag></p></div><div class="top-actions"><el-button v-if="dashboard.scan?.run_id" plain @click="openScanProgress"><el-icon><View /></el-icon>{{ dashboard.scan.running ? '查看扫描进度' : '最近扫描' }}</el-button><el-button circle text :loading="loading" @click="refreshCurrentView" title="刷新当前页面"><el-icon><Refresh /></el-icon></el-button><template v-if="activeView !== 'docflow' && activeView !== 'claims' && activeView !== 'deletions'"><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></template></div></header>
       <el-alert v-if="error" :title="error" type="error" show-icon closable @close="error = ''" class="page-alert" />
 
       <section v-if="activeView === 'dashboard'" class="view-content dashboard-view">
         <div class="metric-grid">
           <div class="metric-panel accent-blue"><div class="metric-label">原始文档</div><strong>{{ dashboard.documents_total || 0 }}</strong><span>活跃 {{ dashboard.active_documents || 0 }} · 缺失 {{ dashboard.missing_documents || 0 }}</span></div>
           <div class="metric-panel accent-orange"><div class="metric-label">事实声明</div><strong>{{ dashboard.claims_total || 0 }}</strong><span>已核验 {{ dashboard.verified_claims || 0 }} · 争议 {{ dashboard.contested_claims || 0 }}</span></div>
-          <div class="metric-panel accent-red clickable" @click="goToReviews"><div class="metric-label">待人工审批</div><strong>{{ dashboard.pending_reviews || 0 }}</strong><span>需要介入的维护任务 <el-icon><ArrowRight /></el-icon></span></div>
+          <div class="metric-panel accent-red clickable" @click="switchView('deletions')"><div class="metric-label">待删除文件</div><strong>{{ pendingDeleteRecords.total || 0 }}</strong><span>查看待删除队列 <el-icon><ArrowRight /></el-icon></span></div>
           <div class="metric-panel accent-green"><div class="metric-label">当前版本</div><strong>{{ dashboard.reconcile?.modified || 0 }}</strong><span>本次扫描发现变更</span></div>
         </div>
         <div class="dashboard-grid">
-          <section class="content-panel category-panel"><div class="panel-heading"><div><h2>文档分类</h2><p>按文件名识别的原始知识分布</p></div><el-button text @click="switchView('documents')">查看文档 <el-icon><ArrowRight /></el-icon></el-button></div><div class="category-body"><div class="pie-chart" :style="{ background: categoryGradient }"><div class="pie-hole"><strong>{{ categoryTotal }}</strong><span>篇文档</span></div></div><div class="legend-list"><div v-for="(item, index) in categories" :key="item.name" class="legend-row"><i :class="`legend-dot dot-${index % 7}`"></i><span>{{ item.name }}</span><b>{{ item.value }}</b></div><div v-if="!categories.length" class="empty-copy">还没有文档分类数据</div></div></div></section>
-          <section class="content-panel status-panel"><div class="panel-heading"><div><h2>维护状态</h2><p>当前声明的可用性分布</p></div></div><div class="status-list"><div class="status-row"><span><i class="status-dot green"></i>已核验</span><strong>{{ dashboard.verified_claims || 0 }}</strong><div class="status-track"><i :style="{ width: `${dashboard.claims_total ? dashboard.verified_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div><div class="status-row"><span><i class="status-dot amber"></i>未核验</span><strong>{{ dashboard.unverified_claims || 0 }}</strong><div class="status-track"><i class="amber-fill" :style="{ width: `${dashboard.claims_total ? dashboard.unverified_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div><div class="status-row"><span><i class="status-dot red"></i>存在争议</span><strong>{{ dashboard.contested_claims || 0 }}</strong><div class="status-track"><i class="red-fill" :style="{ width: `${dashboard.claims_total ? dashboard.contested_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div></div><div class="status-note"><el-icon><InfoFilled /></el-icon><span>待审批内容不会静默进入最终结论，可在“人工审批”中逐条处理。</span></div></section>
+          <section class="content-panel category-panel"><div class="panel-heading"><div><h2>文档分类</h2><p>按文件名识别的原始知识分布</p></div><el-button text @click="switchView('claims')">查看录入记录 <el-icon><ArrowRight /></el-icon></el-button></div><div class="category-body"><div class="pie-chart" :style="{ background: categoryGradient }"><div class="pie-hole"><strong>{{ categoryTotal }}</strong><span>篇文档</span></div></div><div class="legend-list"><div v-for="(item, index) in categories" :key="item.name" class="legend-row"><i :class="`legend-dot dot-${index % 7}`"></i><span>{{ item.name }}</span><b>{{ item.value }}</b></div><div v-if="!categories.length" class="empty-copy">还没有文档分类数据</div></div></div></section>
+          <section class="content-panel status-panel"><div class="panel-heading"><div><h2>维护状态</h2><p>当前声明的可用性分布</p></div></div><div class="status-list"><div class="status-row"><span><i class="status-dot green"></i>已核验</span><strong>{{ dashboard.verified_claims || 0 }}</strong><div class="status-track"><i :style="{ width: `${dashboard.claims_total ? dashboard.verified_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div><div class="status-row"><span><i class="status-dot amber"></i>未核验</span><strong>{{ dashboard.unverified_claims || 0 }}</strong><div class="status-track"><i class="amber-fill" :style="{ width: `${dashboard.claims_total ? dashboard.unverified_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div><div class="status-row"><span><i class="status-dot red"></i>存在争议</span><strong>{{ dashboard.contested_claims || 0 }}</strong><div class="status-track"><i class="red-fill" :style="{ width: `${dashboard.claims_total ? dashboard.contested_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div></div><div class="status-note"><el-icon><InfoFilled /></el-icon><span>未核验和存在争议的声明不会静默进入最终结论。</span></div></section>
         </div>
         <section class="content-panel activity-panel"><div class="panel-heading"><div><h2>本次扫描</h2><p>文件系统与维护台账的最新同步结果</p></div><el-tag :type="dashboard.scan?.running ? 'warning' : dashboard.scan?.status === 'failed' ? 'danger' : 'success'" effect="plain">{{ dashboard.scan?.running ? '进行中' : dashboard.scan?.status === 'completed' ? '已完成' : dashboard.scan?.status === 'interrupted' ? '已中断' : '已连接' }}</el-tag></div><div v-if="dashboard.scan?.total" class="scan-progress"><div class="scan-progress-meta"><span>{{ dashboard.scan.run_type === 'incremental_scan' ? '增量维护进度' : dashboard.scan.run_type === 'document_scan' ? '单篇维护进度' : dashboard.scan.run_type === 'batch_scan' ? '批量维护进度' : '全量维护进度' }}</span><b>{{ dashboard.scan.completed || 0 }} / {{ dashboard.scan.total }} 篇</b></div><el-progress :percentage="dashboard.scan.percent || 0" :status="dashboard.scan.status === 'failed' ? 'exception' : dashboard.scan.running ? undefined : 'success'" /><small>成功 {{ dashboard.scan.succeeded || 0 }} · 失败 {{ dashboard.scan.failed || 0 }}<span v-if="dashboard.scan.error"> · {{ dashboard.scan.error }}</span></small></div><div class="scan-grid"><div><span>新增</span><strong>{{ dashboard.reconcile?.added || 0 }}</strong></div><div><span>修改</span><strong>{{ dashboard.reconcile?.modified || 0 }}</strong></div><div><span>未变化</span><strong>{{ dashboard.reconcile?.unchanged || 0 }}</strong></div><div><span>缺失</span><strong>{{ dashboard.reconcile?.missing || 0 }}</strong></div></div></section>
       </section>
@@ -438,47 +843,17 @@ onUnmounted(() => {
             <div class="docflow-summary-row"><span>路由目标</span><div><el-tag v-for="target in docflowResult.route.targets" :key="target" effect="plain" type="success">{{ routeLabel(target) }}</el-tag><el-tag v-if="!docflowResult.route.targets.length" effect="plain" type="warning">待确认</el-tag></div></div>
             <div class="docflow-summary-row"><span>路由依据</span><p>{{ docflowResult.route.reason.join('；') }}</p></div>
             <div class="docflow-summary-row"><span>粗提取</span><div class="docflow-summary-detail"><el-tag :type="processStatusType(docflowResult.processing.extraction.status)" effect="plain">{{ processStatusLabel(docflowResult.processing.extraction.status) }}</el-tag><p v-if="docflowResult.processing.extraction.error">{{ docflowResult.processing.extraction.error }}</p></div></div>
-            <div class="docflow-summary-row"><span>联网补充</span><div class="docflow-summary-detail"><el-tag :type="processStatusType(docflowResult.processing.web_research.status)" effect="plain">{{ processStatusLabel(docflowResult.processing.web_research.status) }}</el-tag><p v-if="docflowResult.processing.web_research.query">{{ docflowResult.processing.web_research.query }} · LLM {{ docflowResult.processing.web_research.llm_used ? '已调用' : '未调用' }}</p><p v-if="docflowResult.processing.web_research.reason">{{ docflowResult.processing.web_research.reason }}</p></div></div>
-            <div class="docflow-summary-row"><span>TOS 原件</span><div class="docflow-summary-detail"><el-tag :type="processStatusType(docflowResult.processing.tos_upload.status)" effect="plain">{{ processStatusLabel(docflowResult.processing.tos_upload.status) }}</el-tag><a v-if="docflowResult.processing.tos_upload.uri" :href="docflowResult.processing.tos_upload.uri">{{ docflowResult.processing.tos_upload.uri }}</a><p v-else>{{ docflowResult.processing.tos_upload.reason }}</p></div></div>
+            <div class="docflow-summary-row"><span>联网补充</span><div class="docflow-summary-detail"><el-tag :type="processStatusType(docflowResult.processing?.web_research?.status || 'not_applicable')" effect="plain">{{ webResearchStatusLabel(docflowResult.processing?.web_research?.status || 'not_applicable') }}</el-tag><p v-if="['failed', 'llm_failed', 'llm_unavailable'].includes(docflowResult.processing?.web_research?.status)">{{ docflowResult.processing?.web_research?.reason }}</p></div></div>
+            <div class="docflow-summary-row"><span>TOS 原件</span><div class="docflow-summary-detail"><el-tag :type="processStatusType(docflowResult.processing?.tos_upload?.status || 'not_applicable')" effect="plain">{{ processStatusLabel(docflowResult.processing?.tos_upload?.status || 'not_applicable') }}</el-tag><p v-if="docflowResult.processing?.tos_upload?.reason">{{ docflowResult.processing.tos_upload.reason }}</p></div></div>
             <div v-if="docflowResult.media_id" class="docflow-summary-row"><span>媒体记录</span><div><code>{{ docflowResult.media_id }}</code><p>{{ docflowResult.media_name || '媒体名称尚未识别' }} · {{ docflowResult.media_created ? '已新建' : '已匹配' }}</p></div></div>
-            <div v-if="docflowResult.placement_record_ids?.length" class="docflow-summary-row"><span>点位记录 ID</span><div class="docflow-id-list"><code v-for="id in docflowResult.placement_record_ids" :key="id">{{ id }}</code></div></div>
-          </section>
-          <section class="docflow-section">
-            <div class="docflow-section-heading"><div><h3>重复与冲突候选</h3><p>只有人工确认后才会建立跨文档关联，不会自动覆盖字段</p></div></div>
-            <div v-for="candidate in docflowResult.candidates" :key="candidate.candidate_id" class="docflow-candidate">
-              <div class="docflow-candidate-head"><div><el-tag :type="candidateType(candidate.candidate_type)" effect="plain">{{ candidateLabel(candidate.candidate_type) }}</el-tag><el-tag effect="plain">{{ candidateDecisionLabel(candidate.status) }}</el-tag><span>置信分 {{ Math.round((candidate.score || 0) * 100) }}%</span></div><div v-if="candidate.status === 'pending'" class="toolbar-actions"><el-button size="small" type="success" plain @click="decideDocflowCandidate(candidate, 'confirmed')">确认关联</el-button><el-button size="small" type="danger" plain @click="decideDocflowCandidate(candidate, 'rejected')">拒绝</el-button></div></div>
-              <p>{{ candidate.reason }}</p>
-              <small>匹配来源：{{ candidate.matched_filename }} · v{{ candidate.matched_version_number }} · {{ candidate.matched_document_id }}</small>
-              <div v-for="(match, index) in candidate.details?.placements || []" :key="`${candidate.candidate_id}-${index}`" class="docflow-candidate-match">
-                <strong>{{ match.new_placement_name || '未命名点位' }} ↔ {{ match.matched_placement_name || '未命名点位' }}</strong>
-                <div v-for="difference in match.field_differences" :key="`${difference.field}-${difference.new_value}`" class="docflow-difference">
-                  <b>{{ difference.field }}</b><span>新：{{ difference.new_value }} <small>{{ sourceSummary(difference.new_source) }}</small></span><span>已有：{{ difference.matched_value }} <small>{{ sourceSummary(difference.matched_source) }}</small></span>
-                </div>
-                <small v-if="match.new_only_fields?.length">新资料补充字段：{{ match.new_only_fields.join('、') }}</small><small v-if="match.matched_only_fields?.length">已有资料独有字段：{{ match.matched_only_fields.join('、') }}</small>
-              </div>
-            </div>
-            <el-empty v-if="!docflowResult.candidates?.length" description="没有发现重复、近似或冲突候选" :image-size="48" />
-          </section>
-          <section class="docflow-section">
-            <div class="docflow-section-heading"><div><h3>已确认的跨文档来源</h3><p>仅展示人工确认的媒体或点位关联</p></div><el-button text @click="loadDocflowRelationships(docflowResult.document_id)"><el-icon><Refresh /></el-icon>查询来源</el-button></div>
-            <div v-for="item in docflowRelationshipRows" :key="item.relation_id" class="docflow-relation-row"><div><b>{{ item.new_filename }} · {{ item.new_placement_name || item.new_version_id }}</b><small>{{ item.new_document_id }} · {{ item.new_version_id }}</small><small>{{ sourceSummary(item.new_field_sources) }}</small></div><el-icon><ArrowRight /></el-icon><div><b>{{ item.matched_filename }} · {{ item.matched_placement_name || item.matched_version_id }}</b><small>{{ item.matched_document_id }} · {{ item.matched_version_id }}</small><small>{{ sourceSummary(item.matched_field_sources) }}</small></div></div>
-            <el-empty v-if="docflowRelationshipDocumentId === docflowResult.document_id && !docflowRelationshipRows.length" description="该文档目前没有已确认的跨文档关联" :image-size="48" />
           </section>
           <section class="docflow-section">
             <div class="docflow-section-heading"><div><h3>粗提取字段</h3><p>只显示原件支持且通过引句核对的字段</p></div></div>
             <el-table :data="docflowResult.extracted_fields" empty-text="没有可核验的非空字段">
+              <el-table-column label="范围" min-width="160"><template #default="{ row }">{{ row.placement_name || '媒体级' }}</template></el-table-column>
               <el-table-column prop="field" label="字段" width="180" />
               <el-table-column prop="value" label="内容" min-width="220" />
               <el-table-column prop="evidence" label="原件证据" min-width="300" />
-            </el-table>
-          </section>
-          <section class="docflow-section">
-            <div class="docflow-section-heading"><div><h3>联网补充字段</h3><p>仅显示存在真实页面证据的非空字段</p></div></div>
-            <el-table :data="docflowResult.web_supplement_fields" empty-text="没有找到可核验的公开补充字段">
-              <el-table-column prop="field" label="字段" width="180" />
-              <el-table-column prop="value" label="内容" min-width="220" />
-              <el-table-column label="来源网页" min-width="250"><template #default="{ row }"><a :href="row.source_url" target="_blank" rel="noreferrer">{{ row.source_title || row.source_url }}</a></template></el-table-column>
-              <el-table-column prop="evidence" label="页面证据" min-width="280" />
             </el-table>
           </section>
           <section v-if="docflowResult.media_id" class="docflow-section">
@@ -488,7 +863,7 @@ onUnmounted(() => {
         </template>
       </section>
 
-      <section v-else-if="activeView === 'documents'" class="view-content">
+      <section v-if="false && activeView === 'documents'" class="view-content">
         <div class="toolbar">
           <div class="filter-group">
             <el-input v-model="documentDraft.search" clearable placeholder="搜索文件名或路径"><template #prefix><el-icon><Search /></el-icon></template></el-input>
@@ -502,52 +877,134 @@ onUnmounted(() => {
         <div class="table-panel">
           <el-table :data="documents.items" row-key="doc_id" empty-text="没有匹配的原始文档" @selection-change="handleDocumentSelection">
             <el-table-column type="selection" width="48" reserve-selection :selectable="(row) => row.lifecycle === 'active'" />
+            <el-table-column type="expand" width="42"><template #default="{ row }"><div class="document-version-list"><el-table :data="row.versions || []" row-key="version_id" size="small" empty-text="没有版本记录"><el-table-column label="版本" width="150"><template #default="{ row: version }"><div class="version-state-cell"><el-tag :type="version.is_current ? 'success' : 'info'" size="small" effect="plain">v{{ version.version }}{{ version.is_current ? ' 当前' : '' }}</el-tag><small>{{ version.created_at }}</small></div></template></el-table-column><el-table-column label="维护状态" min-width="220"><template #default="{ row: version }"><div class="tag-stack"><el-tag :type="maintenanceStatusType(version.maintenance_status)" size="small" effect="plain">{{ version.maintenance_status_display }}</el-tag><el-tag v-for="label in version.maintenance_labels || []" :key="label" :type="labelType(label)" size="small" effect="light">{{ label }}</el-tag><el-tooltip v-if="version.maintenance_error" :content="version.maintenance_error" placement="top"><el-tag type="danger" size="small">查看失败原因</el-tag></el-tooltip></div></template></el-table-column><el-table-column label="扫描记录" min-width="240"><template #default="{ row: version }"><span class="version-maintenance-note">{{ version.maintenance_scanned_at ? `最近扫描 ${version.maintenance_scanned_at}` : '该版本尚未完成维护扫描' }}</span></template></el-table-column></el-table></div></template></el-table-column>
             <el-table-column label="文档" min-width="350"><template #default="{ row }"><div class="doc-cell"><div class="file-icon"><el-icon><Document /></el-icon></div><div><b>{{ row.name }}</b><small>{{ row.relative_path }} · v{{ row.version }}</small></div></div></template></el-table-column>
             <el-table-column label="分类" width="150"><template #default="{ row }"><el-tag effect="plain" size="small">{{ row.category }}</el-tag></template></el-table-column>
-            <el-table-column label="维护标签" min-width="210"><template #default="{ row }"><div class="tag-stack"><el-tag v-for="label in (row.metadata.maintenance_labels || [])" :key="label" :type="labelType(label)" size="small" effect="light">{{ label }}</el-tag><el-tooltip v-if="row.metadata.maintenance_error" :content="row.metadata.maintenance_error" placement="top"><el-tag type="danger" size="small">查看失败原因</el-tag></el-tooltip><span v-if="!(row.metadata.maintenance_labels || []).length" class="muted">未扫描</span></div></template></el-table-column>
+            <el-table-column label="当前版本维护状态" min-width="210"><template #default="{ row }"><div class="tag-stack"><el-tag :type="maintenanceStatusType(currentDocumentVersion(row)?.maintenance_status || row.metadata.maintenance_status)" size="small" effect="plain">{{ currentDocumentVersion(row)?.maintenance_status_display || row.metadata.maintenance_status_display || '未扫描' }}</el-tag><el-tag v-if="resolutionStatusLabel(row.metadata.resolution_status)" :type="resolutionStatusType(row.metadata.resolution_status)" size="small" effect="light">{{ resolutionStatusLabel(row.metadata.resolution_status) }}</el-tag><el-tooltip v-if="currentDocumentVersion(row)?.maintenance_error || row.metadata.maintenance_error" :content="currentDocumentVersion(row)?.maintenance_error || row.metadata.maintenance_error" placement="top"><el-tag type="danger" size="small">查看失败原因</el-tag></el-tooltip></div></template></el-table-column>
             <el-table-column label="状态" width="100"><template #default="{ row }"><el-tag :type="statusType(row.lifecycle)" size="small">{{ displayStatus(row.lifecycle) }}</el-tag></template></el-table-column>
             <el-table-column label="大小" width="100"><template #default="{ row }">{{ formatBytes(row.size_bytes) }}</template></el-table-column>
-            <el-table-column label="操作" width="340" fixed="right"><template #default="{ row }"><el-button text type="primary" @click="openMaintenance(row)">详情</el-button><el-button text type="primary" :loading="scanningDocumentId === row.doc_id" :disabled="row.lifecycle !== 'active' || scanBusy" @click="scanDocument(row)">扫描</el-button><el-button text type="primary" :disabled="scanBusy" @click="showVersions(row)">版本</el-button><el-button text type="primary" :disabled="scanBusy" @click="editDocument(row)">编辑</el-button><el-button v-if="row.lifecycle === 'deleted'" text type="success" :disabled="scanBusy" @click="restoreDocument(row)">恢复</el-button><el-button v-else text type="danger" :disabled="scanBusy" @click="deleteDocument(row)">删除</el-button></template></el-table-column>
+            <el-table-column label="操作" width="340" fixed="right"><template #default="{ row }"><el-button text type="primary" :loading="scanningDocumentId === row.doc_id" :disabled="row.lifecycle !== 'active' || scanBusy" @click="scanDocument(row)">扫描</el-button><el-button text type="primary" :disabled="scanBusy" @click="showVersions(row)">版本</el-button><el-button text type="primary" :disabled="scanBusy" @click="editDocument(row)">编辑</el-button><el-button v-if="row.lifecycle === 'deleted'" text type="success" :disabled="scanBusy" @click="restoreDocument(row)">恢复</el-button><el-button v-else text type="danger" :disabled="scanBusy" @click="deleteDocument(row)">删除</el-button></template></el-table-column>
           </el-table>
           <div class="table-footer"><span>共 {{ documents.total }} 篇</span><el-pagination v-model:current-page="documentFilters.page" :page-size="documentFilters.page_size" :total="documents.total" layout="prev, pager, next" @current-change="loadDocuments" /></div>
         </div>
       </section>
 
       <section v-else-if="activeView === 'claims'" class="view-content">
-        <div class="toolbar"><div><h2 class="records-title">录入记录</h2><p class="records-subtitle">查看文件进入知识库服务或媒体服务的处理结果 · 数据库 {{ docflowRecords.database || '读取中' }}</p></div><el-button text @click="loadDocflowRecords"><el-icon><Refresh /></el-icon>刷新记录</el-button></div>
+        <div class="toolbar">
+          <div class="filter-group">
+            <el-input v-model="unifiedRecordSearch" clearable placeholder="搜索文章或媒体名称" @keyup.enter="applyUnifiedRecordFilters"><template #prefix><el-icon><Search /></el-icon></template></el-input>
+            <el-select v-model="docflowRecordFilters.route_target" clearable placeholder="服务类型"><el-option label="媒体服务" value="media" /><el-option label="知识库" value="knowledge_base" /></el-select>
+            <el-select v-model="docflowRecordFilters.processing_status" clearable placeholder="处理状态"><el-option label="提取成功" value="extraction_succeeded" /><el-option label="提取失败" value="extraction_failed" /><el-option label="联网失败" value="web_failed" /><el-option label="TOS 已上传" value="tos_uploaded" /><el-option label="TOS 失败" value="tos_failed" /></el-select>
+            <el-select v-model="docflowRecordFilters.status" clearable placeholder="处理状态"><el-option label="正常" value="active" /><el-option label="已处理" value="processed" /></el-select>
+            <el-date-picker v-model="docflowRecordDateRange" type="daterange" value-format="YYYY-MM-DD" range-separator="至" start-placeholder="开始日期" end-placeholder="结束日期" />
+            <el-button type="primary" @click="applyUnifiedRecordFilters"><el-icon><Search /></el-icon>搜索</el-button>
+          </div>
+          <div class="toolbar-actions">
+            <el-button plain @click="Promise.all([loadDocflowRecords(), loadDocuments()])"><el-icon><Refresh /></el-icon>刷新</el-button>
+            <el-button type="danger" plain :disabled="!selectedDocflowJobs.length" @click="deleteDocflowJobs(selectedDocflowJobs)"><el-icon><Delete /></el-icon>批量删除{{ selectedDocflowJobs.length ? `（${selectedDocflowJobs.length}）` : '' }}</el-button>
+          </div>
+        </div>
+        <p class="records-subtitle">知识库文章与媒体录入按文件名归并；展开文章查看两套服务各自的版本状态 · {{ docflowRecords.database || '读取中' }}</p>
         <div class="table-panel">
-          <el-table :data="docflowRecords.items" row-key="job_id" empty-text="还没有录入处理记录">
-            <el-table-column type="expand"><template #default="{ row }"><div class="docflow-record-details">
-              <section><h3>粗提取字段</h3><div v-for="item in row.extraction_fields" :key="`${item.field}-${item.value}`" class="docflow-record-fact"><b>{{ item.field }}</b><span>{{ item.value }}</span><small>{{ item.evidence }}</small></div><p v-if="!row.extraction_fields?.length" class="muted">没有非空粗提取字段</p></section>
-              <section><h3>联网补充字段</h3><div v-for="item in row.web_supplement_fields" :key="`${item.field}-${item.value}-${item.source_url}`" class="docflow-record-fact"><b>{{ item.field }}</b><span>{{ item.value }}</span><a :href="item.source_url" target="_blank" rel="noreferrer">{{ item.source_title || item.source_url }}</a><small>{{ item.evidence }}</small></div><p v-if="!row.web_supplement_fields?.length" class="muted">没有可核验的公开字段</p></section>
-              <section v-if="row.media_id"><h3>媒体服务 JSON</h3><pre class="docflow-json">{{ JSON.stringify(row.supplement_json, null, 2) }}</pre></section>
-              <section><h3>版本与关联</h3><div class="toolbar-actions"><el-button size="small" plain @click="showDocflowVersions(row)">版本历史 · v{{ row.version_number || '?' }}</el-button><el-button size="small" plain @click="loadDocflowRelationships(row.document_id)">查询已确认来源</el-button></div><div v-for="candidate in row.candidates || []" :key="candidate.candidate_id" class="docflow-candidate"><div class="docflow-candidate-head"><div><el-tag :type="candidateType(candidate.candidate_type)" effect="plain">{{ candidateLabel(candidate.candidate_type) }}</el-tag><el-tag effect="plain">{{ candidateDecisionLabel(candidate.status) }}</el-tag></div><div v-if="candidate.status === 'pending'" class="toolbar-actions"><el-button size="small" type="success" plain @click="decideDocflowCandidate(candidate, 'confirmed')">确认</el-button><el-button size="small" type="danger" plain @click="decideDocflowCandidate(candidate, 'rejected')">拒绝</el-button></div></div><p>{{ candidate.reason }}</p><small>{{ candidate.matched_filename }} · v{{ candidate.matched_version_number }} · {{ candidate.matched_document_id }}</small></div><template v-if="docflowRelationshipDocumentId === row.document_id"><div v-for="item in docflowRelationshipRows" :key="item.relation_id" class="docflow-relation-row"><span>{{ item.new_filename }} · {{ item.new_placement_name || item.new_version_id }}</span><el-icon><ArrowRight /></el-icon><span>{{ item.matched_filename }} · {{ item.matched_placement_name || item.matched_version_id }}</span></div><p v-if="!docflowRelationshipRows.length" class="muted">没有已确认的跨文档来源</p></template></section>
-              <section><h3>服务目标与标识</h3><p>{{ row.route_targets.map(routeLabel).join(' + ') || '待确认' }}</p><p>文档 {{ row.document_id }} · 版本 {{ row.version_id }}</p><a v-if="row.tos_uri" :href="row.tos_uri">TOS 原件</a></section>
-            </div></template></el-table-column>
-            <el-table-column label="文件" min-width="280"><template #default="{ row }"><div class="doc-cell"><div class="file-icon"><el-icon><Document /></el-icon></div><div><b>{{ row.filename }}</b><small>{{ row.document_id }} · v{{ row.version_number || '?' }}{{ row.is_current ? ' 当前' : '' }} · {{ row.created_at }}</small></div></div></template></el-table-column>
+          <el-table :data="unifiedArticleGroups" row-key="group_key" empty-text="还没有知识库文章或媒体录入记录" @selection-change="handleDocflowJobSelection">
+            <el-table-column type="selection" width="48" reserve-selection />
+            <el-table-column type="expand"><template #default="{ row }"><div class="docflow-version-list"><el-table :data="row.versions" row-key="job_id" size="small" empty-text="没有版本记录"><el-table-column label="文件 / 版本" min-width="270"><template #default="{ row: version }"><div class="doc-cell"><div class="file-icon"><el-icon><Document /></el-icon></div><div><b>{{ version.filename }}</b><small>{{ version.document_id }} · v{{ version.version_number || '?' }}{{ version.is_current ? ' 当前' : '' }} · {{ version.created_at }}</small></div></div></template></el-table-column><el-table-column label="处理状态" min-width="240"><template #default="{ row: version }"><div class="tag-stack"><el-tag v-for="tag in recordStatusTags(version)" :key="tag.label" :type="tag.type" size="small" effect="plain">{{ tag.label }}</el-tag></div></template></el-table-column><el-table-column label="操作" width="420"><template #default="{ row: version }"><el-button v-if="version.record_source === 'knowledge_base' && version.is_current" text type="success" :loading="scanningDocumentId === version.knowledge_document?.doc_id" :disabled="scanBusy" @click="scanDocument(version.knowledge_document)">扫描</el-button><el-button text type="primary" @click="showDocflowVersions(version)">版本历史</el-button><el-button text type="primary" :loading="docflowEditLoading && docflowEditRecord?.job_id === version.job_id" @click="editDocflowRecord(version)">{{ isProcessedMarkdownVersion(version) ? '编辑处理后 Markdown' : '在线编辑' }}</el-button><el-button v-if="version.archive_url" text type="primary" tag="a" :href="version.archive_url">下载媒体包</el-button><el-button text type="danger" @click="deleteDocflowJobs([version])">删除</el-button></template></el-table-column></el-table></div><div class="docflow-record-details"><section><h3>当前版本粗提取字段</h3><div v-for="item in (row.current?.extraction_fields || [])" :key="`${item.field}-${item.value}-${item.placement_name || ''}`" class="docflow-record-fact"><b>{{ item.placement_name || '媒体级' }} · {{ item.field }}</b><span>{{ item.value }}</span><small>{{ item.evidence }}</small></div><p v-if="!row.current?.extraction_fields?.length" class="muted">没有非空粗提取字段</p></section><section v-if="row.current?.media_id"><h3>媒体服务 JSON</h3><pre class="docflow-json">{{ JSON.stringify(row.current.supplement_json, null, 2) }}</pre></section><section><h3>服务目标与标识</h3><div class="tag-stack"><el-tag v-for="target in row.route_targets" :key="target" effect="plain" :type="target === 'media' ? 'success' : 'info'">{{ routeLabel(target) }}</el-tag></div><p>逻辑文档 {{ row.document_id }} · {{ row.versions.length }} 个版本</p></section></div></template></el-table-column>
+            <el-table-column label="文章" min-width="300"><template #default="{ row }"><div class="doc-cell"><div class="file-icon"><el-icon><Document /></el-icon></div><div><b>{{ row.title }}</b><small>{{ row.document_id }} · {{ row.versions.length }} 个版本</small></div></div></template></el-table-column>
+            <el-table-column label="当前版本" min-width="170"><template #default="{ row }"><div class="tag-stack"><el-tag v-if="row.knowledgeCurrent" type="info" effect="plain">知识库 v{{ row.knowledgeCurrent.version_number }}</el-tag><el-tag v-if="row.mediaCurrent" type="success" effect="plain">媒体 v{{ row.mediaCurrent.version_number }}</el-tag></div></template></el-table-column>
             <el-table-column label="服务类型" width="180"><template #default="{ row }"><div class="tag-stack"><el-tag v-for="target in row.route_targets" :key="target" effect="plain" :type="target === 'media' ? 'success' : 'info'">{{ routeLabel(target) }}</el-tag></div></template></el-table-column>
-            <el-table-column label="处理状态" min-width="220"><template #default="{ row }"><div class="tag-stack"><el-tag :type="processStatusType(row.extraction_status)" size="small" effect="plain">粗提取 {{ processStatusLabel(row.extraction_status) }}</el-tag><el-tag :type="processStatusType(row.web_research_status)" size="small" effect="plain">联网 {{ processStatusLabel(row.web_research_status) }}</el-tag><el-tag :type="processStatusType(row.tos_upload_status)" size="small" effect="plain">TOS {{ processStatusLabel(row.tos_upload_status) }}</el-tag></div></template></el-table-column>
-            <el-table-column label="媒体" min-width="190"><template #default="{ row }"><span v-if="row.media_id">{{ row.media_name || '未命名媒体' }}</span><span v-if="row.media_id" class="block-muted">{{ row.media_id }}</span><span v-else class="muted">{{ row.route_targets.includes('knowledge_base') ? '知识库记录' : '未建立媒体记录' }}</span></template></el-table-column>
-            <el-table-column label="结果" width="220"><template #default="{ row }"><el-button text type="primary" @click="showDocflowVersions(row)">版本历史</el-button><el-button v-if="row.archive_url" text type="primary" tag="a" :href="row.archive_url">下载媒体包</el-button><span v-else class="muted">无媒体包</span></template></el-table-column>
+            <el-table-column label="最新处理" min-width="290"><template #default="{ row }"><div class="tag-stack"><el-tag v-for="tag in recordStatusTags(row.current)" :key="tag.label" :type="tag.type" size="small" effect="plain">{{ tag.label }}</el-tag></div></template></el-table-column>
           </el-table>
-          <div class="table-footer"><span>共 {{ docflowRecords.total }} 条</span><el-pagination v-model:current-page="docflowRecordPage" :page-size="docflowRecords.page_size" :total="docflowRecords.total" layout="prev, pager, next" @current-change="loadDocflowRecords" /></div>
+          <div class="table-footer"><span>共 {{ unifiedArticleGroups.length }} 篇文章 · 知识库 {{ documents.total }} 篇 · 媒体 {{ docflowRecords.total }} 个版本</span></div>
         </div>
       </section>
 
-      <section v-else class="view-content"><div class="toolbar"><div class="filter-group"><el-input v-model="reviewSearch" clearable placeholder="搜索冲突、文档或原文"><template #prefix><el-icon><Search /></el-icon></template></el-input><el-button type="primary" plain @click="loadReviews"><el-icon><Search /></el-icon>搜索</el-button></div><div class="queue-summary"><span>待处理</span><strong>{{ reviews.total }}</strong></div></div><div class="review-layout"><div class="review-list"><div v-for="item in reviews.items" :key="item.task_id" class="review-item" @click="openReview(item)"><div class="review-item-top"><el-tag type="danger" size="small">{{ item.proposed_relation === 'contradicts' ? '冲突' : item.proposed_relation === 'duplicate' ? '重复' : '低置信度' }}</el-tag><span>{{ item.created_at }}</span></div><h3>{{ item.new_document_title || '未命名文章' }}</h3><div class="evidence-pair"><div><small>新声明</small><p>{{ item.new_quote }}</p></div><div v-if="item.old_quote"><small>已有声明</small><p>{{ item.old_quote }}</p></div></div><div class="review-item-foot"><span>{{ item.new_document_title || '来源文章' }}</span><el-button text type="primary">查看原文并处理 <el-icon><ArrowRight /></el-icon></el-button></div></div><el-empty v-if="!reviews.items.length" description="当前没有待人工审批任务" /></div><aside class="review-aside"><div class="aside-kicker">人工审批工作台</div><h2>先看原文，再选标签</h2><p>系统只把低置信度、冲突和重复候选交给人工。选择结果会保存到文章标签，待删除文章会在下一轮扫描时软删除。</p><div class="aside-rule"></div><div class="aside-stat"><strong>{{ reviews.total }}</strong><span>待处理任务</span></div><el-button type="primary" plain @click="loadReviews">刷新队列</el-button></aside></div></section>
+      <section v-else-if="activeView === 'reviews'" class="view-content review-view">
+        <div class="toolbar">
+          <div class="filter-group"><el-input v-model="reviewSearch" clearable placeholder="搜索文章或待审内容"><template #prefix><el-icon><Search /></el-icon></template></el-input><el-button type="primary" plain @click="loadReviews"><el-icon><Search /></el-icon>搜索</el-button></div>
+          <div class="queue-summary"><span>待处理</span><strong>{{ pendingCount }}</strong></div>
+        </div>
+        <section class="content-panel article-review-panel">
+          <div class="panel-heading"><div><h2>冲突案例</h2><p>同一组文章的待审声明合并展示；先核对冲突字段，再按需打开原文。</p></div><el-tag type="warning" effect="plain">{{ groupedReviews.length }} 个案例</el-tag></div>
+          <div class="article-review-list">
+            <details v-for="group in groupedReviews" :key="group.document_id" class="article-review-group">
+              <summary class="article-review-summary">
+                <div class="article-review-title"><b>{{ reviewDocumentLabel(group.items[0], 'new') }} 与 {{ reviewDocumentLabel(group.items[0], 'old') }}</b></div>
+                <div class="article-review-meta"><el-tag type="danger" effect="plain" size="small">{{ group.items.length }} 个冲突字段</el-tag><span>{{ group.items[0]?.created_at }}</span></div>
+              </summary>
+              <div class="article-review-items">
+                <article v-for="item in group.items" :key="reviewItemKey(item)" class="review-case-item">
+                  <div class="review-case-heading"><el-tag :type="item.proposed_relation === 'contradicts' ? 'danger' : 'warning'" size="small">{{ item.proposed_relation === 'contradicts' ? '冲突' : item.proposed_relation === 'duplicate' ? '重复' : '需判断' }}</el-tag><span>{{ item.new_predicate || item.new_subject || '待审字段' }}</span></div>
+                  <div class="review-case-diff"><div><small>{{ reviewDocumentLabel(item, 'new') }}</small><p>{{ reviewQuote(item, 'new') || `${item.new_subject || ''} ${item.new_predicate || ''} ${item.new_object || '暂无引文'}` }}</p></div><div><small>{{ reviewDocumentLabel(item, 'old') }}</small><p>{{ reviewQuote(item, 'old') || `${item.old_subject || ''} ${item.old_predicate || ''} ${item.old_object || '暂无引文'}` }}</p></div></div>
+                  <p class="review-case-reason">{{ item.reason || '模型判断为冲突，但缺少足够信息确定哪一方正确。' }}</p>
+                  <div class="review-item-foot"><span>{{ item.new_published_at || item.new_market || '' }} <template v-if="item.new_published_at && item.new_market"> · </template>{{ item.new_market || '' }}</span><el-button text type="primary" @click="openReview(item)">查看详情 <el-icon><ArrowRight /></el-icon></el-button></div>
+                </article>
+              </div>
+            </details>
+            <el-empty v-if="!groupedReviews.length" description="当前没有待处理的冲突案例" />
+          </div>
+        </section>
+      </section>
+
+      <section v-else-if="activeView === 'knowledgeSync'" class="view-content knowledge-sync-view">
+        <div class="integrity-page-heading"><div><h2>火山方舟知识库同步</h2><p>仅同步通过维护门禁的知识库当前版本。</p></div><el-button type="primary" :loading="kbSyncRunning" @click="runKnowledgeSync"><el-icon><Refresh /></el-icon>立即同步</el-button></div>
+        <section class="content-panel sync-run-summary"><div><small>最近任务</small><strong><el-tag v-if="knowledgeSync.latest_run" :type="syncStatusType(knowledgeSync.latest_run.status)" effect="plain">{{ syncStatusLabel(knowledgeSync.latest_run.status) }}</el-tag><span v-else>尚无记录</span></strong></div><div><small>开始时间</small><strong>{{ knowledgeSync.latest_run?.started_at || '—' }}</strong></div><div><small>结果</small><strong>{{ JSON.stringify(knowledgeSync.latest_run?.summary || {}) }}</strong></div><p v-if="knowledgeSync.latest_run?.error">{{ knowledgeSync.latest_run.error }}</p></section>
+        <section class="content-panel sync-object-list"><div class="panel-heading"><div><h2>文档同步状态</h2><p>按文章版本显示原件、知识库及远端清理状态</p></div><el-tag effect="plain">{{ knowledgeSync.objects.length }} 个版本</el-tag></div><el-table :data="knowledgeSync.objects" row-key="version_id" empty-text="还没有同步过的知识库文档"><el-table-column prop="filename" label="文件名" min-width="280" show-overflow-tooltip /><el-table-column prop="document_id" label="文档 ID" min-width="230" /><el-table-column label="版本" min-width="110"><template #default="{ row }">{{ knowledgeVersionLabel(row.version_id) }}</template></el-table-column><el-table-column label="状态" width="160"><template #default="{ row }"><el-tag :type="syncStatusType(row.status)" effect="plain">{{ syncStatusLabel(row.status) }}</el-tag></template></el-table-column><el-table-column prop="last_synced_at" label="最近同步" min-width="200" /><el-table-column prop="reason" label="说明" min-width="260" show-overflow-tooltip /></el-table></section>
+      </section>
+
+      <section v-else-if="activeView === 'deletions'" class="view-content">
+        <section class="content-panel pending-delete-panel">
+          <div class="panel-heading"><div><h2>待删除文件</h2><p>待删除保留 3 天；立即删除后从页面隐藏，TOS 原件再保留 15 天供手动恢复</p></div><el-tag type="warning" effect="plain">{{ pendingDeleteRecords.total }} 条</el-tag></div>
+          <el-table :data="pendingDeleteRecords.items" row-key="job_id" empty-text="当前没有待删除文件">
+            <el-table-column label="文件" min-width="280"><template #default="{ row }"><div class="doc-cell"><div class="file-icon"><el-icon><Document /></el-icon></div><div><b>{{ row.filename }}</b><small>{{ row.document_id }} · v{{ row.version_number || '?' }} · {{ row.created_at }}</small></div></div></template></el-table-column>
+            <el-table-column label="判定原因" min-width="260"><template #default="{ row }">{{ row.record_state_reason || row.reason || row.delete_reason || '重复或冲突文件，已由健康检测安排清理' }}</template></el-table-column>
+            <el-table-column label="计划删除时间" min-width="190"><template #default="{ row }">{{ row.delete_after || row.delete_after_at || '待安排' }}</template></el-table-column>
+            <el-table-column label="服务类型" width="180"><template #default="{ row }"><div class="tag-stack"><el-tag v-for="target in row.route_targets" :key="target" effect="plain">{{ routeLabel(target) }}</el-tag></div></template></el-table-column>
+            <el-table-column label="操作" width="150"><template #default="{ row }"><el-button type="danger" plain @click="softDeletePendingRecord(row)">删除并隐藏</el-button></template></el-table-column>
+          </el-table>
+        </section>
+      </section>
     </main>
 
     <el-dialog v-model="documentDialog" :title="documentDialogTitle" width="720px" destroy-on-close><el-form ref="documentFormRef" label-position="top"><el-form-item label="相对路径" required><el-input v-model="documentForm.relative_path" :disabled="Boolean(documentForm.doc_id)" placeholder="例如：行业新闻_文章标题.md（不写扩展名会自动补 .md）" /></el-form-item><el-form-item label="正文" required><el-input v-model="documentForm.content" type="textarea" :rows="16" placeholder="粘贴或输入 Markdown 原文" /></el-form-item></el-form><template #footer><el-button @click="documentDialog = false">取消</el-button><el-button type="primary" @click="saveDocument">保存文档</el-button></template></el-dialog>
-    <el-dialog v-model="versionDialog" :title="`${versionDocument?.name || ''} · 版本历史`" width="680px"><el-table :data="versionRows" empty-text="没有版本记录"><el-table-column prop="version" label="版本" width="90"><template #default="{ row }"><el-tag :type="row.version === versionDocument?.version ? 'success' : 'info'">v{{ row.version }}{{ row.version === versionDocument?.version ? ' 当前' : '' }}</el-tag></template></el-table-column><el-table-column prop="created_at" label="创建时间" min-width="190" /><el-table-column prop="size_bytes" label="正文大小" width="110" /><el-table-column label="操作" width="110"><template #default="{ row }"><el-button text type="primary" :disabled="row.version === versionDocument?.version" @click="rollbackVersion(row)">回滚</el-button></template></el-table-column></el-table></el-dialog>
-    <el-dialog v-model="docflowVersionDialog" :title="`${docflowVersionDocument?.filename || ''} · DocFlow 版本历史`" width="900px"><el-table :data="docflowVersionRows" row-key="version_id" empty-text="没有版本记录"><el-table-column label="版本" width="110"><template #default="{ row }"><el-tag :type="row.is_current ? 'success' : 'info'">v{{ row.version_number }}{{ row.is_current ? ' 当前' : '' }}</el-tag></template></el-table-column><el-table-column label="版本关系" min-width="210"><template #default="{ row }"><span>父版本 {{ row.parent_version_id || '无' }}</span><small v-if="row.restored_from_version_id" class="block-muted">恢复自 {{ row.restored_from_version_id }}</small></template></el-table-column><el-table-column label="原件 SHA-256" min-width="210"><template #default="{ row }"><code>{{ row.content_sha256 }}</code></template></el-table-column><el-table-column prop="created_at" label="创建时间" min-width="180" /><el-table-column label="操作" width="180"><template #default="{ row }"><el-button v-if="row.archive_url" text type="primary" tag="a" :href="row.archive_url">下载包</el-button><el-button text type="primary" :disabled="row.is_current" @click="rollbackDocflowVersion(row)">回滚</el-button></template></el-table-column></el-table></el-dialog>
-    <el-dialog v-model="scanProgressVisible" title="维护扫描进度" width="520px" :close-on-click-modal="false" :close-on-press-escape="false" :show-close="!dashboard.scan?.running">
-      <div class="scan-dialog-copy">{{ dashboard.scan?.run_type === 'batch_scan' ? '正在处理已选文档' : dashboard.scan?.run_type === 'document_scan' ? '正在处理单篇文档' : dashboard.scan?.run_type === 'full_scan' ? '正在执行全量维护' : '正在执行增量维护' }}</div>
+    <el-dialog v-model="versionDialog" :title="`${versionDocument?.name || ''} · 版本历史`" width="680px"><el-table :data="versionRows" empty-text="没有版本记录"><el-table-column prop="version" label="版本" width="120"><template #default="{ row }"><el-tag :type="row.version === versionDocument?.version ? 'success' : 'info'">v{{ row.version }}{{ row.version === versionDocument?.version ? ' 当前' : '' }}</el-tag></template></el-table-column><el-table-column prop="created_at" label="创建时间" min-width="220" /><el-table-column label="操作" width="140"><template #default="{ row }"><el-button text type="primary" :disabled="row.version === versionDocument?.version" @click="rollbackVersion(row)">回滚</el-button></template></el-table-column></el-table></el-dialog>
+    <el-dialog v-model="docflowVersionDialog" :title="`${docflowVersionDocument?.filename || ''} · 版本历史`" width="680px"><el-table :data="docflowVersionRows" row-key="version_id" empty-text="没有版本记录"><el-table-column label="版本" width="120"><template #default="{ row }"><el-tag :type="row.is_current ? 'success' : 'info'">v{{ row.version_number }}{{ row.is_current ? ' 当前' : '' }}</el-tag></template></el-table-column><el-table-column prop="created_at" label="创建时间" min-width="220" /><el-table-column label="操作" width="220"><template #default="{ row }"><el-button v-if="row.archive_url" text type="primary" tag="a" :href="row.archive_url">下载包</el-button><el-button text type="primary" :disabled="row.is_current" @click="rollbackDocflowVersion(row)">回滚</el-button></template></el-table-column></el-table></el-dialog>
+    <el-dialog v-model="docflowEditDialog" :title="`${docflowEditRecord?.filename || ''} · ${docflowEditKind === 'processed_markdown' ? '处理后 Markdown' : '在线编辑'}`" width="860px" destroy-on-close><el-input v-model="docflowEditContent" type="textarea" :rows="22" resize="vertical" spellcheck="false" /><template #footer><el-button @click="docflowEditDialog = false">取消</el-button><el-button type="primary" :loading="docflowEditSaving" @click="saveDocflowEdit">保存为新版本</el-button></template></el-dialog>
+    <el-drawer v-model="reviewDrawer" class="review-drawer" title="冲突案例详情" size="720px">
+      <template v-if="selectedReview">
+        <div class="drawer-kicker">{{ selectedReview.case_type === 'conflict' || selectedReview.proposed_relation === 'contradicts' ? '冲突待裁定' : selectedReview.proposed_relation === 'duplicate' ? '疑似重复' : '待人工判断' }} · 置信度 {{ reviewConfidencePercent(selectedReview.confidence) }}%</div>
+        <h2 class="review-drawer-title">{{ reviewDocumentLabel(selectedReview, 'new') }} 与 {{ reviewDocumentLabel(selectedReview, 'old') }}</h2>
+        <div class="drawer-section"><label>模型判断理由</label><p class="reason-copy">{{ selectedReview.reason || '模型判断存在冲突，但缺少足够信息确定哪一方正确。' }}</p></div>
+        <div class="drawer-section">
+          <label>冲突字段对比</label>
+          <div class="review-detail-pair">
+            <div><small>{{ reviewDocumentLabel(selectedReview, 'new') }} · {{ selectedReview.new_predicate || '字段' }}</small><p>{{ reviewQuote(selectedReview, 'new') || selectedReview.new_object || '暂无引文' }}</p></div>
+            <div><small>{{ reviewDocumentLabel(selectedReview, 'old') }} · {{ selectedReview.old_predicate || '字段' }}</small><p>{{ reviewQuote(selectedReview, 'old') || selectedReview.old_object || '暂无引文' }}</p></div>
+          </div>
+          <p class="review-detail-context">{{ selectedReview.new_subject || selectedReview.old_subject }} · {{ selectedReview.new_predicate || selectedReview.old_predicate }} · {{ selectedReview.new_market || selectedReview.old_market || '未标注范围' }}</p>
+        </div>
+        <div class="drawer-section">
+          <el-button plain @click="reviewOriginalsOpen = !reviewOriginalsOpen"><el-icon><Document /></el-icon>{{ reviewOriginalsOpen ? '收起原文' : '打开查看原文并处理' }}</el-button>
+          <div v-if="reviewOriginalsOpen" class="review-original-grid">
+            <section>
+              <label>{{ reviewDocumentLabel(selectedReview, 'new') }}</label>
+              <div class="source-content"><template v-for="(part, index) in quoteSegments(reviewContent(selectedReview, 'new'), reviewQuote(selectedReview, 'new'))" :key="`new-${index}`"><mark v-if="part.highlighted">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></div>
+              <el-button type="primary" :aria-label="'保留 ' + reviewDocumentLabel(selectedReview, 'new')" @click="decideReview(selectedReview, 'keep_new')">保留此版本</el-button>
+            </section>
+            <section>
+              <label>{{ reviewDocumentLabel(selectedReview, 'old') }}</label>
+              <div class="source-content"><template v-for="(part, index) in quoteSegments(reviewContent(selectedReview, 'old'), reviewQuote(selectedReview, 'old'))" :key="`old-${index}`"><mark v-if="part.highlighted">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></div>
+              <el-button type="primary" :aria-label="'保留 ' + reviewDocumentLabel(selectedReview, 'old')" @click="decideReview(selectedReview, 'keep_existing')">保留此版本</el-button>
+            </section>
+          </div>
+        </div>
+      </template>
+    </el-drawer>
+    <el-dialog v-model="scanProgressVisible" title="维护扫描进度" width="520px" :close-on-click-modal="true" :close-on-press-escape="true" :show-close="true">
+      <div class="scan-dialog-copy">{{ dashboard.scan?.phase_label || (dashboard.scan?.running ? '正在准备扫描' : '扫描已结束') }}</div>
       <el-progress :percentage="dashboard.scan?.percent || 0" :status="dashboard.scan?.status === 'failed' ? 'exception' : dashboard.scan?.running ? undefined : 'success'" :stroke-width="12" />
       <div class="scan-dialog-meta"><span>{{ dashboard.scan?.completed || 0 }} / {{ dashboard.scan?.total || 0 }} 篇</span><span>成功 {{ dashboard.scan?.succeeded || 0 }} · 失败 {{ dashboard.scan?.failed || 0 }}</span></div>
       <el-alert v-if="dashboard.scan?.error" :title="dashboard.scan.error" type="error" show-icon :closable="false" />
-      <template #footer><el-button v-if="!dashboard.scan?.running" type="primary" @click="scanProgressVisible = false">关闭</el-button><span v-else class="scan-dialog-live">扫描进行中，页面会自动更新</span></template>
+      <template #footer><el-button @click="scanProgressVisible = false">关闭</el-button></template>
     </el-dialog>
-    <el-drawer v-model="reviewDrawer" title="人工审批" size="640px"><template v-if="selectedReview"><div class="drawer-kicker">{{ selectedReview.proposed_relation === 'contradicts' ? '冲突候选' : selectedReview.proposed_relation === 'duplicate' ? '重复候选' : '低置信度声明' }} · 置信度 {{ Math.round((selectedReview.confidence || 0) * 100) }}%</div><h2>{{ selectedReview.new_document_title || '未命名文章' }}</h2><div class="drawer-section"><label>模型判断理由</label><p class="reason-copy">{{ selectedReview.reason || '模型未提供理由' }}</p></div><div class="drawer-section"><label>新文章原文</label><div class="source-content">{{ selectedReview.new_document_content || '暂无原文' }}</div></div><div class="drawer-section"><label>模型抽取的声明</label><blockquote>{{ selectedReview.new_quote }}</blockquote><p>{{ selectedReview.new_subject }} · {{ selectedReview.new_predicate }} · {{ selectedReview.new_object }}</p></div><div v-if="selectedReview.old_document_content" class="drawer-section"><label>对照文章：{{ selectedReview.old_document_title }}</label><div class="source-content">{{ selectedReview.old_document_content }}</div><blockquote>{{ selectedReview.old_quote }}</blockquote></div><div class="drawer-section"><label>选择文章最终标签</label><el-radio-group v-model="reviewLabel"><el-radio-button label="normal">正常</el-radio-button><el-radio-button label="conflict">冲突</el-radio-button><el-radio-button label="duplicate">重复</el-radio-button><el-radio-button label="superseded">已被更替</el-radio-button><el-radio-button label="to_delete">待删除</el-radio-button></el-radio-group></div><div class="drawer-actions"><el-button type="primary" @click="decideReview(selectedReview)">保存标签</el-button></div></template></el-drawer>
-    <el-drawer v-model="maintenanceDrawer" :title="`${selectedMaintenance?.document || ''} · 语义维护详情`" size="700px"><template v-if="selectedMaintenance"><div class="drawer-kicker">语义差异证据</div><div class="tag-stack maintenance-drawer-tags"><el-tag v-for="label in selectedMaintenance.labels" :key="label" :type="labelType(label)" size="small">{{ label }}</el-tag><span v-if="!selectedMaintenance.items.length" class="muted">暂无关联关系</span></div><el-empty v-if="!selectedMaintenance.items.length" description="扫描后未发现冲突、重复或替代关系" /><div v-for="(item, index) in selectedMaintenance.items" :key="`${item.relation}-${index}`" class="drawer-section"><div class="evidence-heading"><el-tag :type="item.relation === 'contradicts' ? 'danger' : 'warning'" size="small">{{ item.label }}</el-tag><span v-if="item.review_status" class="muted">{{ item.review_status }}</span><span v-if="item.confidence !== null && item.confidence !== undefined" class="muted">置信度 {{ Math.round(item.confidence * 100) }}%</span></div><label>模型判断理由</label><p class="reason-copy">{{ item.review_reason || item.reason }}</p><div class="semantic-diff"><div><small>当前文章引用</small><blockquote>{{ item.source_quote || '暂无引用' }}</blockquote></div><div><small>关联文章：{{ item.related_title || '未找到标题' }}</small><blockquote>{{ item.related_quote || '暂无引用' }}</blockquote></div></div></div></template></el-drawer>
   </div>
 </template>

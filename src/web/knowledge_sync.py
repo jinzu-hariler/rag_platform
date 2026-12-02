@@ -1,0 +1,361 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from rag_agent.llm import load_env_file
+
+
+class KnowledgeSyncError(RuntimeError):
+    pass
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _safe_error(message: str, *secrets: str | None) -> str:
+    result = message[:800]
+    for secret in secrets:
+        if secret:
+            result = result.replace(secret, "[redacted]")
+    return result
+
+
+@dataclass(frozen=True)
+class KnowledgeSyncConfig:
+    tos_bucket: str
+    tos_prefix: str
+    tos_access_key: str = field(repr=False)
+    tos_secret_key: str = field(repr=False)
+    tos_region: str
+    tos_endpoint: str
+    kb_api_key: str = field(repr=False)
+    kb_endpoint: str
+    project: str
+    collection: str
+    resource_id: str | None
+    timeout: int
+    poll_seconds: float
+
+    @classmethod
+    def from_environment(cls, env_file: str | Path | None = None) -> "KnowledgeSyncConfig":
+        if env_file:
+            load_env_file(env_file)
+        bucket = os.environ.get("TOS_BUCKET", "").strip()
+        access = os.environ.get("TOS_ACCESS_KEY", "").strip()
+        secret = os.environ.get("TOS_SECRET_KEY", "").strip()
+        api_key = (os.environ.get("VIKING_API_KEY") or os.environ.get("VIKINGDB_API_KEY") or "").strip()
+        if not all((bucket, access, secret, api_key)):
+            raise KnowledgeSyncError("知识库同步配置未完整设置（TOS_BUCKET、TOS 凭证、VIKING_API_KEY）")
+        prefix = os.environ.get("DOCFLOW_KB_SMALL_PREFIX", "docflow-kb-small").strip("/")
+        if not prefix:
+            raise KnowledgeSyncError("DOCFLOW_KB_SMALL_PREFIX 不能为空")
+        endpoint = os.environ.get(
+            "VIKING_ENDPOINT", "https://api-knowledgebase.mlp.cn-beijing.volces.com",
+        ).rstrip("/")
+        if not endpoint.startswith("https://"):
+            raise KnowledgeSyncError("VIKING_ENDPOINT 必须使用 HTTPS")
+        return cls(
+            tos_bucket=bucket,
+            tos_prefix=prefix,
+            tos_access_key=access,
+            tos_secret_key=secret,
+            tos_region=os.environ.get("TOS_REGION", "cn-beijing"),
+            tos_endpoint=os.environ.get("TOS_ENDPOINT", "tos-cn-beijing.volces.com").removeprefix("https://").removeprefix("http://").rstrip("/"),
+            kb_api_key=api_key,
+            kb_endpoint=endpoint,
+            project=os.environ.get("VIKING_PROJECT", "FS_RAG"),
+            collection=os.environ.get("VIKING_COLLECTION", "FS_RAG"),
+            resource_id=os.environ.get("VIKING_RESOURCE_ID", "").strip() or None,
+            timeout=max(1, min(int(os.environ.get("VIKING_TIMEOUT_SECONDS", "30")), 300)),
+            poll_seconds=max(0.5, min(float(os.environ.get("DOCFLOW_KB_POLL_SECONDS", "180")), 900)),
+        )
+
+
+class ArkKnowledgeSyncer:
+    """Publish approved current knowledge articles to the isolated Ark TOS prefix."""
+
+    def __init__(self, store: Any, catalog: Any, config: KnowledgeSyncConfig | None = None) -> None:
+        self.store = store
+        self.catalog = catalog
+        self.config = config
+
+    def _config(self) -> KnowledgeSyncConfig:
+        return self.config or KnowledgeSyncConfig.from_environment()
+
+    def _tos(self, config: KnowledgeSyncConfig) -> Any:
+        try:
+            import tos
+        except ImportError as exc:
+            raise KnowledgeSyncError("未安装 TOS SDK") from exc
+        return tos.TosClientV2(
+            config.tos_access_key, config.tos_secret_key,
+            config.tos_endpoint, config.tos_region,
+        )
+
+    @staticmethod
+    def _knowledge_target(config: KnowledgeSyncConfig) -> dict[str, str]:
+        if config.resource_id:
+            return {"resource_id": config.resource_id}
+        return {"project": config.project, "collection_name": config.collection}
+
+    @staticmethod
+    def _provider_doc_id(version_id: str) -> str:
+        """Return a deterministic provider-safe ID, separate from local version IDs."""
+        digest = hashlib.sha256(version_id.encode("utf-8")).hexdigest()[:40]
+        return f"rag_agent_{digest}"
+
+    @staticmethod
+    def _validate_provider_doc_id(value: Any, *, source: str) -> str:
+        doc_id = str(value or "").strip()
+        if not doc_id:
+            raise KnowledgeSyncError(f"Ark {source} 未返回有效 doc_id")
+        if len(doc_id) > 128 or not re.fullmatch(r"[A-Za-z0-9_-]+", doc_id):
+            raise KnowledgeSyncError(
+                f"Ark {source} 返回无效 doc_id（长度须为 1-128，且仅允许字母、数字、下划线、连字符）：{doc_id[:160]}"
+            )
+        return doc_id
+
+    def _knowledge_request(self, config: KnowledgeSyncConfig, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        request = urllib.request.Request(
+            config.kb_endpoint + path,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {config.kb_api_key}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=config.timeout) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                body = json.loads(exc.read().decode("utf-8"))
+                detail = str(body.get("message") or "")
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                pass
+            raise KnowledgeSyncError(_safe_error(f"知识库请求失败: {detail or type(exc).__name__} (HTTP {exc.code})", config.kb_api_key)) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise KnowledgeSyncError(_safe_error(f"知识库网络请求失败: {type(exc).__name__}", config.kb_api_key)) from exc
+        if not isinstance(result, dict) or result.get("code") not in (None, 0, "0"):
+            detail = str(result.get("message") or "知识库拒绝请求")
+            diagnostic = None
+            if "docId is not valid" in detail or "doc_id is not valid" in detail:
+                request_doc_id = payload.get("doc_id")
+                diagnostic = f"请求接口={path}，doc_id={request_doc_id or '未提供'}"
+            detail = _safe_error(detail, config.kb_api_key)
+            if diagnostic:
+                detail = f"{detail}；{diagnostic}"
+            raise KnowledgeSyncError(detail)
+        return result
+
+    def _eligible_documents(self) -> list[dict[str, Any]]:
+        eligible = []
+        for record in self.catalog.list(lifecycle="active"):
+            metadata = dict(record.metadata or {})
+            if metadata.get("ingest_source") != "docflow_knowledge_base":
+                continue
+            labels = set(metadata.get("maintenance_labels") or [])
+            if metadata.get("maintenance_needs_scan") or metadata.get("maintenance_gate") != "ready":
+                continue
+            if labels.intersection({"conflict", "duplicate", "to_delete", "pending_review", "scan_error", "unscanned"}):
+                continue
+            content = self.catalog.read(record.doc_id)
+            digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            version_id = f"{record.doc_id}:v{record.version}"
+            eligible.append({
+                "document_id": record.doc_id,
+                "version_id": version_id,
+                "filename": record.name,
+                "content": content,
+                "content_sha256": digest,
+            })
+        return eligible
+
+    @staticmethod
+    def _object_key(config: KnowledgeSyncConfig, document: dict[str, Any]) -> str:
+        name = re.sub(r"[^\w.() -]+", "_", Path(document["filename"]).name, flags=re.UNICODE)
+        version = re.sub(r"[^\w.-]+", "_", str(document["version_id"]), flags=re.UNICODE)
+        return f"{config.tos_prefix}/{document['document_id']}/{version}/{name}"
+
+    @staticmethod
+    def _response_data(response: dict[str, Any]) -> dict[str, Any]:
+        value = response.get("data")
+        return value if isinstance(value, dict) else {}
+
+    def _wait_processed(self, config: KnowledgeSyncConfig, remote_id: str) -> dict[str, Any]:
+        deadline = time.monotonic() + config.poll_seconds
+        last: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            last = self._knowledge_request(
+                config, "/api/knowledge/doc/info",
+                {**self._knowledge_target(config), "doc_id": remote_id},
+            )
+            state = self._response_data(last).get("status") or {}
+            if isinstance(state, dict):
+                status = state.get("process_status")
+                if status in (0, "0"):
+                    return last
+                if status in (1, "1"):
+                    raise KnowledgeSyncError(str(state.get("failed_msg") or "知识库解析失败"))
+            time.sleep(2)
+        raise KnowledgeSyncError("等待知识库解析超时")
+
+    def _list_remote_keys(self, tos_client: Any, config: KnowledgeSyncConfig) -> set[str]:
+        keys: set[str] = set()
+        token = None
+        while True:
+            kwargs: dict[str, Any] = {"max_keys": 1000, "prefix": config.tos_prefix.rstrip("/") + "/"}
+            if token:
+                kwargs["continuation_token"] = token
+            response = tos_client.list_objects_type2(config.tos_bucket, **kwargs)
+            contents = getattr(response, "contents", None) or []
+            for item in contents:
+                key = getattr(item, "key", None)
+                if key:
+                    keys.add(str(key))
+            if not getattr(response, "is_truncated", False):
+                break
+            token = getattr(response, "next_continuation_token", None)
+            if not token:
+                break
+        return keys
+
+    def sync(self) -> dict[str, Any]:
+        run_id = "kb_sync_" + os.urandom(12).hex()
+        self.store.start_kb_sync_run(run_id)
+        summary = {"eligible": 0, "uploaded": 0, "registered": 0, "unchanged": 0, "removed": 0, "failed": 0}
+        config: KnowledgeSyncConfig | None = None
+        try:
+            config = self._config()
+            tos_client = self._tos(config)
+            eligible = self._eligible_documents()
+            summary["eligible"] = len(eligible)
+            prior_items = self.store.list_kb_sync_objects(limit=5000)
+            prior = {(item["document_id"], item["version_id"]): item for item in prior_items}
+            active_versions = {(item["document_id"], item["version_id"]) for item in eligible}
+            active_document_ids = {item["document_id"] for item in eligible}
+            active_remote_ids: dict[str, str] = {}
+            for document in eligible:
+                key = self._object_key(config, document)
+                version_key = (document["document_id"], document["version_id"])
+                previous = prior.get(version_key)
+                remote_id = self._provider_doc_id(document["version_id"])
+                previous_remote_id_valid = False
+                if previous and previous.get("remote_document_id"):
+                    try:
+                        remote_id = self._validate_provider_doc_id(previous["remote_document_id"], source="同步账本")
+                        previous_remote_id_valid = True
+                    except KnowledgeSyncError:
+                        # Legacy rows may contain local IDs such as ``doc_x:v4``.
+                        # Reimport with a valid deterministic ID and retain an explicit failure if Ark cannot reconcile it.
+                        remote_id = self._provider_doc_id(document["version_id"])
+                if (
+                    previous
+                    and previous.get("status") in {"succeeded", "registered"}
+                    and previous_remote_id_valid
+                    and previous.get("content_sha256") == document["content_sha256"]
+                    and previous.get("version_id") == document["version_id"]
+                ):
+                    summary["unchanged"] += 1
+                    active_remote_ids[document["document_id"]] = remote_id
+                    continue
+                item = {**document, "object_key": key, "remote_document_id": remote_id, "status": "uploading", "reason": None}
+                self.store.upsert_kb_sync_object(item)
+                try:
+                    with tempfile.NamedTemporaryFile(prefix="docflow-kb-", suffix=Path(document["filename"]).suffix or ".md", delete=False) as temp:
+                        temp_path = Path(temp.name)
+                        temp.write(document["content"].encode("utf-8"))
+                    try:
+                        tos_client.put_object_from_file(
+                            config.tos_bucket, key, str(temp_path),
+                            content_type="text/markdown; charset=utf-8",
+                            meta={"doc_id": remote_id, "source_version_id": document["version_id"], "content_sha256": document["content_sha256"]},
+                        )
+                    finally:
+                        temp_path.unlink(missing_ok=True)
+                    summary["uploaded"] += 1
+                    add = self._knowledge_request(config, "/api/knowledge/doc/add", {
+                        **self._knowledge_target(config),
+                        "doc_id": remote_id,
+                        "add_type": "tos",
+                        "tos_path": f"{config.tos_bucket}/{key}",
+                    })
+                    response_data = self._response_data(add)
+                    response_doc_id = response_data.get("doc_id") or response_data.get("docId")
+                    if response_doc_id:
+                        remote_id = self._validate_provider_doc_id(response_doc_id, source="add 响应")
+                    else:
+                        remote_id = self._validate_provider_doc_id(remote_id, source="同步请求")
+                    self._wait_processed(config, remote_id)
+                    summary["registered"] += 1
+                    self.store.upsert_kb_sync_object({
+                        **document, "object_key": key, "remote_document_id": remote_id,
+                        "status": "succeeded", "reason": None, "last_synced_at": _now(),
+                    })
+                    active_remote_ids[document["document_id"]] = remote_id
+                except Exception as exc:
+                    summary["failed"] += 1
+                    self.store.upsert_kb_sync_object({
+                        **document, "object_key": key, "remote_document_id": remote_id,
+                        "status": "failed", "reason": _safe_error(str(exc), config.kb_api_key, config.tos_secret_key),
+                        "last_synced_at": previous.get("last_synced_at") if previous else None,
+                    })
+
+            for version_key, item in prior.items():
+                if version_key in active_versions:
+                    continue
+                if item.get("status") == "deleted":
+                    continue
+                if item["document_id"] in active_document_ids and item["document_id"] not in active_remote_ids:
+                    # Keep the last published version until its replacement is registered.
+                    continue
+                key = item["object_key"]
+                try:
+                    if item.get("status") in {"succeeded", "registered", "uploaded", "failed", "uploading", "pending_delete"}:
+                        if active_remote_ids.get(item["document_id"]) == item["remote_document_id"]:
+                            raise KnowledgeSyncError(
+                                "新旧版本共用同一 Ark 文档 ID，无法确认删除只影响旧版本；已保留远端对象并标记失败"
+                            )
+                        self._knowledge_request(config, "/api/knowledge/doc/delete", {
+                            **self._knowledge_target(config), "doc_id": item["remote_document_id"],
+                        })
+                        tos_client.delete_object(config.tos_bucket, key)
+                    self.store.upsert_kb_sync_object({
+                        **item, "status": "deleted", "reason": "来源文档不再满足知识库准入条件",
+                        "last_synced_at": _now(),
+                    })
+                    summary["removed"] += 1
+                except Exception as exc:
+                    summary["failed"] += 1
+                    self.store.upsert_kb_sync_object({
+                        **item, "status": "failed", "reason": _safe_error(
+                            f"历史版本 {item['version_id']} 远端清理失败，未标记为已删除：{exc}",
+                            config.kb_api_key, config.tos_secret_key,
+                        ),
+                    })
+            self.store.finish_kb_sync_run(run_id, status="completed" if not summary["failed"] else "partial", summary=summary)
+            return {"run_id": run_id, "status": "completed" if not summary["failed"] else "partial", **summary}
+        except Exception as exc:
+            error = _safe_error(
+                str(exc),
+                config.kb_api_key if config else os.environ.get("VIKING_API_KEY"),
+                config.tos_secret_key if config else os.environ.get("TOS_SECRET_KEY"),
+            )
+            self.store.finish_kb_sync_run(run_id, status="failed", summary=summary, error=error)
+            raise KnowledgeSyncError(error) from exc

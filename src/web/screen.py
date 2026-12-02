@@ -3,10 +3,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import mimetypes
 import os
+import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
+from datetime import datetime, timezone
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -19,10 +23,19 @@ from pydantic import BaseModel, Field
 
 from rag_agent.catalog import DocumentNotFoundError, LocalDocumentCatalog
 from rag_agent.llm import ModelConfigurationError, OpenAICompatibleClient, load_env_file
-from rag_agent.maintenance import MaintenanceStore
+from rag_agent.maintenance import MaintenancePipeline, MaintenanceStore
 from rag_agent.volcengine import KnowledgeBaseConfig, KnowledgeBaseOperationPlanner
-from rag_agent.workflow import process_changed_documents, refresh_document_labels
-from web.docflow import DocFlowError, DocFlowProcessor
+from rag_agent.workflow import _document_labels, process_changed_documents, refresh_document_labels
+from web.docflow import (
+    MAX_UPLOAD_BYTES,
+    DocFlowDuplicateError,
+    DocFlowError,
+    DocFlowProcessor,
+    _docflow_text_client,
+    friendly_docflow_error,
+    tos_console_url,
+)
+from web.knowledge_sync import ArkKnowledgeSyncer, KnowledgeSyncError
 from web.docflow_store import DocFlowStoreError
 
 
@@ -40,6 +53,29 @@ LABEL_ZH = {
     "pending_review": "待人工审批",
     "claim_review": "待人工审批",
 }
+_DOCFLOW_UPLOADS_LOCK = threading.Lock()
+_DOCFLOW_UPLOADS_INFLIGHT: set[str] = set()
+
+
+def _reserve_docflow_upload(
+    processor: DocFlowProcessor,
+    content: bytes,
+    *,
+    allow_document_id: str | None = None,
+) -> str:
+    content_hash = hashlib.sha256(content).hexdigest()
+    with _DOCFLOW_UPLOADS_LOCK:
+        processor.check_duplicate_content(content, allow_document_id=allow_document_id)
+        if content_hash in _DOCFLOW_UPLOADS_INFLIGHT:
+            raise DocFlowDuplicateError("该文件正在处理中，请勿重复提交。")
+        _DOCFLOW_UPLOADS_INFLIGHT.add(content_hash)
+    return content_hash
+
+
+def _release_docflow_upload(content_hash: str | None) -> None:
+    if content_hash:
+        with _DOCFLOW_UPLOADS_LOCK:
+            _DOCFLOW_UPLOADS_INFLIGHT.discard(content_hash)
 
 
 def _clean_filter(value: str | None) -> str | None:
@@ -78,8 +114,20 @@ class DocFlowRollbackPayload(BaseModel):
     target_version_id: str = Field(min_length=1, max_length=160)
 
 
+class DocFlowTextContentPayload(BaseModel):
+    content: str = Field(max_length=20_000_000)
+
+
 class DocFlowCandidateDecision(BaseModel):
     decision: str
+
+
+class DocFlowHealthDecision(BaseModel):
+    preferred_document_id: str
+
+
+class DocFlowRecordDeletePayload(BaseModel):
+    job_ids: list[str] = Field(min_length=1, max_length=100)
 
 
 class DocumentScanPayload(BaseModel):
@@ -124,15 +172,43 @@ def category_for(name: str) -> str:
     return "其他"
 
 
-def _document_json(record: Any, *, content: str | None = None) -> dict[str, Any]:
+def _document_json(
+    record: Any,
+    *,
+    content: str | None = None,
+    has_conflict_review: bool | None = None,
+    current_version_in_small_bucket: bool = False,
+) -> dict[str, Any]:
     metadata = dict(record.metadata)
     label_keys = list(metadata.get("maintenance_labels", []))
+    # Older scans could persist "normal" together with a duplicate label.
+    # The current version's small-bucket membership is authoritative: keep
+    # published versions normal, otherwise expose the blocking duplicate state.
+    if "duplicate" in label_keys:
+        if current_version_in_small_bucket:
+            metadata["maintenance_status"] = "normal"
+            metadata["maintenance_gate"] = "ready"
+        elif metadata.get("maintenance_status") == "normal":
+            metadata["maintenance_status"] = "duplicate"
+            metadata["maintenance_gate"] = "blocked"
+        if metadata.get("maintenance_status") in {"normal", "duplicate"}:
+            label_keys = [label for label in label_keys if label != "duplicate"]
+    if has_conflict_review is False:
+        if metadata.get("maintenance_status") == "pending_review":
+            waiting = bool(metadata.get("maintenance_run_id"))
+            metadata["maintenance_status"] = "unscanned" if waiting else "normal"
+            metadata["maintenance_gate"] = "blocked" if waiting else "ready"
+            metadata["pending_review_count"] = 0
+            label_keys = [metadata["maintenance_status"]]
+        else:
+            label_keys = [label for label in label_keys if label not in {"pending_review", "claim_review"}]
     if not label_keys:
         label_keys = {
             "normal": ["normal"],
             "pending_review": ["pending_review"],
             "queued": ["queued"],
             "scan_error": ["scan_error"],
+            "duplicate": [],
         }.get(metadata.get("maintenance_status"), ["unscanned"])
     visible_labels = {"normal", "conflict", "duplicate", "superseded", "scan_error", "unscanned", "to_delete", "pending_review", "claim_review"}
     visible_keys = ["pending_review" if label == "claim_review" else label for label in label_keys if label in visible_labels]
@@ -201,15 +277,23 @@ def _claim_json(
 
 def _review_json(detail: dict[str, Any]) -> dict[str, Any]:
     allowed = (
-        "task_id", "task_type", "claim_id", "other_claim_id", "proposed_relation",
+        "task_id", "task_type", "candidate_id", "claim_id", "other_claim_id", "proposed_relation",
         "effective_at", "confidence", "reason", "status", "resolution", "created_at",
+        "case_id", "case_type", "case_title",
         "resolved_at", "new_doc_id", "old_doc_id", "new_document_title", "old_document_title",
+        "new_document_name", "old_document_name", "new_version_id", "old_version_id",
+        "new_version_number", "old_version_number", "new_published_at", "old_published_at",
         "new_document_content", "old_document_content", "new_subject", "new_predicate",
         "new_object", "new_quote", "new_market", "old_subject", "old_predicate",
         "old_object", "old_quote", "old_market", "new_valid_from", "new_valid_to",
         "old_valid_from", "old_valid_to", "new_authority_level", "old_authority_level",
+        "new_scope", "old_scope", "new_platform", "old_platform", "new_objective", "old_objective",
     )
     return {key: detail.get(key) for key in allowed}
+
+
+def _is_conflict_review(detail: dict[str, Any]) -> bool:
+    return detail.get("task_type") == "relation" and detail.get("proposed_relation") == "contradicts"
 
 
 def _relation_label(relation: str | None) -> str:
@@ -247,6 +331,46 @@ def _apply_manual_label(catalog: LocalDocumentCatalog, doc_id: str, label: str) 
     catalog.update_metadata(doc_id, metadata)
 
 
+class _ScanAgent:
+    """Load the model client only if an extraction or comparison needs it."""
+
+    def __init__(self, env_file: str | Path | None) -> None:
+        self.env_file = env_file
+        self.client = None
+
+    def __getattr__(self, name: str) -> Any:
+        if self.client is None:
+            self.client = OpenAICompatibleClient.from_environment(self.env_file)
+        return getattr(self.client, name)
+
+    def extract_claims(self, chunk: str, metadata: dict[str, Any]) -> list[dict[str, Any]]:
+        if self.client is None:
+            self.client = OpenAICompatibleClient.from_environment(self.env_file)
+        text_client, _model, _timeout = _docflow_text_client(
+            self.client, fallback_model="deepseek-flash",
+        )
+        return text_client.extract_claims(chunk, metadata)
+
+    def extract_claim_bundle(
+        self, chunk: str, metadata: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        if self.client is None:
+            self.client = OpenAICompatibleClient.from_environment(self.env_file)
+        text_client, _model, _timeout = _docflow_text_client(
+            self.client, fallback_model="deepseek-flash",
+        )
+        bundle = getattr(text_client, "extract_claim_bundle", None)
+        if callable(bundle):
+            return bundle(chunk, metadata)
+        return text_client.extract_claims(chunk, metadata), {}
+
+    def review_knowledge_article(self, text: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if self.client is None:
+            self.client = OpenAICompatibleClient.from_environment(self.env_file)
+        text_client, _model, _timeout = _docflow_text_client(self.client, fallback_model="deepseek-flash")
+        return text_client.review_knowledge_article(text, candidates)
+
+
 class ScreenContext:
     def __init__(self, root: str | Path, db: str | Path | None, env_file: str | Path) -> None:
         load_env_file(env_file)
@@ -260,6 +384,7 @@ class ScreenContext:
         self.root = root_value
         self.db = db_value
         self.env_file = env_file
+        self.docflow_store = None
         self.catalog = LocalDocumentCatalog(self.root, self.db)
         self.store = MaintenanceStore(self.catalog.database)
         self.claim_quality_audit = self.store.audit_claim_quality(self.catalog)
@@ -330,6 +455,12 @@ class ScreenContext:
                 }
             if "summary_json" not in columns:
                 connection.execute("ALTER TABLE maintenance_runs ADD COLUMN summary_json TEXT")
+            if "phase" not in columns:
+                connection.execute("ALTER TABLE maintenance_runs ADD COLUMN phase TEXT")
+            if "phase_label" not in columns:
+                connection.execute("ALTER TABLE maintenance_runs ADD COLUMN phase_label TEXT")
+            if "phase_percent" not in columns:
+                connection.execute("ALTER TABLE maintenance_runs ADD COLUMN phase_percent INTEGER NOT NULL DEFAULT 0")
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             connection.execute(
                 """UPDATE maintenance_runs
@@ -347,6 +478,7 @@ class ScreenContext:
                 "total": 0, "completed": 0, "succeeded": 0, "failed": 0,
                 "percent": 0, "started_at": None, "updated_at": None,
                 "finished_at": None, "error": None, "summary": None,
+                "phase": None, "phase_label": None, "phase_percent": 0,
             }
         data = dict(row)
         summary_json = data.pop("summary_json", None)
@@ -356,20 +488,119 @@ class ScreenContext:
             data["summary"] = None
         total = int(data.get("total") or 0)
         completed = int(data.get("completed") or 0)
-        data["percent"] = round(completed / total * 100, 1) if total else 0
-        data["running"] = data.get("status") in {"running", "finalizing"}
+        data["running"] = data["status"] in {"running", "finalizing"}
+        if data["status"] == "completed":
+            data["percent"] = 100
+        elif data["running"] and data["run_type"] == "document_scan":
+            data["percent"] = min(99, data.get("phase_percent") or 5)
+        else:
+            data["percent"] = min(99 if data["running"] else 100, round(completed / total * 100, 1)) if total else 0
         return data
 
-    def scan_state(self) -> dict[str, Any]:
+    def scan_state(self, run_id: str | None = None) -> dict[str, Any]:
         with self.catalog.database.connect() as connection:
-            row = connection.execute(
-                "SELECT * FROM maintenance_runs ORDER BY started_at DESC, run_id DESC LIMIT 1"
-            ).fetchone()
+            if run_id:
+                row = connection.execute(
+                    "SELECT * FROM maintenance_runs WHERE run_id = ?", (run_id,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM maintenance_runs ORDER BY started_at DESC, run_id DESC LIMIT 1"
+                ).fetchone()
         return self._scan_row_json(row)
+
+    def visible_conflict_reviews(self) -> list[dict[str, Any]]:
+        """Expose cases for current versions whose maintenance scans finished."""
+        cases = [detail for detail in self.store.pending_review_details(limit=100000)
+                 if _is_conflict_review(detail)]
+        if not cases:
+            return []
+        comparison_versions = self.comparison_candidate_version_ids()
+        records = {item.doc_id: item for item in self.catalog.list(lifecycle="active")}
+        run_status: dict[str, str] = {}
+        visible = []
+        for detail in cases:
+            new = records.get(detail["new_doc_id"])
+            old = records.get(detail["old_doc_id"])
+            if new is None or old is None or new.version != detail["new_version_number"]:
+                continue
+            if old.doc_id != new.doc_id and old.version != detail["old_version_number"]:
+                continue
+            old_version_id = f"{old.doc_id}:v{detail['old_version_number']}"
+            if (old.doc_id, old_version_id) not in comparison_versions:
+                continue
+            if (new.metadata.get("maintenance_version") != new.version
+                    or new.metadata.get("maintenance_needs_scan") is True
+                    or new.metadata.get("maintenance_status") != "pending_review"):
+                continue
+            run_id = new.metadata.get("maintenance_run_id")
+            if run_id:
+                if run_id not in run_status:
+                    run_status[run_id] = self.scan_state(run_id)["status"]
+                if run_status[run_id] not in {"completed", "failed"}:
+                    continue
+            visible.append(detail)
+        return visible
+
+    def small_bucket_version_ids(self) -> set[tuple[str, str]]:
+        store = self.docflow_store
+        if store is None:
+            return set()
+        return {
+            (item["document_id"], item["version_id"])
+            for item in store.list_kb_sync_objects(limit=100000)
+            if item.get("status") in {"uploaded", "registered", "succeeded"}
+        }
+
+    def comparison_candidate_version_ids(self) -> set[tuple[str, str]]:
+        """Include stored versions and both active sides of unresolved reviews."""
+        candidates = self.small_bucket_version_ids()
+        active_records = {
+            item.doc_id: item for item in self.catalog.list(lifecycle="active")
+        }
+        for detail in self.store.pending_review_details(limit=100000):
+            for side in ("new", "old"):
+                doc_id = detail.get(f"{side}_doc_id")
+                version_id = detail.get(f"{side}_version_id")
+                version_number = detail.get(f"{side}_version_number")
+                record = active_records.get(doc_id)
+                if (record is not None and version_id
+                        and version_number == record.version
+                        and version_id == f"{doc_id}:v{record.version}"):
+                    candidates.add((doc_id, version_id))
+        preferred_by_title: dict[str, Any] = {}
+        for record in active_records.values():
+            metadata = record.metadata
+            title = str(metadata.get("knowledge_title") or "").strip().casefold()
+            if (not title or metadata.get("maintenance_status") != "pending_review"
+                    or metadata.get("maintenance_version") != record.version
+                    or metadata.get("maintenance_needs_scan") is True):
+                continue
+            current = preferred_by_title.get(title)
+            if current is None or record.updated_at > current.updated_at:
+                preferred_by_title[title] = record
+        candidates.update(
+            (record.doc_id, f"{record.doc_id}:v{record.version}")
+            for record in preferred_by_title.values()
+        )
+        return candidates
+
+    def has_pending_article_peer(self, record: Any) -> bool:
+        title = str(record.metadata.get("knowledge_title") or "").strip().casefold()
+        if not title:
+            return False
+        return any(
+            other.doc_id != record.doc_id
+            and str(other.metadata.get("knowledge_title") or "").strip().casefold() == title
+            and other.metadata.get("maintenance_status") == "pending_review"
+            and other.metadata.get("maintenance_version") == other.version
+            and other.metadata.get("maintenance_needs_scan") is not True
+            for other in self.catalog.list(lifecycle="active")
+        )
 
     def _create_scan_run(self, total: int, run_type: str = "full_scan") -> str:
         run_id = "run_" + uuid.uuid4().hex
-        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         with self.catalog.database.connect() as connection:
             connection.execute(
                 """INSERT INTO maintenance_runs
@@ -390,8 +621,11 @@ class ScreenContext:
         status: str | None = None,
         error: str | None = None,
         summary: dict[str, Any] | None = None,
+        phase: str | None = None,
+        phase_label: str | None = None,
+        phase_percent: int | None = None,
     ) -> None:
-        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         assignments = ["updated_at = ?"]
         values: list[Any] = [now]
         for field, value in (("completed", completed), ("succeeded", succeeded), ("failed", failed), ("status", status)):
@@ -407,6 +641,10 @@ class ScreenContext:
         if summary is not None:
             assignments.append("summary_json = ?")
             values.append(json.dumps(summary, ensure_ascii=False, sort_keys=True))
+        for field, value in (("phase", phase), ("phase_label", phase_label), ("phase_percent", phase_percent)):
+            if value is not None:
+                assignments.append(f"{field} = ?")
+                values.append(value)
         values.append(run_id)
         with self.catalog.database.connect() as connection:
             connection.execute(
@@ -450,7 +688,7 @@ class ScreenContext:
 
         # Pending tasks contain the same evidence for unresolved conflicts and
         # duplicates. Merge their human-review state into the semantic diff.
-        for detail in self.store.pending_review_details(limit=10000):
+        for detail in self.visible_conflict_reviews():
             if detail.get("new_doc_id") != doc_id and detail.get("old_doc_id") != doc_id:
                 continue
             current_is_new = detail.get("new_doc_id") == doc_id
@@ -496,14 +734,37 @@ class ScreenContext:
         document_id: str | None = None,
         document_ids: set[str] | None = None,
     ) -> dict[str, Any]:
-        agent = OpenAICompatibleClient.from_environment(self.env_file)
         if full_scan:
+            agent = OpenAICompatibleClient.from_environment(self.env_file)
             agent.test_connection()
+        else:
+            agent = _ScanAgent(self.env_file)
+        selected_ids = document_ids or ({document_id} if document_id else None)
         with self.scan_lock:
-            reconciliation = self.catalog.reconcile()
-            if full_scan:
+            current = self.scan_state()
+            if current["running"]:
+                return {"mode": "scan_running", "queued": 0, "run_id": current["run_id"]}
+            reconciliation = None
+            if selected_ids is not None:
+                reconciliation = self.catalog.reconcile(selected_ids)
+                if reconciliation.missing:
+                    raise ValueError("找不到所选文档的原件")
+                candidates = list(reconciliation.modified)
+                candidates.extend(
+                    record for record in reconciliation.unchanged
+                    if (record.metadata.get("maintenance_needs_scan") is True
+                        or record.metadata.get("maintenance_version") != record.version
+                        or record.metadata.get("maintenance_status") not in {"normal", "duplicate", "pending_review"}
+                        or record.metadata.get("knowledge_raw_tos_status") == "failed"
+                        or (selected_ids is not None and self.has_pending_article_peer(record)))
+                )
+                if not candidates:
+                    return {"mode": "already_scanned", "queued": 0, "document_ids": sorted(selected_ids)}
+                selected_ids = {record.doc_id for record in candidates}
+            elif full_scan:
                 candidates = self.catalog.list(lifecycle="active")
             else:
+                reconciliation = self.catalog.reconcile()
                 candidates = list(reconciliation.changed)
                 known_ids = {record.doc_id for record in candidates}
                 candidates.extend(
@@ -511,34 +772,42 @@ class ScreenContext:
                     if record.doc_id not in known_ids
                     and record.metadata.get("maintenance_needs_scan") is True
                 )
-            selected_ids = document_ids or ({document_id} if document_id else None)
-            if selected_ids is not None:
-                candidates = [record for record in candidates if record.doc_id in selected_ids]
             queued = len(candidates)
             if max_documents is not None:
                 queued = min(queued, max_documents)
-            current = self.scan_state()
-            if current["running"]:
-                return {"mode": "scan_running", "queued": 0, "run_id": current["run_id"]}
             run_id = self._create_scan_run(
                 queued,
                 "full_scan" if full_scan else "document_scan" if len(selected_ids or ()) == 1 else "batch_scan" if selected_ids else "incremental_scan",
             )
             self.scan_running = True
-            self.scan_started_at = self.scan_state()["started_at"]
+            self.scan_started_at = self.scan_state(run_id)["started_at"]
             self.scan_run_id = run_id
             self.scan_completed = 0
             self.scan_succeeded = 0
             self.scan_failed = 0
+        scan_errors: list[str] = []
 
         def on_progress(result: dict[str, Any]) -> None:
             with self._scan_state_lock:
+                if result.get("phase") == "stage":
+                    self._update_scan_run(
+                        run_id,
+                        phase=str(result.get("stage") or "processing"),
+                        phase_label=str(result.get("label") or "正在处理"),
+                        phase_percent=max(0, min(100, int(result.get("percent") or 0))),
+                    )
+                    return
                 if result.get("phase") == "finalizing":
-                    self._update_scan_run(run_id, status="finalizing")
+                    self._update_scan_run(
+                        run_id, status="finalizing", phase="finalizing",
+                        phase_label="正在整理扫描结果", phase_percent=95,
+                    )
                     return
                 self.scan_completed += 1
                 if result.get("error"):
                     self.scan_failed += 1
+                    document = result.get("relative_path") or result.get("doc_id") or "未知文档"
+                    scan_errors.append(f"{document}: {result['error']}")
                 else:
                     self.scan_succeeded += 1
                 self._update_scan_run(
@@ -546,12 +815,13 @@ class ScreenContext:
                     completed=self.scan_completed,
                     succeeded=self.scan_succeeded,
                     failed=self.scan_failed,
+                    error="；".join(scan_errors) if scan_errors else None,
                 )
 
         def run() -> None:
             try:
-                self.purge_expired_documents()
-                selected_ids = document_ids or ({document_id} if document_id else None)
+                if not selected_ids:
+                    self.purge_expired_documents()
                 scan_mode = "full_scan" if full_scan else "document_scan" if len(selected_ids or ()) == 1 else "batch_scan" if selected_ids else "incremental_scan"
                 self.scan_result = {"mode": scan_mode, "phase": "extracting"}
                 config = KnowledgeBaseConfig(
@@ -567,15 +837,56 @@ class ScreenContext:
                     max_documents=max_documents,
                     reconcile_relations=full_scan and max_documents is None,
                     document_ids=selected_ids,
+                    scan_run_id=run_id,
+                    reconciliation=reconciliation,
+                    fast_markdown=not full_scan,
+                    candidate_version_ids=self.comparison_candidate_version_ids(),
+                    stage_callback=(lambda stage, label, percent: on_progress({
+                        "phase": "stage", "stage": stage, "label": label, "percent": percent,
+                    })) if scan_mode == "document_scan" else None,
                 )
+                for item in self.scan_result.get("documents", []):
+                    extraction = item.get("extraction") or {}
+                    if extraction.get("error"):
+                        continue
+                    try:
+                        record = self.catalog.get(item["doc_id"])
+                    except (DocumentNotFoundError, KeyError):
+                        continue
+                    if record.metadata.get("ingest_source") != "docflow_knowledge_base":
+                        continue
+                    version_id = f"{record.doc_id}:v{record.version}"
+                    if record.version != item.get("version", record.version) or record.metadata.get("knowledge_raw_tos_version_id") == version_id:
+                        continue
+                    if scan_mode == "document_scan":
+                        on_progress({"phase": "stage", "stage": "archiving", "label": "正在归档当前版本原件", "percent": 95})
+                    tos_upload = _upload_knowledge_raw_tos(
+                        record.name,
+                        self.catalog.read_version(version_id).encode("utf-8"),
+                        record.doc_id,
+                        record.version,
+                    )
+                    self.catalog.update_metadata(record.doc_id, {
+                        **record.metadata,
+                        "knowledge_raw_tos_status": tos_upload.get("status"),
+                        "knowledge_raw_tos_uri": tos_upload.get("uri"),
+                        "knowledge_raw_tos_sha256": tos_upload.get("content_sha256"),
+                        "knowledge_raw_tos_version_id": version_id if tos_upload.get("uri") else None,
+                    }, expected_version=record.version)
                 self.reconcile_summary = self.scan_result.get("reconcile")
+                failed = int((self.reconcile_summary or {}).get("failed") or self.scan_failed)
+                error = "；".join(scan_errors) if scan_errors else None
                 self._update_scan_run(
                     run_id,
-                    status="completed",
+                    status="failed" if failed else "completed",
                     completed=self.scan_completed,
                     succeeded=self.scan_succeeded,
-                    failed=self.scan_failed,
+                    failed=max(self.scan_failed, failed),
                     summary=self.reconcile_summary,
+                    error=error,
+                    phase="failed" if failed else "completed",
+                    phase_label="扫描失败" if failed else "扫描完成",
+                    phase_percent=100,
                 )
             except Exception as exc:
                 self.scan_result = {
@@ -618,24 +929,247 @@ class ScreenContext:
     def queue_documents_scan(self, doc_ids: set[str]) -> dict[str, Any]:
         if not doc_ids:
             raise ValueError("至少选择一篇活跃文档")
-        valid_ids: set[str] = set()
         for doc_id in doc_ids:
             record = self.catalog.get(doc_id)
             if record.lifecycle != "active":
                 raise ValueError("只有活跃文档可以扫描")
-            valid_ids.add(doc_id)
-            self.catalog.update_metadata(
-                doc_id,
-                {
-                    **record.metadata,
-                    "maintenance_labels": ["unscanned"],
-                    "maintenance_status": "unscanned",
-                    "maintenance_gate": "blocked",
-                    "maintenance_needs_scan": True,
-                    "pending_review_count": 0,
+        return self._queue_scan(full_scan=False, document_ids=doc_ids)
+
+    def ingest_knowledge_markdown(
+        self,
+        filename: str,
+        content: str,
+        *,
+        process_now: bool = False,
+    ) -> dict[str, Any]:
+        """Store KB Markdown and optionally return a one-pass preview."""
+        safe_name = Path(filename.replace("\\", "/")).name.strip()
+        if Path(safe_name).suffix.casefold() not in {".md", ".txt"}:
+            raise ValueError("知识库直入仅支持 Markdown 或 TXT 文件")
+        relative_path = _normalize_document_path(safe_name)
+        existing = next((item for item in self.catalog.list() if item.relative_path == relative_path), None)
+        metadata = {
+            **(existing.metadata if existing else {}),
+            "ingest_source": "docflow_knowledge_base",
+            "maintenance_needs_scan": True,
+            "maintenance_labels": ["unscanned"],
+            "maintenance_status": "unscanned",
+            "maintenance_gate": "blocked",
+            "pending_review_count": 0,
+        }
+        for key in ("maintenance_manual_label", "maintenance_manual_label_version", "maintenance_run_id",
+                    "article_duplicate_version", "maintenance_version", "maintenance_scanned_at",
+                    "maintenance_error"):
+            metadata.pop(key, None)
+        metadata.pop("knowledge_raw_tos_uri", None)
+        metadata.pop("knowledge_raw_tos_status", None)
+        metadata.pop("knowledge_raw_tos_version_id", None)
+        if process_now:
+            try:
+                client = _ScanAgent(self.env_file)
+                model = (
+                    os.environ.get("DOCFLOW_PDF_LLM_MODEL", "").strip()
+                    or os.environ.get("OPENAI_EXTRACT_MODEL", "").strip()
+                    or os.environ.get("OPENAI_MODEL", "").strip()
+                    or "deepseek-flash"
+                )
+                extraction_error = None
+            except Exception as exc:
+                client = None
+                model = None
+                extraction_error = friendly_docflow_error(exc)
+        if existing:
+            record = self.catalog.update(existing.doc_id, content, metadata=metadata, force_version=True)
+        else:
+            record = self.catalog.create(relative_path, content, metadata=metadata)
+        claim_index: dict[str, Any] | None = None
+        if process_now and not extraction_error:
+            try:
+                claim_index = MaintenancePipeline(
+                    self.catalog, self.store, client,
+                ).prepare_knowledge_index(record.doc_id)
+                version_id = f"{record.doc_id}:v{record.version}"
+                claims = [
+                    claim for claim in self.store.list_claims(doc_id=record.doc_id, limit=10000)
+                    if claim.version_id == version_id
+                ]
+                extracted_fields = [{
+                    "field": claim.predicate,
+                    "value": f"{claim.subject}：{claim.object}",
+                    "evidence": claim.quote,
+                    "source_section": claim.source_section,
+                    "claim_type": claim.claim_type,
+                    "source": "atomic_claim",
+                } for claim in claims]
+            except Exception as exc:
+                extracted_fields = []
+                extraction_error = friendly_docflow_error(exc)
+        else:
+            extracted_fields = []
+        if process_now:
+            document_result = {
+                "doc_id": record.doc_id,
+                "version_id": f"{record.doc_id}:v{record.version}",
+                "created": 0,
+                "skipped": False,
+                "extraction_method": f"atomic-claims:{model}" if model else "atomic-claims",
+                "extracted_field_count": len(extracted_fields),
+                "claim_count": (claim_index or {}).get("claim_count", 0),
+                "fast_match_ready": bool((claim_index or {}).get("fast_match_ready")),
+                "coverage": {
+                    "core_units_total": (claim_index or {}).get("core_units_total", 0),
+                    "core_units_covered": (claim_index or {}).get("core_units_covered", 0),
+                    "coverage_ratio": (claim_index or {}).get("coverage_ratio", 0.0),
+                    "fallback_count": (claim_index or {}).get("fallback_count", 0),
                 },
+                "error": extraction_error,
+            }
+            schedule_tos_upload = not extraction_error
+            tos_upload = {"status": "uploading", "uri": None, "reason": "原件正在后台上传"}
+            if not extraction_error:
+                metadata["knowledge_raw_tos_status"] = "uploading"
+            else:
+                tos_upload = {"status": "skipped", "uri": None, "reason": "知识库抽取失败，未上传原件"}
+                metadata["knowledge_raw_tos_status"] = "skipped"
+            record = self.catalog.update_metadata(record.doc_id, metadata, expected_version=record.version)
+            if schedule_tos_upload:
+                self._schedule_knowledge_tos_upload(
+                    safe_name, content.encode("utf-8"), record.doc_id, record.version,
+                )
+            self.cache.clear()
+            scan = {
+                "mode": "awaiting_manual_scan", "queued": 0,
+                "document_id": record.doc_id,
+                "reason": "粗提取失败，请重试" if extraction_error else "粗提取已完成，请手动启动维护扫描",
+            }
+            extraction = {
+                "status": "failed" if extraction_error else "succeeded",
+                "method": f"atomic-claims:{model}" if model else "atomic-claims",
+                "error": extraction_error,
+            }
+            knowledge_result = document_result
+        else:
+            scan = {
+                "mode": "awaiting_manual_scan", "queued": 0,
+                "document_id": record.doc_id,
+                "reason": "文档已保存；维护扫描需手动启动",
+            }
+            extraction = {
+                "status": "queued",
+                "method": "knowledge_claim_pipeline",
+                "error": None,
+            }
+            extracted_fields = []
+            knowledge_result = None
+        return {
+            "document_id": record.doc_id,
+            "version_id": f"{record.doc_id}:v{record.version}",
+            "version_number": record.version,
+            "filename": record.name,
+            "relative_path": record.relative_path,
+            "route": {"targets": ["knowledge_base"], "confidence": "user_selected", "llm_used": False},
+            "processing": {
+                "extraction": extraction,
+                "web_research": {"status": "not_applicable", "llm_used": False, "reason": None},
+                "tos_upload": tos_upload if process_now else {
+                    "status": "pending_extraction", "uri": None,
+                    "reason": "抽取成功后归档至知识库原件大桶",
+                },
+            },
+            "extracted_fields": extracted_fields,
+            "web_supplement_fields": [],
+            "supplement_json": None,
+            "media_id": None,
+            "media_name": None,
+            "archive_url": None,
+            "archive_path": None,
+            "scan": scan,
+            **({"knowledge_base": knowledge_result} if knowledge_result is not None else {}),
+        }
+
+    def _schedule_knowledge_tos_upload(
+        self, filename: str, content: bytes, doc_id: str, version: int,
+    ) -> None:
+        def upload() -> None:
+            try:
+                result = _upload_knowledge_raw_tos(filename, content, doc_id, version)
+            except Exception as exc:
+                result = {"status": "failed", "uri": None, "reason": str(exc)}
+            try:
+                record = self.catalog.get(doc_id)
+                if record.version != version:
+                    return
+                metadata = {
+                    **record.metadata,
+                    "knowledge_raw_tos_status": result.get("status"),
+                    "knowledge_raw_tos_uri": result.get("uri"),
+                    "knowledge_raw_tos_sha256": result.get("content_sha256"),
+                    "knowledge_raw_tos_version_id": f"{doc_id}:v{version}" if result.get("uri") else None,
+                }
+                self.catalog.update_metadata(doc_id, metadata, expected_version=version)
+                self.cache.clear()
+            except (DocumentNotFoundError, ValueError):
+                return
+
+        threading.Thread(
+            target=upload, name=f"knowledge-tos-{doc_id[:8]}-v{version}", daemon=True,
+        ).start()
+
+
+def _upload_knowledge_raw_tos(filename: str, content: bytes, document_id: str, version: int) -> dict[str, Any]:
+    """Archive a successfully extracted KB source under its isolated raw prefix."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return {"status": "skipped", "uri": None, "reason": "自动化测试默认禁用外部 TOS 写入"}
+    required = ("TOS_ACCESS_KEY", "TOS_SECRET_KEY", "TOS_BUCKET")
+    if any(not os.environ.get(key, "").strip() for key in required):
+        return {"status": "skipped", "uri": None, "reason": "TOS 凭据未完整配置"}
+    try:
+        import tos
+    except ImportError:
+        return {"status": "unavailable", "uri": None, "reason": "未安装 TOS SDK"}
+    bucket = os.environ["TOS_BUCKET"].strip()
+    prefix = os.environ.get("DOCFLOW_KB_RAW_PREFIX", "rag-agent").strip("/")
+    if not prefix:
+        return {"status": "failed", "uri": None, "reason": "DOCFLOW_KB_RAW_PREFIX 不能为空"}
+    safe_name = Path(filename.replace("\\", "/")).name
+    digest = hashlib.sha256(content).hexdigest()
+    key = f"{prefix}/versions/{document_id}/v{version}/{digest}/{safe_name}"
+    endpoint = os.environ.get("TOS_ENDPOINT", "tos-cn-beijing.volces.com").removeprefix("https://").removeprefix("http://").rstrip("/")
+    region = os.environ.get("TOS_REGION", "cn-beijing")
+    uri = f"tos://{bucket}/{urllib.parse.quote(key, safe='/')}"
+    try:
+        with tempfile.NamedTemporaryFile(prefix="knowledge-raw-", suffix=Path(safe_name).suffix, delete=False) as source:
+            source.write(content)
+            source_path = Path(source.name)
+        try:
+            # A TOS outage must not hold a one-file maintenance scan for the
+            # SDK's default retry budget (which can take several minutes).
+            # A failed archive remains visible and can be retried by scanning.
+            try:
+                request_timeout = max(5, min(int(os.environ.get("DOCFLOW_TOS_TIMEOUT_SECONDS", "10")), 30))
+            except ValueError:
+                request_timeout = 10
+            try:
+                retry_count = max(0, min(int(os.environ.get("DOCFLOW_TOS_MAX_RETRIES", "1")), 2))
+            except ValueError:
+                retry_count = 1
+            client = tos.TosClientV2(
+                os.environ["TOS_ACCESS_KEY"], os.environ["TOS_SECRET_KEY"], endpoint, region,
+                max_retry_count=retry_count,
+                request_timeout=request_timeout,
+                socket_timeout=request_timeout,
             )
-        return self._queue_scan(full_scan=False, document_ids=valid_ids)
+            client.put_object_from_file(
+                bucket, key, str(source_path),
+                content_type=mimetypes.guess_type(safe_name)[0] or "text/markdown; charset=utf-8",
+                content_sha256=digest,
+                meta={"document_id": document_id, "version": str(version), "content_sha256": digest},
+            )
+        finally:
+            source_path.unlink(missing_ok=True)
+    except Exception as exc:
+        return {"status": "failed", "uri": None, "reason": f"{type(exc).__name__}: {str(exc)[:240]}"}
+    return {"status": "uploaded", "uri": uri, "content_sha256": digest}
 
 class RedisCache:
     """可选 Redis 缓存；Redis 不可用时自动退回 PostgreSQL。"""
@@ -705,12 +1239,81 @@ def create_app(
     app = FastAPI(title="Screen 知识库维护平台", version="0.1.0")
     app.state.context = context
     app.state.docflow = DocFlowProcessor()
+    context.docflow_store = app.state.docflow.store
+    app.state.docflow_lifecycle_worker_started = False
+    app.state.docflow_kb_sync_lock = threading.Lock()
+    app.state.docflow_kb_sync_worker_started = False
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.on_event("startup")
+    def start_docflow_lifecycle_worker() -> None:
+        if app.state.docflow_lifecycle_worker_started:
+            return
+        app.state.docflow_lifecycle_worker_started = True
+
+        def lifecycle_loop() -> None:
+            processor = app.state.docflow
+            while True:
+                try:
+                    processor.process_health_tasks()
+                    processor.process_due_lifecycle()
+                except Exception:
+                    pass
+                time.sleep(5)
+
+        threading.Thread(target=lifecycle_loop, name="docflow-lifecycle", daemon=True).start()
+
+        if not app.state.docflow_kb_sync_worker_started:
+            app.state.docflow_kb_sync_worker_started = True
+
+            def knowledge_sync_loop() -> None:
+                interval = max(30, int(os.environ.get("DOCFLOW_KB_SYNC_INTERVAL_SECONDS", "300")))
+                while True:
+                    time.sleep(interval)
+                    try:
+                        _run_kb_sync()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=knowledge_sync_loop, name="docflow-kb-sync", daemon=True).start()
+
+    def _run_kb_sync() -> dict[str, Any]:
+        if not app.state.docflow_kb_sync_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="知识库同步正在运行")
+        try:
+            processor = app.state.docflow
+            if not getattr(processor, "store", None):
+                raise HTTPException(status_code=503, detail="DocFlow 数据库未配置")
+            return ArkKnowledgeSyncer(processor.store, ctx().catalog).sync()
+        except KnowledgeSyncError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        finally:
+            app.state.docflow_kb_sync_lock.release()
+
+    def _validate_knowledge_overwrite(filename: str, version_of_document_id: str | None) -> None:
+        safe_name = Path(filename.replace("\\", "/")).name.strip()
+        relative_path = _normalize_document_path(safe_name)
+        existing = next((item for item in ctx().catalog.list(lifecycle="active") if item.relative_path == relative_path), None)
+        if existing and not version_of_document_id:
+            raise HTTPException(status_code=409, detail={
+                "message": f"该文件已存储：{existing.name}。是否覆盖并创建新版本？",
+                "document_id": existing.doc_id,
+                "version": existing.version,
+            })
+        if version_of_document_id:
+            try:
+                requested = ctx().catalog.get(version_of_document_id)
+            except DocumentNotFoundError as exc:
+                raise HTTPException(status_code=404, detail="待覆盖的知识库文档不存在") from exc
+            if requested.relative_path != relative_path or (existing and existing.doc_id != requested.doc_id):
+                raise HTTPException(status_code=409, detail="覆盖文档与上传文件名不匹配，请刷新后重试")
+            if not existing or existing.doc_id != requested.doc_id:
+                raise HTTPException(status_code=409, detail="待覆盖文档已被删除或更名")
 
     def ctx() -> ScreenContext:
         return app.state.context
@@ -727,6 +1330,50 @@ def create_app(
             "scan_running": ctx().scan_state()["running"],
         }
 
+    @app.get("/api/scan/status")
+    def scan_status() -> dict[str, Any]:
+        return ctx().scan_state()
+
+    @app.get("/api/docflow/knowledge-sync")
+    def docflow_knowledge_sync_status() -> dict[str, Any]:
+        store = getattr(app.state.docflow, "store", None)
+        if store is None:
+            return {"latest_run": None, "objects": []}
+        objects = store.list_kb_sync_objects(limit=200)
+        tracked = {(item["document_id"], item["version_id"]) for item in objects}
+        for record in ctx().catalog.list(lifecycle="active"):
+            if record.metadata.get("ingest_source") != "docflow_knowledge_base":
+                continue
+            version_id = f"{record.doc_id}:v{record.version}"
+            if (record.doc_id, version_id) in tracked:
+                continue
+            status = (
+                "tos_only" if record.metadata.get("knowledge_raw_tos_uri")
+                else record.metadata.get("knowledge_raw_tos_status") or "awaiting_extraction"
+            )
+            objects.append({
+                "document_id": record.doc_id,
+                "version_id": version_id,
+                "filename": record.name,
+                "object_key": record.metadata.get("knowledge_raw_tos_uri"),
+                "content_sha256": record.content_hash,
+                "remote_document_id": None,
+                "status": status,
+                "reason": "当前版本尚未同步至火山方舟知识库",
+                "last_synced_at": None,
+            })
+        for item in objects:
+            if not item.get("filename"):
+                try:
+                    item["filename"] = ctx().catalog.get(item["document_id"]).name
+                except (DocumentNotFoundError, FileNotFoundError):
+                    item["filename"] = Path(str(item.get("object_key") or "")).name or item["document_id"]
+        return {"latest_run": store.latest_kb_sync_run(), "objects": objects}
+
+    @app.post("/api/docflow/knowledge-sync")
+    def run_docflow_knowledge_sync() -> dict[str, Any]:
+        return _run_kb_sync()
+
     @app.post("/api/docflow/jobs", status_code=201)
     def create_docflow_job(
         file: UploadFile = File(...),
@@ -734,17 +1381,46 @@ def create_app(
         media_id: str | None = Form(default=None),
         version_of_document_id: str | None = Form(default=None),
     ) -> dict[str, Any]:
+        content_hash = None
         try:
             content = file.file.read(20 * 1024 * 1024 + 1)
-            return app.state.docflow.process_bytes(
+            if not content:
+                raise DocFlowError("上传文件不能为空")
+            if len(content) > MAX_UPLOAD_BYTES:
+                raise DocFlowError("单个文件不能超过 20 MB")
+            content_hash = _reserve_docflow_upload(
+                app.state.docflow, content, allow_document_id=version_of_document_id,
+            )
+            filename = file.filename or "upload.bin"
+            selected_route = app.state.docflow._route(
+                filename, content.decode("utf-8-sig", "replace"), target,
+            )
+            if selected_route.get("targets") == ["knowledge_base"]:
+                _validate_knowledge_overwrite(filename, version_of_document_id)
+                return ctx().ingest_knowledge_markdown(
+                    filename, content.decode("utf-8-sig", "replace"), process_now=True,
+                )
+            result = app.state.docflow.process_bytes(
                 content,
-                file.filename or "upload.bin",
+                filename,
                 target=target,
                 media_id=media_id,
                 version_of_document_id=version_of_document_id,
             )
+            if "knowledge_base" in selected_route.get("targets", []):
+                _validate_knowledge_overwrite(filename, version_of_document_id)
+                result["knowledge_base"] = ctx().ingest_knowledge_markdown(
+                    filename, content.decode("utf-8-sig", "replace"), process_now=True,
+                )
+            return result
+        except DocFlowDuplicateError as exc:
+            raise HTTPException(status_code=409, detail={
+                "message": str(exc), "document_id": exc.document_id,
+            }) from exc
         except (DocFlowError, OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            _release_docflow_upload(content_hash)
 
     @app.post("/api/docflow/jobs/async", status_code=202)
     def create_docflow_job_async(
@@ -753,12 +1429,24 @@ def create_app(
         media_id: str | None = Form(default=None),
         version_of_document_id: str | None = Form(default=None),
     ) -> dict[str, Any]:
+        content_hash = None
+        reservation_transferred = False
         try:
             content = file.file.read(20 * 1024 * 1024 + 1)
             if not content:
                 raise DocFlowError("上传文件不能为空")
+            if len(content) > MAX_UPLOAD_BYTES:
+                raise DocFlowError("单个文件不能超过 20 MB")
+            content_hash = _reserve_docflow_upload(
+                app.state.docflow, content, allow_document_id=version_of_document_id,
+            )
             job_id = uuid.uuid4().hex
             filename = file.filename or "upload.bin"
+            selected_route = app.state.docflow._route(
+                filename, content.decode("utf-8-sig", "replace"), target,
+            )
+            if "knowledge_base" in selected_route.get("targets", []):
+                _validate_knowledge_overwrite(filename, version_of_document_id)
             with _DOCFLOW_RUNS_LOCK:
                 _DOCFLOW_RUNS[job_id] = {
                     "job_id": job_id,
@@ -770,6 +1458,18 @@ def create_app(
 
             def worker() -> None:
                 try:
+                    if selected_route.get("targets") == ["knowledge_base"]:
+                        _docflow_run_update(
+                            job_id,
+                            progress={"stage": "extracting", "label": "DeepSeek 正在抽取字段与声明", "percent": 20},
+                        )
+                        result = ctx().ingest_knowledge_markdown(
+                            filename,
+                            content.decode("utf-8-sig", "replace"),
+                            process_now=True,
+                        )
+                        _docflow_run_update(job_id, status="completed", progress={"stage": "completed", "label": "粗提取完成，等待手动扫描", "percent": 100}, result=result)
+                        return
                     result = app.state.docflow.process_bytes(
                         content,
                         filename,
@@ -778,14 +1478,28 @@ def create_app(
                         version_of_document_id=version_of_document_id,
                         progress_callback=lambda progress: _docflow_run_update(job_id, progress=progress),
                     )
+                    if "knowledge_base" in selected_route.get("targets", []):
+                        result["knowledge_base"] = ctx().ingest_knowledge_markdown(
+                            filename, content.decode("utf-8-sig", "replace"), process_now=True,
+                        )
                     _docflow_run_update(job_id, status="completed", progress={"stage": "completed", "label": "处理完成", "percent": 100}, result=result)
                 except Exception as exc:
-                    _docflow_run_update(job_id, status="failed", progress={"stage": "failed", "label": "处理失败", "percent": 100}, error=str(exc) or type(exc).__name__)
+                    _docflow_run_update(job_id, status="failed", progress={"stage": "failed", "label": "处理失败", "percent": 100}, error=friendly_docflow_error(exc))
+                finally:
+                    _release_docflow_upload(content_hash)
 
             threading.Thread(target=worker, name=f"docflow-{job_id[:8]}", daemon=True).start()
+            reservation_transferred = True
             return {"job_id": job_id, "status": "running", "progress": _DOCFLOW_RUNS[job_id]["progress"]}
+        except DocFlowDuplicateError as exc:
+            raise HTTPException(status_code=409, detail={
+                "message": str(exc), "document_id": exc.document_id,
+            }) from exc
         except (DocFlowError, OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            if not reservation_transferred:
+                _release_docflow_upload(content_hash)
 
     @app.get("/api/docflow/jobs/{job_id}")
     def get_docflow_job(job_id: str) -> dict[str, Any]:
@@ -796,12 +1510,64 @@ def create_app(
             return dict(job)
 
     @app.get("/api/docflow/records")
-    def docflow_records(page: int = Query(default=1, ge=1), page_size: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
+    def docflow_records(
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=20, ge=1, le=100),
+        search: str | None = None,
+        route_target: str | None = None,
+        status: str | None = None,
+        extraction_status: str | None = None,
+        processing_status: str | None = None,
+        created_from: str | None = None,
+        created_to: str | None = None,
+    ) -> dict[str, Any]:
         store = getattr(app.state.docflow, "store", None)
         if store is None:
             return {"items": [], "total": 0, "page": page, "page_size": page_size, "database": "未配置"}
-        items, total = store.list_jobs(limit=page_size, offset=(page - 1) * page_size)
+        items, total = store.list_jobs(
+            limit=page_size,
+            offset=(page - 1) * page_size,
+            search=_clean_filter(search),
+            route_target=_clean_filter(route_target),
+            status=_clean_filter(status),
+            extraction_status=_clean_filter(extraction_status),
+            processing_status=_clean_filter(processing_status),
+            created_from=_clean_filter(created_from),
+            created_to=_clean_filter(created_to),
+        )
+        for item in items:
+            item["tos_console_url"] = tos_console_url(item.get("tos_uri"))
         return {"items": items, "total": total, "page": page, "page_size": page_size, "database": f"{store.dialect}/{store.database_name}"}
+
+    @app.delete("/api/docflow/records/permanent-delete")
+    def permanently_delete_docflow_records(payload: DocFlowRecordDeletePayload) -> dict[str, Any]:
+        processor = getattr(app.state, "docflow", None)
+        if processor is None or getattr(processor, "store", None) is None:
+            raise HTTPException(status_code=503, detail="DocFlow 数据库未配置")
+        try:
+            return processor.permanently_delete_jobs(payload.job_ids)
+        except (DocFlowError, DocFlowStoreError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/docflow/records")
+    def delete_docflow_records(payload: DocFlowRecordDeletePayload) -> dict[str, Any]:
+        processor = getattr(app.state, "docflow", None)
+        if processor is None or getattr(processor, "store", None) is None:
+            raise HTTPException(status_code=503, detail="DocFlow 数据库未配置")
+        try:
+            return processor.delete_jobs(payload.job_ids)
+        except (DocFlowError, DocFlowStoreError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/docflow/records/soft-delete")
+    def soft_delete_docflow_records(payload: DocFlowRecordDeletePayload) -> dict[str, Any]:
+        processor = getattr(app.state, "docflow", None)
+        if processor is None or getattr(processor, "store", None) is None:
+            raise HTTPException(status_code=503, detail="DocFlow 数据库未配置")
+        try:
+            return processor.soft_delete_jobs(payload.job_ids)
+        except (DocFlowError, DocFlowStoreError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/docflow/documents")
     def docflow_documents(limit: int = Query(default=200, ge=1, le=500)) -> dict[str, Any]:
@@ -830,6 +1596,95 @@ def create_app(
             raise HTTPException(status_code=404, detail="找不到该文档版本")
         return version
 
+    @app.get("/api/docflow/documents/{document_id}/versions/{version_id}/content")
+    def get_docflow_version_content(document_id: str, version_id: str) -> dict[str, str]:
+        processor = getattr(app.state, "docflow", None)
+        store = getattr(processor, "store", None)
+        if processor is None or store is None:
+            raise HTTPException(status_code=503, detail="DocFlow 数据库未配置")
+        snapshot = store.get_version(document_id, version_id)
+        if not snapshot:
+            raise HTTPException(status_code=404, detail="找不到该文件版本")
+        filename = str(snapshot.get("filename") or "")
+        if Path(filename).suffix.casefold() not in {".md", ".txt"}:
+            try:
+                processed = processor.get_processed_markdown(document_id, version_id)
+            except (DocFlowError, DocFlowStoreError, OSError, ValueError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            if not processed or not processed.get("content"):
+                raise HTTPException(status_code=415, detail="该版本没有可编辑的处理后 Markdown")
+            return {
+                "content": processed["content"],
+                "content_type": "processed_markdown",
+                "source_filename": filename,
+            }
+        content_hash = str(snapshot.get("content_sha256") or "")
+        source = processor._content_object_path(content_hash, filename)
+        try:
+            if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != content_hash:
+                source = processor._load_content_object_from_tos(
+                    content_hash, filename, snapshot.get("tos_uri"),
+                )
+            if not source or not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != content_hash:
+                raise DocFlowError("原文件本地副本和 TOS 副本均不可用或校验失败")
+            return {"content": source.read_bytes().decode("utf-8-sig", "replace")}
+        except (DocFlowError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.put("/api/docflow/documents/{document_id}/versions/{version_id}/content")
+    def update_docflow_version_content(
+        document_id: str,
+        version_id: str,
+        payload: DocFlowTextContentPayload,
+    ) -> dict[str, Any]:
+        processor = getattr(app.state, "docflow", None)
+        store = getattr(processor, "store", None)
+        if processor is None or store is None:
+            raise HTTPException(status_code=503, detail="DocFlow 数据库未配置")
+        snapshot = store.get_version(document_id, version_id)
+        current = store.current_version(document_id)
+        if not snapshot or not current:
+            raise HTTPException(status_code=404, detail="找不到该文件版本")
+        if current["version_id"] != version_id:
+            raise HTTPException(status_code=409, detail="只能编辑当前版本，请刷新版本历史后重试")
+        filename = str(snapshot.get("filename") or "")
+        is_text_file = Path(filename).suffix.casefold() in {".md", ".txt"}
+        if not is_text_file:
+            if not snapshot.get("media_id"):
+                raise HTTPException(status_code=415, detail="该版本没有可编辑的处理后 Markdown")
+            try:
+                current_markdown = processor.get_processed_markdown(document_id, version_id)
+            except (DocFlowError, DocFlowStoreError, OSError, ValueError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            if not current_markdown or not current_markdown.get("content"):
+                raise HTTPException(status_code=415, detail="该版本没有可编辑的处理后 Markdown")
+        content = payload.content.encode("utf-8")
+        if not content.strip():
+            raise HTTPException(status_code=400, detail="文件内容不能为空")
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="单个文件不能超过 20 MB")
+        if not is_text_file:
+            try:
+                result = processor.save_processed_markdown(document_id, version_id, payload.content)
+                ctx().cache.clear()
+                return result
+            except (DocFlowError, DocFlowStoreError, OSError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        route_targets = snapshot.get("route_targets") or []
+        target = "both" if {"media", "knowledge_base"}.issubset(route_targets) else (
+            "media" if "media" in route_targets else "knowledge_base"
+        )
+        try:
+            return processor.process_bytes(
+                content,
+                str(snapshot["filename"]),
+                target=target,
+                media_id=snapshot.get("media_id"),
+                version_of_document_id=document_id,
+            )
+        except (DocFlowError, DocFlowStoreError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/docflow/documents/{document_id}/rollback")
     def rollback_docflow_document(
         document_id: str,
@@ -842,6 +1697,7 @@ def create_app(
 
     @app.get("/api/docflow/candidates")
     def docflow_candidates(
+        candidate_id: str | None = None,
         document_id: str | None = None,
         version_id: str | None = None,
         status: str | None = None,
@@ -850,7 +1706,27 @@ def create_app(
         store = getattr(app.state.docflow, "store", None)
         if store is None:
             return {"items": []}
-        return {"items": store.list_candidates(document_id=document_id, version_id=version_id, status=status, limit=limit)}
+        return {"items": store.list_candidates(
+            candidate_id=candidate_id,
+            document_id=document_id,
+            version_id=version_id,
+            status=status,
+            limit=limit,
+        )}
+
+    @app.get("/api/docflow/health-tasks")
+    def docflow_health_tasks(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+        store = getattr(app.state.docflow, "store", None)
+        if store is None:
+            return {"items": []}
+        return {"items": store.list_health_tasks(limit=limit)}
+
+    @app.post("/api/docflow/health-tasks/{candidate_id}/decision")
+    def decide_docflow_health_task(candidate_id: str, payload: DocFlowHealthDecision) -> dict[str, Any]:
+        try:
+            return app.state.docflow.resolve_health_task(candidate_id, payload.preferred_document_id)
+        except (DocFlowError, DocFlowStoreError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/docflow/candidates/{candidate_id}/decision")
     def decide_docflow_candidate(candidate_id: str, payload: DocFlowCandidateDecision) -> dict[str, Any]:
@@ -903,7 +1779,12 @@ def create_app(
             claim for claim in ctx().store.list_claims(limit=100000)
             if not _is_placeholder_claim(claim)
         ]
-        pending = ctx().store.pending_reviews(limit=100000)
+        pending = ctx().visible_conflict_reviews()
+        conflict_doc_ids = {
+            doc_id for detail in pending
+            for doc_id in (detail.get("new_doc_id"), detail.get("old_doc_id"))
+            if doc_id
+        }
         category_counts = Counter(
             (record.metadata.get("category") or category_for(record.name))
             for record in documents
@@ -913,10 +1794,10 @@ def create_app(
         claim_status_counts = Counter(claim.verification_status for claim in claims)
         label_counts: Counter[str] = Counter()
         for record in documents:
-            label_counts.update(
-                "pending_review" if label == "claim_review" else label
-                for label in record.metadata.get("maintenance_labels", [])
-            )
+            for label in record.metadata.get("maintenance_labels", []):
+                if label in {"pending_review", "claim_review"} and record.doc_id not in conflict_doc_ids:
+                    continue
+                label_counts.update(["pending_review" if label == "claim_review" else label])
         response = {
             "documents_total": len(documents),
             "active_documents": lifecycle_counts.get("active", 0),
@@ -975,8 +1856,78 @@ def create_app(
             ]
         total = len(records)
         start = (page - 1) * page_size
+        conflict_doc_ids = {
+            doc_id for detail in ctx().visible_conflict_reviews()
+            for doc_id in (detail.get("new_doc_id"), detail.get("old_doc_id"))
+            if doc_id
+        }
+        docflow_store = getattr(app.state.docflow, "store", None)
+        small_bucket_versions = {
+            (item["document_id"], item["version_id"])
+            for item in docflow_store.list_kb_sync_objects(limit=100000)
+            if item.get("status") in {"uploaded", "registered", "succeeded"}
+        } if docflow_store is not None else set()
+        version_rows: dict[str, list[dict[str, Any]]] = {}
+        for record in records[start:start + page_size]:
+            versions = ctx().catalog.list_versions(record.doc_id)
+            rows: list[dict[str, Any]] = []
+            for version in versions:
+                version_number = int(version["version"])
+                version_id = version["version_id"]
+                is_current = version_number == record.version
+                if is_current:
+                    current = _document_json(
+                        record,
+                        has_conflict_review=record.doc_id in conflict_doc_ids,
+                        current_version_in_small_bucket=(record.doc_id, version_id) in small_bucket_versions,
+                    )["metadata"]
+                    status = current.get("maintenance_status", "unscanned")
+                    labels = current.get("maintenance_label_keys", [])
+                    error = current.get("maintenance_error")
+                    updated_at = current.get("maintenance_scanned_at")
+                else:
+                    version_labels, _claims, pending = _document_labels(
+                        ctx().store, record.doc_id, "historical",
+                        {**version.get("metadata", {}), "version": version_number},
+                    )
+                    extracted = ctx().store.has_claims(version_id)
+                    if pending:
+                        status = "pending_review"
+                    elif "conflict" in version_labels:
+                        status = "conflict"
+                    elif "duplicate" in version_labels:
+                        status = "duplicate"
+                    elif "superseded" in version_labels:
+                        status = "superseded"
+                    else:
+                        status = "normal" if extracted else "unscanned"
+                    labels = [label for label in version_labels if label != status]
+                    error = version.get("metadata", {}).get("maintenance_error")
+                    updated_at = version.get("metadata", {}).get("maintenance_scanned_at")
+                rows.append({
+                    **version,
+                    "is_current": is_current,
+                    "maintenance_status": status,
+                    "maintenance_status_display": LABEL_ZH.get(status, status),
+                    "maintenance_labels": [LABEL_ZH.get(label, label) for label in labels],
+                    "maintenance_error": error,
+                    "maintenance_scanned_at": updated_at,
+                })
+            version_rows[record.doc_id] = rows
         response = {
-            "items": [_document_json(record) for record in records[start:start + page_size]],
+            "items": [
+                {
+                    **_document_json(
+                    record,
+                    has_conflict_review=record.doc_id in conflict_doc_ids,
+                    current_version_in_small_bucket=(
+                        record.doc_id, f"{record.doc_id}:v{record.version}"
+                    ) in small_bucket_versions,
+                    ),
+                    "versions": version_rows.get(record.doc_id, []),
+                }
+                for record in records[start:start + page_size]
+            ],
             "total": total,
             "page": page,
             "page_size": page_size,
@@ -1146,38 +2097,139 @@ def create_app(
 
     @app.post("/api/claims/{claim_id}/review")
     def claim_review(claim_id: str, payload: ClaimReviewPayload) -> dict[str, Any]:
-        try:
-            task = ctx().store.enqueue_claim_review(claim_id, payload.reason)
-        except (KeyError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        ctx().cache.clear()
-        return {
-            "task_id": task.task_id,
-            "claim_id": task.claim_id,
-            "status": task.status,
-            "message": "已加入人工核验队列，请到人工审批页面查看原文并处理。",
-        }
+        raise HTTPException(
+            status_code=409,
+            detail="声明字段不单独进入人工审批；只有模型无法判断的跨文档或跨版本冲突才进入案例队列。",
+        )
 
     @app.get("/api/reviews")
     def reviews(search: str = "", status: str = "pending") -> dict[str, Any]:
-        params = {"search": search, "status": status}
-        cached = ctx().cache.get("reviews", params)
-        if cached is not None:
-            return cached
-        details = ctx().store.pending_review_details(limit=100000) if status == "pending" else []
+        details = (
+            ctx().visible_conflict_reviews()
+            if status == "pending" else []
+        )
+        processor = getattr(app.state, "docflow", None)
+        store = getattr(processor, "store", None)
+        if status == "pending" and store is not None:
+            for task in store.list_health_tasks(limit=500):
+                if task.get("status") != "pending_review":
+                    continue
+                if task.get("candidate_status") not in (None, "pending"):
+                    continue
+                if (
+                    ("new_is_current" in task and not bool(task.get("new_is_current")))
+                    or ("matched_is_current" in task and not bool(task.get("matched_is_current")))
+                ):
+                    continue
+                if str(task.get("reason") or "").startswith("健康检测失败："):
+                    continue
+                new_snapshot = store.get_version(task["new_document_id"], task["new_version_id"])
+                old_snapshot = store.get_version(task["matched_document_id"], task["matched_version_id"])
+                if not new_snapshot or not old_snapshot:
+                    continue
+                decision = task.get("decision") or {}
+                evidence = decision.get("evidence")
+                if not isinstance(evidence, list) or not evidence:
+                    evidence = [{}]
+                new_content = processor._processed_markdown_for_snapshot(new_snapshot)
+                old_content = processor._processed_markdown_for_snapshot(old_snapshot)
+                for evidence_item in evidence:
+                    if not isinstance(evidence_item, dict):
+                        continue
+                    new_quote = str(evidence_item.get("new_quote") or "")
+                    old_quote = str(evidence_item.get("old_quote") or "")
+                    details.append({
+                        "task_id": task["candidate_id"],
+                        "candidate_id": task["candidate_id"],
+                        "task_type": "docflow_health",
+                        "case_id": task["candidate_id"],
+                        "case_type": "conflict" if task.get("candidate_type") == "conflict" else "media_review",
+                        "case_title": f"{task.get('new_filename') or '媒体文章'} 与 {task.get('matched_filename') or '媒体文章'}",
+                        "proposed_relation": "contradicts" if task.get("candidate_type") == "conflict" else "needs_review",
+                        "confidence": decision.get("confidence", task.get("score")),
+                        "reason": decision.get("reason") or decision.get("conclusion") or task.get("reason") or task.get("candidate_reason"),
+                        "new_doc_id": task["new_document_id"],
+                        "old_doc_id": task["matched_document_id"],
+                        "new_version_id": task["new_version_id"],
+                        "old_version_id": task["matched_version_id"],
+                        "new_version_number": task.get("new_version_number"),
+                        "old_version_number": task.get("matched_version_number"),
+                        "new_document_title": task.get("new_filename"),
+                        "old_document_title": task.get("matched_filename"),
+                        "new_document_name": task.get("new_filename"),
+                        "old_document_name": task.get("matched_filename"),
+                        "new_document_content": new_content,
+                        "old_document_content": old_content,
+                        "new_subject": evidence_item.get("field") or task.get("candidate_type"),
+                        "old_subject": evidence_item.get("field") or task.get("candidate_type"),
+                        "new_predicate": evidence_item.get("field") or "匹配字段",
+                        "old_predicate": evidence_item.get("field") or "匹配字段",
+                        "new_object": new_quote,
+                        "old_object": old_quote,
+                        "new_quote": new_quote,
+                        "old_quote": old_quote,
+                        "status": task["status"],
+                        "created_at": task.get("created_at"),
+                    })
         if search.strip():
             needle = search.casefold()
             details = [
                 detail for detail in details
                 if needle in json.dumps(detail, ensure_ascii=False).casefold()
             ]
-        response = {"items": [_review_json(detail) for detail in details], "total": len(details)}
-        ctx().cache.set("reviews", response, params)
-        return response
+        return {"items": [_review_json(detail) for detail in details], "total": len(details)}
 
     @app.post("/api/reviews/{task_id}/decision")
     def review_decision(task_id: str, payload: ReviewDecision) -> dict[str, Any]:
         label = payload.label or payload.decision
+        if label in {"keep_new", "keep_existing"}:
+            try:
+                details = ctx().visible_conflict_reviews()
+                detail = next((item for item in details if task_id in {item.get("case_id"), item.get("task_id")}), None)
+                if detail is None:
+                    raise KeyError(f"review case not found: {task_id}")
+                winning_doc_id = detail.get("new_doc_id") if label == "keep_new" else detail.get("old_doc_id")
+                winning_version_id = detail.get("new_version_id") if label == "keep_new" else detail.get("old_version_id")
+                review = ctx().store.decide_review(task_id, label)
+                claim_ids = {review.claim_id}
+                if review.other_claim_id:
+                    claim_ids.add(review.other_claim_id)
+                document_ids = ctx().store.document_ids_for_claims(claim_ids)
+                docflow_store = getattr(app.state.docflow, "store", None)
+                if docflow_store is not None:
+                    for doc_id in document_ids:
+                        keep_version = winning_version_id if doc_id == winning_doc_id else ""
+                        docflow_store.mark_kb_sync_versions_pending_delete(doc_id, keep_version)
+                for doc_id in document_ids:
+                    try:
+                        record = ctx().catalog.get(doc_id)
+                    except DocumentNotFoundError:
+                        continue
+                    if record.lifecycle != "deleted":
+                        refresh_document_labels(ctx().catalog, ctx().store, {doc_id})
+                        record = ctx().catalog.get(doc_id)
+                    if doc_id == winning_doc_id:
+                        metadata = {
+                            **record.metadata,
+                            "maintenance_labels": ["normal"],
+                            "maintenance_status": "normal",
+                            "maintenance_gate": "ready",
+                            "maintenance_manual_label": "manually_handled",
+                            "maintenance_manual_label_version": record.version,
+                            "resolution_status": "human_processed",
+                            "pending_review_count": 0,
+                        }
+                        ctx().catalog.update_metadata(doc_id, metadata)
+                ctx().cache.clear()
+                return {
+                    "task_id": review.task_id,
+                    "case_id": task_id if task_id.startswith("case_") else None,
+                    "status": review.status,
+                    "resolution": review.resolution,
+                    "decision": label,
+                }
+            except (KeyError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         if label not in MANUAL_LABELS and label not in {"dismiss", "confirm", "verify", "reject"}:
             raise HTTPException(status_code=400, detail="请选择有效的文章标签")
         try:

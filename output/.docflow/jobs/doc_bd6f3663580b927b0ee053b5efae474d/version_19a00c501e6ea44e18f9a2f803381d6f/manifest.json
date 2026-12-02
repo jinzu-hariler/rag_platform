@@ -1,0 +1,272 @@
+{
+  "document_id": "doc_bd6f3663580b927b0ee053b5efae474d",
+  "version_id": "version_19a00c501e6ea44e18f9a2f803381d6f",
+  "media_id": "1790042799803479",
+  "placement_record_ids": [
+    "placement_8e3a2e0dc69ec42d22b2f1aebe34581d",
+    "placement_63e61d6d689c554c365b062bd46d930b"
+  ],
+  "filename": "test1.png",
+  "content_sha256": "2a5a34784d4ac294c8fd144444090750ff590c1a1b75416db6374cb659a77637",
+  "created_at": "2026-11-17T12:59:16+00:00",
+  "route": {
+    "targets": [
+      "media"
+    ],
+    "confidence": "high",
+    "reason": [
+      "媒体信号：sponsorship, sponsor, advertising, digital advertising, corporate partnership"
+    ],
+    "llm_used": false
+  },
+  "extraction_status": {
+    "status": "succeeded",
+    "method": "markitdown+vision",
+    "error": null
+  },
+  "extracted_fields": [
+    {
+      "field": "media_name",
+      "value": "SLAS",
+      "evidence": "slas"
+    },
+    {
+      "field": "标题",
+      "value": "CONNECT & ENGAGE with SLAS Year-Round Sponsorships",
+      "evidence": "CONNECT & ENGAGE\nwith SLAS Year-Round Sponsorships"
+    },
+    {
+      "field": "marketing_purpose",
+      "value": "Elevate your brand by partnering with the dynamic and innovative SLAS global community.",
+      "evidence": "Elevate your brand by partnering with the dynamic and innovative SLAS global community."
+    },
+    {
+      "field": "source_year",
+      "value": "2026",
+      "evidence": "2026"
+    },
+    {
+      "field": "sponsorship_categories",
+      "value": "Events; Corporate Partnership; Thought Leadership; Digital Advertising",
+      "evidence": "EVENTS CORPORATE PARTNERSHIP THOUGHT LEADERSHIP DIGITAL ADVERTISING"
+    }
+  ],
+  "web_research": {
+    "status": "succeeded",
+    "llm_used": true,
+    "query": "SLAS official media website sponsorship advertising",
+    "pages": [
+      {
+        "candidate_url": "https://www.slas.org/events/boost-your-brand",
+        "final_url": "https://www.slas.org/events/boost-your-brand/",
+        "status": "fetched",
+        "status_code": 200,
+        "title": "Boost Your Brand",
+        "fetched_at": "2026-11-17T12:58:16+00:00"
+      },
+      {
+        "candidate_url": "https://leadiq.com/c/slas-society-for-laboratory-automation-and-screening/5a1d879c2400002400618eb6",
+        "final_url": "https://leadiq.com/c/slas-society-for-laboratory-automation-and-screening/5a1d879c2400002400618eb6",
+        "status": "fetched",
+        "status_code": 200,
+        "title": "SLAS (Society for Laboratory Automation and Screening) Company Overview, Contact Details & Competitors | LeadIQ",
+        "fetched_at": "2026-11-17T12:58:24+00:00"
+      }
+    ],
+    "fields": [
+      {
+        "field": "placement_name",
+        "value": "Corporate Partner Program - Tier 1",
+        "source_url": "https://www.slas.org/events/boost-your-brand/",
+        "source_title": "Boost Your Brand",
+        "fetched_at": "2026-11-17T12:58:16+00:00",
+        "evidence": "Corporate Partner Program - Tier 1 ($5,500)"
+      },
+      {
+        "field": "rate_card",
+        "value": 5500.0,
+        "source_url": "https://www.slas.org/events/boost-your-brand/",
+        "source_title": "Boost Your Brand",
+        "fetched_at": "2026-11-17T12:58:16+00:00",
+        "evidence": "$5,500"
+      },
+      {
+        "field": "discount_rate",
+        "value": 0.1,
+        "source_url": "https://www.slas.org/events/boost-your-brand/",
+        "source_title": "Boost Your Brand",
+        "fetched_at": "2026-11-17T12:58:16+00:00",
+        "evidence": "10% discount"
+      },
+      {
+        "field": "placement_name",
+        "value": "Corporate Partner Program - Tier 2",
+        "source_url": "https://www.slas.org/events/boost-your-brand/",
+        "source_title": "Boost Your Brand",
+        "fetched_at": "2026-11-17T12:58:16+00:00",
+        "evidence": "Corporate Partner Corporate Partner Program - Tier 2 ($3,250)"
+      },
+      {
+        "field": "rate_card",
+        "value": 3250.0,
+        "source_url": "https://www.slas.org/events/boost-your-brand/",
+        "source_title": "Boost Your Brand",
+        "fetched_at": "2026-11-17T12:58:16+00:00",
+        "evidence": "$3,250"
+      },
+      {
+        "field": "platform_website",
+        "value": "https://www.slas.org/events/boost-your-brand/",
+        "source_url": "https://www.slas.org/events/boost-your-brand/",
+        "source_title": "Boost Your Brand",
+        "fetched_at": "2026-11-17T12:58:16+00:00",
+        "evidence": "Boost Your Brand"
+      }
+    ],
+    "placements": [
+      {
+        "fields": [
+          {
+            "field": "placement_name",
+            "value": "Corporate Partner Program - Tier 1",
+            "source_url": "https://www.slas.org/events/boost-your-brand/",
+            "source_title": "Boost Your Brand",
+            "fetched_at": "2026-11-17T12:58:16+00:00",
+            "evidence": "Corporate Partner Program - Tier 1 ($5,500)"
+          },
+          {
+            "field": "rate_card",
+            "value": 5500.0,
+            "source_url": "https://www.slas.org/events/boost-your-brand/",
+            "source_title": "Boost Your Brand",
+            "fetched_at": "2026-11-17T12:58:16+00:00",
+            "evidence": "$5,500"
+          },
+          {
+            "field": "discount_rate",
+            "value": 0.1,
+            "source_url": "https://www.slas.org/events/boost-your-brand/",
+            "source_title": "Boost Your Brand",
+            "fetched_at": "2026-11-17T12:58:16+00:00",
+            "evidence": "10% discount"
+          }
+        ]
+      },
+      {
+        "fields": [
+          {
+            "field": "placement_name",
+            "value": "Corporate Partner Program - Tier 2",
+            "source_url": "https://www.slas.org/events/boost-your-brand/",
+            "source_title": "Boost Your Brand",
+            "fetched_at": "2026-11-17T12:58:16+00:00",
+            "evidence": "Corporate Partner Corporate Partner Program - Tier 2 ($3,250)"
+          },
+          {
+            "field": "rate_card",
+            "value": 3250.0,
+            "source_url": "https://www.slas.org/events/boost-your-brand/",
+            "source_title": "Boost Your Brand",
+            "fetched_at": "2026-11-17T12:58:16+00:00",
+            "evidence": "$3,250"
+          },
+          {
+            "field": "discount_rate",
+            "value": 0.1,
+            "source_url": "https://www.slas.org/events/boost-your-brand/",
+            "source_title": "Boost Your Brand",
+            "fetched_at": "2026-11-17T12:58:16+00:00",
+            "evidence": "10% discount"
+          }
+        ]
+      }
+    ]
+  },
+  "tos_upload": {
+    "status": "uploaded",
+    "uri": "tos://fs-my-tos/rag-agent/1790042799803479/doc_bd6f3663580b927b0ee053b5efae474d/version_19a00c501e6ea44e18f9a2f803381d6f/test1.png"
+  },
+  "supplement_json": {
+    "media_placement_info": [
+      {
+        "标题": null,
+        "media_id": "1790042799803479",
+        "media_name": "SLAS",
+        "region": null,
+        "platform_website": "https://www.slas.org/events/boost-your-brand/",
+        "placement_name": "Corporate Partner Program - Tier 1",
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": null,
+        "placement_format": null,
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": null,
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": null,
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": 5500.0,
+        "min_spend": null,
+        "Ad Duration": null,
+        "inventory_note": null,
+        "editorial_restriction": null,
+        "mini_quantity": null,
+        "max_quantity": null,
+        "remark": null,
+        "marketing_purpose": null,
+        "ad_size": null,
+        "unit_price(net_price)": null,
+        "discount_rate": 0.1,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      },
+      {
+        "标题": null,
+        "media_id": "1790042799803479",
+        "media_name": "SLAS",
+        "region": null,
+        "platform_website": "https://www.slas.org/events/boost-your-brand/",
+        "placement_name": "Corporate Partner Program - Tier 2",
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": null,
+        "placement_format": null,
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": null,
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": null,
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": 3250.0,
+        "min_spend": null,
+        "Ad Duration": null,
+        "inventory_note": null,
+        "editorial_restriction": null,
+        "mini_quantity": null,
+        "max_quantity": null,
+        "remark": null,
+        "marketing_purpose": null,
+        "ad_size": null,
+        "unit_price(net_price)": null,
+        "discount_rate": 0.1,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      }
+    ]
+  },
+  "archive_path": "/home/kali/app/rag_agent/output/1790042799803479.tar.gz"
+}

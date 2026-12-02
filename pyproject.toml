@@ -21,6 +21,7 @@ dependencies = [
 
 [project.scripts]
 rag-agent = "rag_agent.cli:main"
+rag-knowledge-extract-test = "rag_agent.knowledge_extraction_cli:main"
 screen-service = "web.screen:main"
 docflow = "web.docflow:main"
 
