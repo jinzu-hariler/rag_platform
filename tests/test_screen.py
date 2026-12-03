@@ -13,7 +13,7 @@ import web.screen as screen_module
 from web.screen import ScreenContext, _ScanAgent, _document_json, create_app
 
 
-def test_document_maintenance_status_prefers_latest_small_bucket_version(tmp_path: Path) -> None:
+def test_document_maintenance_status_preserves_duplicate_label(tmp_path: Path) -> None:
     app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
     client = TestClient(app)
     created = client.post("/api/documents", json={
@@ -29,15 +29,10 @@ def test_document_maintenance_status_prefers_latest_small_bucket_version(tmp_pat
     })
     record = app.state.context.catalog.get(record.doc_id)
 
-    not_published = _document_json(record)
-    published = _document_json(record, current_version_in_small_bucket=True)
-
-    assert not_published["metadata"]["maintenance_status"] == "duplicate"
-    assert not_published["metadata"]["maintenance_status_display"] == "重复"
-    assert not_published["metadata"]["maintenance_labels"] == []
-    assert published["metadata"]["maintenance_status"] == "normal"
-    assert published["metadata"]["maintenance_status_display"] == "正常"
-    assert published["metadata"]["maintenance_labels"] == ["正常"]
+    result = _document_json(record)
+    assert result["metadata"]["maintenance_status"] == "duplicate"
+    assert result["metadata"]["maintenance_status_display"] == "重复"
+    assert result["metadata"]["maintenance_labels"] == ["重复"]
 
 
 def test_document_listing_returns_maintenance_status_for_each_version(tmp_path: Path) -> None:
@@ -117,7 +112,8 @@ def test_create_document_without_extension_defaults_to_markdown(tmp_path: Path) 
 
     assert response.status_code == 201
     assert response.json()["relative_path"] == "演示文章.md"
-    assert (tmp_path / "original" / "演示文章.md").is_file()
+    assert not (tmp_path / "original").exists()
+    assert app.state.context.catalog.read(response.json()["doc_id"]) == "这是一个没有手写扩展名的测试文档。"
 
 
 def test_docflow_knowledge_upload_writes_canonical_markdown_and_waits_for_manual_scan(tmp_path: Path, monkeypatch) -> None:
@@ -160,7 +156,9 @@ def test_docflow_knowledge_upload_writes_canonical_markdown_and_waits_for_manual
     assert response.status_code == 201
     payload = response.json()
     assert payload["route"]["targets"] == ["knowledge_base"]
-    assert (tmp_path / "original_knowledge" / "行业新闻_新文章_26-11-19.md").is_file()
+    assert not (tmp_path / "original_knowledge").exists()
+    doc = context.catalog.get(payload["document_id"])
+    assert context.catalog.assets.read(doc.metadata["knowledge_source_sha256"]) == "# 新文章\n\n## 核心摘要\n新文章摘要。".encode("utf-8")
     assert queued == []
     assert payload["scan"]["mode"] == "awaiting_manual_scan"
     assert client.get("/api/reviews").json()["total"] == 0
@@ -1064,7 +1062,7 @@ def test_article_review_uses_dedicated_text_client(tmp_path: Path, monkeypatch) 
     assert selected == [(generic, "deepseek-flash")]
 
 
-def test_manual_scan_detects_modified_source_even_after_previous_scan(tmp_path: Path, monkeypatch) -> None:
+def test_manual_scan_detects_modified_version_even_after_previous_scan(tmp_path: Path, monkeypatch) -> None:
     app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
     catalog = app.state.context.catalog
     record = catalog.create("文章.md", "# 文章\n\n## 核心摘要\n旧内容。")
@@ -1072,7 +1070,7 @@ def test_manual_scan_detects_modified_source_even_after_previous_scan(tmp_path: 
         **record.metadata, "maintenance_status": "normal", "maintenance_version": 1,
         "maintenance_gate": "ready", "maintenance_needs_scan": False,
     })
-    (catalog.root / record.relative_path).write_text("# 文章\n\n## 核心摘要\n新内容。")
+    catalog.update(record.doc_id, "# 文章\n\n## 核心摘要\n新内容。")
     completed = Event()
     seen = {}
 
@@ -1092,7 +1090,7 @@ def test_manual_scan_detects_modified_source_even_after_previous_scan(tmp_path: 
     assert catalog.get(record.doc_id).version == 2
     assert seen["fast_markdown"] is True
     assert seen["document_ids"] == {record.doc_id}
-    assert [item.version for item in seen["reconciliation"].modified] == [2]
+    assert [item.version for item in seen["reconciliation"].unchanged] == [2]
 
 
 def test_single_document_scan_persists_extraction_failure(tmp_path: Path, monkeypatch) -> None:

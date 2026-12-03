@@ -1,6 +1,6 @@
 # RAG Agent 本地知识维护器
 
-这个项目维护 `original_knowledge` 的本地文档、文档版本和事实声明台账。默认使用 SQLite；配置 `RAG_DATABASE_URL` 后使用 PostgreSQL。声明抽取通过项目 `.env` 中配置的 OpenAI 兼容模型 API 完成。维护流程不会调用火山方舟 API。
+这个项目提供文档录入、版本管理、事实声明维护和发布。Screen 和 DocFlow 使用同一个数据库，保存原件字节、正文、结果包、处理进度、审核和发布记录。火山 TOS 可保存用于交付和知识库发布的副本。启用同步后，通过健康门禁的版本会注册到火山知识库，由云端解析、建立索引并提供检索。
 
 ## 已实现
 
@@ -34,13 +34,13 @@ RAG_DATABASE_URL=postgresql://postgres:<password>@192.168.100.10:5432/postgres
 ```
 
 命令支持 `--env-file` 指定配置文件；进程中已经设置的环境变量优先于文件值。
-配置了 `RAG_DATABASE_URL` 后，扫描、声明、审核和查询命令都会连接 PostgreSQL；未配置时使用 SQLite。
+`RAG_DATABASE_URL` 可填写 SQLite 绝对路径或专用于本平台的 PostgreSQL URL。未配置时默认使用 `%LOCALAPPDATA%\DocFlow\platform.sqlite3`（Windows）或 `~/.local/share/DocFlow/platform.sqlite3`（Linux）。Windows 的 `script/start-local.ps1` 启动本机 SQLite 实例。
 
 ## 操作示例
 
-下面的 `--root` 和 `--db` 可以按实际目录调整。配置了 `RAG_DATABASE_URL` 时使用 PostgreSQL；否则数据库放在源目录的 `.rag-agent-catalog.sqlite3`。
+`--root` 只指定显式导入的来源目录。使用 `--db` 可覆盖数据库位置，扫描和日常编辑直接使用数据库。
 
-迁移一份现存 SQLite 台账到空 PostgreSQL 数据库：
+迁移一份旧版 SQLite 知识维护台账到空 PostgreSQL 数据库。此命令覆盖旧文档、版本和声明等表，完整平台数据库和二进制资产需单独迁移。
 
 ```bash
 rag-agent --root /home/kali/app/original_knowledge migrate-sqlite --source /path/to/catalog.sqlite3
@@ -48,9 +48,10 @@ rag-agent --root /home/kali/app/original_knowledge migrate-sqlite --source /path
 
 迁移命令保留 SQLite 源文件。若目标表已有任意记录，命令会中止，不会覆盖或合并数据。
 
-先检查文档，再测试模型服务连通性：
+需要导入目录时先执行 `import-directory`，后续扫描检查已入库的文档。模型连接可用 `llm-test` 核对。
 
 ```bash
+rag-agent --root /home/kali/app/original_knowledge import-directory
 rag-agent --root /home/kali/app/original_knowledge scan
 rag-agent --root /home/kali/app/original_knowledge llm-test
 ```
@@ -154,7 +155,7 @@ Screen 页面新增“文枢分流”入口，可上传任意支持的文件并�
 
 自动路由默认把 Markdown 交给知识库；同时出现媒体信号时会双路由。其他常见文件在没有知识库信号时默认进入媒体服务。上传页面会显示传输和处理阶段，“录入记录”页可展开查看字段证据、JSON、服务目标和归档。
 
-DocFlow 使用独立 PostgreSQL 数据库 `docflow`，表结构由媒体点位字段说明表生成，不读取或迁移旧 `postgres` 库中的业务表。配置 `RAG_DATABASE_URL` 后，DocFlow 使用该连接创建并连接 `docflow`；旧数据库原有的 8 张维护表保持独立。默认交付目录为项目根目录的 `output/`，可通过 `DOCFLOW_OUTPUT_DIR` 调整。TOS 配置完整时，原件按媒体、文档和版本 ID 上传；媒体文件同时生成包含原件、`说明.md` 和 `补充.json` 的 tar 包。
+DocFlow 将每次录入和版本对应的原件、处理稿及包含 `说明.md`、`补充.json` 的 tar.gz 包写入数据库。从录入记录下载时按文档和版本读取。解析及打包使用系统临时目录，任务退出时清理。页面的「文档发布记录」用于追踪各版本的 TOS 上传和火山知识库登记结果。
 
 PDF 文本解析使用 `markitdown[pdf]`；扫描页通过 Poppler 转图，再由 Tesseract OCR 识别。系统需安装 `tesseract-ocr`、`tesseract-ocr-eng`、`tesseract-ocr-chi-sim` 和 `poppler-utils`。OCR 命令及语言可通过 `TESSERACT_CMD`、`DOCFLOW_TESSERACT_LANGS` 配置。
 
@@ -162,15 +163,15 @@ PDF 文本解析使用 `markitdown[pdf]`；扫描页通过 Poppler 转图，再�
 screen-service --port 9663
 ```
 
-也可以直接处理默认样本 `media/test1.png`：
+也可以在命令行指定现有文件：
 
 ```bash
-docflow
+docflow /path/to/media-kit.pdf
 ```
 
 ## Screen 演示与开发服务
 
-9663 固定运行带版本标签的 Docker 镜像，不挂载项目源码；8663 从当前 `rag_agent` 工作目录挂载 `src/` 并启用热重载。开发端使用测试用 Screen SQLite、PostgreSQL `docflow_dev` 数据库、独立输出目录和 `docflow-dev` TOS 前缀。两者共用当前 Git 仓库和配置的 PostgreSQL/TOS 服务，开发数据与演示数据通过数据库名、TOS 前缀和目录隔离。两个容器的 HTTP/HTTPS 出站流量默认走宿主机 `127.0.0.1:10808`，本机回环和 PostgreSQL 主机直接连接；可用 `SCREEN_PROXY` 和 `SCREEN_NO_PROXY` 覆盖。
+Docker 演示端 9663 运行带版本标签的镜像。开发端 8663 挂载 `src/` 并启用热重载，使用独立的 SQLite 和 `docflow-dev` TOS 前缀。演示端 SQLite 文件可通过 `SCREEN_CATALOG_DB` 指向 `/var/lib/docflow/` 下的挂载目录，使用 PostgreSQL 时配置 `RAG_DATABASE_URL`。两个容器的出站代理可用 `SCREEN_PROXY` 和 `SCREEN_NO_PROXY` 配置。
 
 启动开发服务：
 

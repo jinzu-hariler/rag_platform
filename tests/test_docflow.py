@@ -267,10 +267,9 @@ def test_sample_extracts_visible_content_and_builds_media_package(tmp_path: Path
     assert result["supplement_json"]["publication_date"]["source"] == "unavailable"
     assert len(PLACEMENT_FIELDS) == 37
 
-    archive_path = Path(result["archive_path"])
-    assert archive_path == tmp_path / "output" / ".docflow" / "archives" / result["document_id"] / f"{result['version_id']}.tar.gz"
-    assert (tmp_path / "output" / "1790042799803479.tar.gz").is_file()
-    with tarfile.open(archive_path, "r:gz") as archive:
+    assert result["archive_path"].startswith("db://assets/")
+    assert not (tmp_path / "output").exists()
+    with tarfile.open(fileobj=io.BytesIO(processor.assets.read(result["archive_path"])), mode="r:gz") as archive:
         assert set(archive.getnames()) == {
             "1790042799803479/test1.png",
             "1790042799803479/处理后原件.md",
@@ -282,7 +281,7 @@ def test_sample_extracts_visible_content_and_builds_media_package(tmp_path: Path
         processed_markdown = archive.extractfile("1790042799803479/处理后原件.md").read().decode("utf-8")
     assert payload["media_placement_info"] == []
     assert payload["publication_date"]["source"] == "unavailable"
-    assert processed_markdown == SAMPLE_TEXT + "\n"
+    assert processed_markdown.replace("\r\n", "\n") == SAMPLE_TEXT + "\n"
     assert "Excel" not in explanation
 
 
@@ -612,8 +611,7 @@ def test_grouped_web_evidence_fills_one_complete_placement_row(tmp_path: Path) -
         "platform_website": PAGE_URL,
     }
 
-    archive_path = Path(result["archive_path"])
-    with tarfile.open(archive_path, "r:gz") as archive:
+    with tarfile.open(fileobj=io.BytesIO(processor.assets.read(result["archive_path"])), mode="r:gz") as archive:
         names = set(archive.getnames())
         payload = json.load(archive.extractfile("1790042799803479/补充.json"))
         original = archive.extractfile("1790042799803479/test1.png").read()
@@ -625,7 +623,7 @@ def test_grouped_web_evidence_fills_one_complete_placement_row(tmp_path: Path) -
         "1790042799803479/说明.md",
         "1790042799803479/补充.json",
     }
-    assert processed_markdown == SAMPLE_TEXT + "\n"
+    assert processed_markdown.replace("\r\n", "\n") == SAMPLE_TEXT + "\n"
     full_row = payload["media_placement_info"][0]
     assert set(full_row) == set(PLACEMENT_FIELDS)
     assert full_row["placement_name"] == "Digital Newsletter Sponsorship"
@@ -956,7 +954,7 @@ def test_editing_processed_markdown_creates_version_without_reextracting(tmp_pat
     assert snapshot["extraction_fields"] == original["extraction_fields"]
     assert snapshot["supplement_json"] == original["supplement_json"]
     assert processor.store.media_claims_for_version(first["document_id"], edited["version_id"])
-    with tarfile.open(edited["archive_path"], "r:gz") as archive:
+    with tarfile.open(fileobj=io.BytesIO(processor.assets.read(edited["archive_path"])), mode="r:gz") as archive:
         names = {Path(name).name for name in archive.getnames()}
         original_member = next(name for name in archive.getnames() if name.endswith("editable.pdf"))
         processed_member = next(name for name in archive.getnames() if name.endswith("处理后原件.md"))
@@ -1166,7 +1164,7 @@ def test_explicit_unknown_media_id_creates_new_media_and_accepts_download(tmp_pa
 
     assert result["media_id"] == "new.media:42"
     assert result["media_created"] is True
-    assert processor.archive_path("new.media:42").is_file()
+    assert processor.store.archive_for_version(result["document_id"], result["version_id"])
     assert processor.store.find_media(media_id="new.media:42") == {
         "media_id": "new.media:42",
         "media_name": "SLAS",
@@ -1721,29 +1719,19 @@ def test_tavily_search_uses_configured_api_key(monkeypatch, tmp_path: Path) -> N
     assert captured["client_options"]["trust_env"] is False
 
 
-def test_docflow_database_name_uses_admin_postgres_without_sharing_release_db(monkeypatch) -> None:
+def test_docflow_uses_configured_rag_database(monkeypatch) -> None:
     admin_url = "postgresql://user:password@db.example:5432/postgres?sslmode=require"
     monkeypatch.setenv("RAG_DATABASE_URL", admin_url)
-    monkeypatch.setenv("DOCFLOW_DATABASE_NAME", "docflow_dev")
     monkeypatch.delenv("DOCFLOW_DATABASE_URL", raising=False)
 
-    assert _default_database_url() == (
-        "postgresql://user:password@db.example:5432/docflow_dev?sslmode=require",
-        admin_url,
-    )
+    assert _default_database_url() == admin_url
 
 
-def test_docflow_database_name_rejects_invalid_identifier(monkeypatch) -> None:
+def test_standalone_docflow_can_override_its_database(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("RAG_DATABASE_URL", "postgresql://user:password@db.example:5432/postgres")
-    monkeypatch.setenv("DOCFLOW_DATABASE_NAME", "docflow/dev")
-    monkeypatch.delenv("DOCFLOW_DATABASE_URL", raising=False)
-
-    try:
-        _default_database_url()
-    except DocFlowStoreError as exc:
-        assert "DOCFLOW_DATABASE_NAME" in str(exc)
-    else:
-        raise AssertionError("invalid database names must be rejected")
+    path = str(tmp_path / "platform.sqlite3")
+    monkeypatch.setenv("DOCFLOW_DATABASE_URL", path)
+    assert _default_database_url() == path
 
 
 def test_postgres_contract_is_persisted_in_isolated_store(tmp_path: Path) -> None:
@@ -1818,8 +1806,7 @@ def test_docflow_versions_rollback_as_new_immutable_snapshot(tmp_path: Path) -> 
     assert snapshot["content_sha256"] == first["content_sha256"]
     assert snapshot["extraction_fields"] == first["extracted_fields"]
     assert snapshot["supplement_json"] == processor.store.get_version(first["document_id"], first["version_id"])["supplement_json"]
-    assert Path(restored["archive_path"]).is_file()
-    with tarfile.open(restored["archive_path"], "r:gz") as archive:
+    with tarfile.open(fileobj=io.BytesIO(processor.assets.read(restored["archive_path"])), mode="r:gz") as archive:
         names = archive.getnames()
         restored_file = next(name for name in names if name.endswith("slas-v1.png"))
         assert archive.extractfile(restored_file).read() == b"version one"

@@ -80,18 +80,27 @@ router = APIRouter(prefix="/api/tos", tags=["TOS"], dependencies=[Depends(same_o
 
 
 @router.get("/objects")
-def list_objects(prefix: str = "", continuation_token: str | None = None, limit: int = Query(100, ge=1, le=1000)) -> dict:
+def list_objects(prefix: str = "", continuation_token: str | None = None,
+                 limit: int = Query(100, ge=1, le=1000), directory: bool = False) -> dict:
+    if directory and prefix and not prefix.endswith("/"):
+        raise HTTPException(400, "目录路径必须以 / 结尾")
     info = connection_info()
     try:
         with storage() as (client, bucket):
-            result = client.list_objects_type2(bucket, prefix=prefix, continuation_token=continuation_token, max_keys=limit, list_only_once=True)
+            result = client.list_objects_type2(
+                bucket, prefix=prefix, delimiter="/" if directory else None,
+                continuation_token=continuation_token, max_keys=limit, list_only_once=True,
+            )
             return {
-                **info, "connected": True, "items": [file_info(item) for item in result.contents],
+                **info, "connected": True, "prefix": prefix,
+                "items": [file_info(item) for item in result.contents if not directory or item.key != prefix],
+                "folders": [{"key": item.prefix, "name": item.prefix[len(prefix):].rstrip("/")}
+                            for item in result.common_prefixes],
                 "next_token": result.next_continuation_token if result.is_truncated else None,
                 "request_id": result.request_id, "error": None,
             }
     except HTTPException as exc:
-        return {**info, "connected": False, "items": [], "next_token": None, "error": exc.detail}
+        return {**info, "connected": False, "items": [], "folders": [], "next_token": None, "error": exc.detail}
 
 
 @router.get("/object")

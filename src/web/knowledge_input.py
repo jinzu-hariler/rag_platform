@@ -1,4 +1,4 @@
-"""Normalize knowledge uploads while retaining the original DOCX source."""
+"""Normalize knowledge uploads and retain their original bytes in the database."""
 
 from __future__ import annotations
 
@@ -33,22 +33,10 @@ def knowledge_text(filename: str, content: bytes) -> str:
     return text
 
 
-def source_path(root: Path, filename: str, digest: str) -> Path:
-    if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-        raise ValueError("知识库源文件哈希无效")
+def retain_source(assets, filename: str, content: bytes) -> dict[str, str]:
+    digest = hashlib.sha256(content).hexdigest()
     name = Path(filename.replace("\\", "/")).name
     if not name or name in {".", ".."}:
         raise ValueError("知识库源文件名无效")
-    return root / ".knowledge-sources" / digest / name
-
-
-def retain_source(root: Path, filename: str, content: bytes) -> dict[str, str]:
-    digest = hashlib.sha256(content).hexdigest()
-    path = source_path(root, filename, digest)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
-        with path.open("xb") as source:
-            source.write(content)
-    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-        raise ValueError("知识库原件缓存校验失败")
-    return {"knowledge_source_filename": path.name, "knowledge_source_sha256": digest}
+    assets.put(content)
+    return {"knowledge_source_filename": name, "knowledge_source_sha256": digest}

@@ -1,0 +1,194 @@
+"""Unified file records and durable version downloads over the existing ledgers."""
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import Response
+from rag_agent.catalog import DocumentNotFoundError
+
+from web.tos_storage import download_object, same_origin
+
+router = APIRouter(prefix="/api/files", tags=["文件管理"], dependencies=[Depends(same_origin)])
+
+
+def instant(value: str | None) -> float:
+    if not value:
+        return 0.0
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=timezone.utc).timestamp() if parsed.tzinfo is None else parsed.timestamp()
+    except ValueError:
+        raise HTTPException(400, "日期必须为 ISO 8601 格式") from None
+
+
+def media_records(store):
+    offset = 0
+    while True:
+        items, total = store.list_jobs(limit=200, offset=offset, route_target="media")
+        yield from items
+        offset += len(items)
+        if offset >= total or not items:
+            break
+
+
+def published_knowledge(store):
+    published = {}
+    for item in store.list_kb_sync_objects(limit=5000):
+        if item["status"] == "succeeded":
+            previous = published.get(item["document_id"])
+            if not previous or (item.get("last_synced_at") or "") > (previous.get("last_synced_at") or ""):
+                published[item["document_id"]] = item
+    return published
+
+
+@router.get("")
+def records(request: Request, search: str = "", kind: str = "", health: str = "",
+            created_from: str = "", created_to: str = "",
+            page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100)):
+    context = request.app.state.context
+    store = request.app.state.docflow.store
+    if kind not in {"", "media", "knowledge_base"}:
+        raise HTTPException(400, "未知文件类型")
+    start = instant(created_from) if created_from else None
+    end = instant(created_to) + (86400 if len(created_to) == 10 else 0) if created_to else None
+    if start is not None and end is not None and start >= end:
+        raise HTTPException(400, "起始日期必须早于截止日期")
+    published = published_knowledge(store)
+    groups = {}
+    if kind in ("", "media"):
+        for item in media_records(store):
+            identity = f"media:{item['document_id']}"
+            item["record_source"] = "media"
+            group = groups.setdefault(identity, {
+                "id": identity, "document_id": item["document_id"], "kind": "media", "versions": [],
+            })
+            group["versions"].append(item)
+        for group in groups.values():
+            versions = sorted(group["versions"], key=lambda x: (x.get("version_number") or 0, instant(x.get("created_at")), x["version_id"]), reverse=True)
+            current = versions[0]
+            for version in versions:
+                version["is_current"] = version is current
+            health_state = current.get("record_state", "active")
+            if current.get("extraction_status") in {"failed", "llm_failed", "empty", "llm_unavailable"}:
+                health_state = "extraction_failed"
+            group.update(title=current["filename"], versions=versions, current=current,
+                         created_at=versions[0].get("created_at"), health=health_state,
+                         published_version_id=store.media_publication(group["document_id"]))
+    if kind in ("", "knowledge_base"):
+        for record in context.catalog.list(lifecycle="active"):
+            versions = []
+            document = asdict(record)
+            for version in context.catalog.list_versions(record.doc_id):
+                metadata = record.metadata if version["version"] == record.version else version.get("metadata", {})
+                versions.append({
+                    **version, "document_id": record.doc_id, "version_number": version["version"],
+                    "filename": record.name, "record_source": "knowledge_base", "knowledge_document": document,
+                    "is_current": version["version"] == record.version,
+                    "extraction_status": metadata.get("maintenance_status", "unscanned"),
+                    "record_state": metadata.get("maintenance_status", "unscanned"),
+                    "archive_url": f"/api/files/knowledge_base/{record.doc_id}/{version['version_id']}/download",
+                })
+            versions.sort(key=lambda x: x["version_number"], reverse=True)
+            if not versions:
+                continue
+            groups[f"knowledge_base:{record.doc_id}"] = {
+                "id": f"knowledge_base:{record.doc_id}", "document_id": record.doc_id,
+                "title": record.name, "kind": "knowledge_base", "versions": versions, "current": versions[0],
+                "created_at": versions[0].get("created_at"),
+                "health": record.metadata.get("maintenance_status", "unscanned"),
+                "published_version_id": published.get(record.doc_id, {}).get("version_id"),
+            }
+    items = [g for g in groups.values() if search.casefold() in (g["title"] + g["document_id"]).casefold()
+             and (not health or g["health"] == health or health == "normal" and g["health"] in {"active", "processed"})
+             and (start is None or instant(g.get("created_at")) >= start)
+             and (end is None or instant(g.get("created_at")) < end)]
+    items.sort(key=lambda x: (instant(x.get("created_at")), x["id"]), reverse=True)
+    return {"items": items[(page - 1) * page_size:page * page_size], "total": len(items), "page": page,
+            "page_size": page_size, "database": context.catalog.database.dialect}
+
+
+def archive_response(processor, snapshot):
+    if not snapshot or snapshot.get("record_state") == "purged":
+        raise HTTPException(404, "该版本的归档已清理或不存在")
+    from urllib.parse import quote
+    reference = snapshot.get("archive_path")
+    if reference and reference.startswith("db://assets/"):
+        try:
+            content = processor.assets.read(reference)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(409, "数据库中的版本包缺失或校验失败") from exc
+        filename = f"{Path(snapshot['filename']).stem}-v{snapshot.get('version_number', 1)}.tar.gz"
+        return Response(content, media_type="application/gzip",
+                        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"})
+    uri = urlsplit(snapshot.get("media_package_uri") or "")
+    if uri.scheme == "tos":
+        import os
+        if uri.netloc != os.environ.get("TOS_BUCKET", "").strip():
+            raise HTTPException(409, "归档所属桶与当前配置不一致")
+        try:
+            return download_object(unquote(uri.path.lstrip("/")))
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+    raise HTTPException(404, "该版本没有数据库归档或可用的 TOS 副本")
+
+
+@router.get("/{kind}/{document_id}/{version_id}/download")
+def version_download(request: Request, kind: str, document_id: str, version_id: str):
+    context = request.app.state.context
+    if kind == "knowledge_base":
+        try:
+            record = context.catalog.get(document_id)
+        except DocumentNotFoundError:
+            raise HTTPException(404, "找不到该文件") from None
+        if not any(v["version_id"] == version_id for v in context.catalog.list_versions(document_id)):
+            raise HTTPException(404, "找不到该文件版本")
+        from urllib.parse import quote
+        return Response(context.catalog.read_version(version_id), media_type="text/markdown; charset=utf-8",
+                        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(record.name)}"})
+    if kind != "media":
+        raise HTTPException(400, "未知文件类型")
+    processor = request.app.state.docflow
+    return archive_response(processor, processor.store.get_version(document_id, version_id))
+
+
+@router.get("/{kind}/{document_id}/{version_id}/content")
+def version_content(request: Request, kind: str, document_id: str, version_id: str):
+    context = request.app.state.context
+    if kind == "knowledge_base":
+        if not any(v["version_id"] == version_id for v in context.catalog.list_versions(document_id)):
+            raise HTTPException(404, "找不到该版本")
+        return {"content": context.catalog.read_version(version_id)}
+    if kind == "media":
+        return request.app.state.docflow.get_processed_markdown(document_id, version_id)
+    raise HTTPException(400, "未知文件类型")
+
+
+@router.get("/{kind}/{document_id}/{version_id}/compare")
+def compare_versions(request: Request, kind: str, document_id: str, version_id: str, other_version_id: str):
+    import difflib
+    left = version_content(request, kind, document_id, version_id)["content"]
+    right = version_content(request, kind, document_id, other_version_id)["content"]
+    return {"diff": "\n".join(difflib.unified_diff(left.splitlines(), right.splitlines(),
+                                                  fromfile=version_id, tofile=other_version_id, n=3))}
+
+
+@router.post("/media/{document_id}/{version_id}/approve")
+def approve_media_version(request: Request, document_id: str, version_id: str):
+    store = request.app.state.docflow.store
+    snapshot = store.get_version(document_id, version_id)
+    if not snapshot or not snapshot.get("is_current") or snapshot.get("record_state") != "pending_review":
+        raise HTTPException(409, "版本或审核状态已变化，请刷新后重试")
+    if any(item["status"] == "pending" for item in store.list_candidates(document_id=document_id, version_id=version_id)):
+        raise HTTPException(409, "此版本有未解决的相似或冲突候选，请先在人工审批中处理")
+    if snapshot.get("extraction_status") != "succeeded" or snapshot.get("media_package_status") != "uploaded":
+        raise HTTPException(409, "解析或 TOS 媒体包未就绪，不能发布")
+    store.set_record_state(document_id, version_id, "processed", reason="人工核对版本差异后确认发布")
+    store.publish_media(document_id, version_id)
+    if store.media_publication(document_id) != version_id:
+        raise HTTPException(409, "发布期间当前版本已变化，请刷新后重新审核")
+    return {"status": "published", "version_id": version_id}

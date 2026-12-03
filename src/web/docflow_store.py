@@ -166,41 +166,11 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def _default_database_url() -> tuple[str, str] | None:
-    target = os.environ.get("DOCFLOW_DATABASE_URL", "").strip()
-    admin = os.environ.get("RAG_DATABASE_URL", "").strip()
-    if target:
-        if not target.startswith(("postgresql://", "postgres://")):
-            return target, admin
-        return target, admin or target
-    if not admin.startswith(("postgresql://", "postgres://")):
-        return None
-    database_name = os.environ.get("DOCFLOW_DATABASE_NAME", "docflow").strip()
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", database_name):
-        raise DocFlowStoreError("DOCFLOW_DATABASE_NAME 只能包含字母、数字、下划线和连字符")
-    parsed = urlsplit(admin)
-    target = urlunsplit((parsed.scheme, parsed.netloc, f"/{database_name}", parsed.query, parsed.fragment))
-    return target, admin
+def _default_database_url() -> str:
+    from rag_agent.runtime import default_database
+    return (os.environ.get("DOCFLOW_DATABASE_URL") or os.environ.get("RAG_DATABASE_URL")
+            or str(default_database()))
 
-
-def _ensure_database(target_url: str, admin_url: str) -> None:
-    if not target_url.startswith(("postgresql://", "postgres://")):
-        return
-    from psycopg import connect, sql
-
-    target_name = urlsplit(target_url).path.lstrip("/").split("/", 1)[0]
-    admin_name = urlsplit(admin_url).path.lstrip("/").split("/", 1)[0]
-    if not target_name or target_name == admin_name:
-        raise DocFlowStoreError("DOCFLOW_DATABASE_URL 必须指向独立的 docflow 数据库")
-    try:
-        with connect(admin_url, connect_timeout=8, autocommit=True) as connection:
-            exists = connection.execute(
-                "SELECT 1 FROM pg_database WHERE datname = %s", (target_name,)
-            ).fetchone()
-            if not exists:
-                connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(target_name)))
-    except Exception as exc:
-        raise DocFlowStoreError(f"无法创建 DocFlow PostgreSQL 数据库：{type(exc).__name__}") from exc
 
 
 def _schema_sql() -> str:
@@ -423,6 +393,11 @@ def _schema_sql() -> str:
             started_at TEXT NOT NULL,
             finished_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS docflow_media_publications (
+            document_id TEXT PRIMARY KEY,
+            version_id TEXT NOT NULL,
+            published_at TEXT NOT NULL
+        );
     """
 
 
@@ -439,6 +414,9 @@ class DocFlowStore:
         else:
             self.sqlite_path = None
             self._initialize_postgres()
+        from rag_agent.assets import AssetStore
+        from rag_agent.database import Database
+        self.assets = AssetStore(Database(database_url))
 
     @property
     def database_name(self) -> str:
@@ -447,13 +425,8 @@ class DocFlowStore:
         return urlsplit(self.database_url).path.lstrip("/").split("/", 1)[0] or "docflow"
 
     @classmethod
-    def from_environment(cls) -> "DocFlowStore | None":
-        configured = _default_database_url()
-        if not configured:
-            return None
-        target_url, admin_url = configured
-        _ensure_database(target_url, admin_url)
-        return cls(target_url)
+    def from_environment(cls) -> "DocFlowStore":
+        return cls(_default_database_url())
 
     def _initialize_postgres(self) -> None:
         from psycopg import connect
@@ -640,11 +613,13 @@ class DocFlowStore:
                       ON v.document_id=d.document_id AND v.version_id=d.version_id
                     LEFT JOIN docflow_record_states s
                       ON s.document_id=d.document_id AND s.version_id=d.version_id
+                    LEFT JOIN docflow_document_heads h ON h.document_id=d.document_id
+                    LEFT JOIN docflow_record_states head_state
+                      ON head_state.document_id=h.document_id AND head_state.version_id=h.current_version_id
                     WHERE d.content_sha256={placeholder}
                       AND d.extraction_status='succeeded'
-                      AND (COALESCE(s.status, 'active')<>'deleted'
-                           OR COALESCE(s.reason, '')<>'用户从录入记录中删除')
-                      AND COALESCE(s.status, 'active')<>'purged'
+                      AND COALESCE(s.status, 'active') NOT IN ('deleted', 'purged')
+                      AND COALESCE(head_state.status, 'active') NOT IN ('deleted', 'purged')
                     ORDER BY d.created_at DESC
                     LIMIT 1""",
                 (content_sha256,),
@@ -943,6 +918,7 @@ class DocFlowStore:
         created_at: str,
         make_current: bool,
         expected_current_version_id: str | None,
+        awaiting_checks: bool = False,
     ) -> dict[str, Any]:
         placeholder = "?" if self.dialect == "sqlite" else "%s"
         with self._connect() as connection:
@@ -989,6 +965,12 @@ class DocFlowStore:
                 (document_id, version_id, created_at),
             )
             is_current = False
+            if awaiting_checks:
+                connection.execute(
+                    f"UPDATE docflow_record_states SET status='pending_review', updated_at={placeholder} "
+                    f"WHERE document_id={placeholder} AND version_id={placeholder}",
+                    (created_at, document_id, version_id),
+                )
             if make_current and expected_current_version_id is None:
                 inserted = connection.execute(
                     f"""INSERT INTO docflow_document_heads(document_id, current_version_id, updated_at)
@@ -1044,7 +1026,7 @@ class DocFlowStore:
                     JOIN docflow_documents d
                       ON d.document_id=v.document_id AND d.version_id=v.version_id
                     JOIN docflow_record_states s
-                      ON s.document_id=d.document_id AND s.version_id=d.version_id AND s.status='active'
+                      ON s.document_id=d.document_id AND s.version_id=d.version_id AND s.status IN ('active','processed')
                     ORDER BY h.updated_at DESC
                     LIMIT {placeholder}""",
                 (limit,),
@@ -1082,7 +1064,7 @@ class DocFlowStore:
             item["is_current"] = item.pop("current_version_id") == item["version_id"]
             item["archive_url"] = (
                 f"/api/docflow/jobs/{item['job_id']}/archive"
-                if item.get("archive_path") and item.get("record_state") != "purged" else None
+                if (item.get("archive_path") or item.get("media_package_uri")) and item.get("record_state") != "purged" else None
             )
         return items
 
@@ -1265,7 +1247,7 @@ class DocFlowStore:
             connection.execute(
                 f"""INSERT INTO docflow_record_states(
                     document_id, version_id, status, updated_at
-                ) VALUES ({placeholder}, {placeholder}, 'active', {placeholder})
+                ) VALUES ({placeholder}, {placeholder}, 'pending_review', {placeholder})
                 ON CONFLICT(document_id, version_id) DO NOTHING""",
                 (document_id, version_id, created_at),
             )
@@ -1279,29 +1261,13 @@ class DocFlowStore:
                 raise DocFlowStoreError("文档当前版本已变化，请刷新版本历史后重试回滚")
         return {"version_number": version_number, "version_id": version_id, "is_current": True, "placement_record_ids": placement_ids}
 
-    def archive_for_job(self, job_id: str) -> Path | None:
-        placeholder = "?" if self.dialect == "sqlite" else "%s"
-        with self._connect() as connection:
-            row = connection.execute(
-                f"SELECT archive_path FROM docflow_jobs WHERE job_id={placeholder}",
-                (job_id,),
-            ).fetchone()
-        if not row:
+    def archive_for_version(self, document_id: str, version_id: str) -> bytes | None:
+        snapshot = self.get_version(document_id, version_id)
+        reference = snapshot.get("archive_path") if snapshot else None
+        if not reference or not reference.startswith("db://assets/"):
             return None
-        raw = row[0] if self.dialect == "sqlite" else row["archive_path"]
-        return Path(raw) if raw else None
+        return self.assets.read(reference)
 
-    def archive_for_version(self, document_id: str, version_id: str) -> Path | None:
-        placeholder = "?" if self.dialect == "sqlite" else "%s"
-        with self._connect() as connection:
-            row = connection.execute(
-                f"""SELECT archive_path FROM docflow_jobs
-                    WHERE document_id={placeholder} AND version_id={placeholder}
-                    ORDER BY created_at DESC LIMIT 1""",
-                (document_id, version_id),
-            ).fetchone()
-        raw = row[0] if row and self.dialect == "sqlite" else row["archive_path"] if row else None
-        return Path(raw) if raw else None
 
     def set_record_state(
         self,
@@ -1455,7 +1421,7 @@ class DocFlowStore:
                       ON rs.document_id=d.document_id AND rs.version_id=d.version_id
                     WHERE d.content_sha256={placeholder}
                       AND d.document_id<>{placeholder}
-                      AND COALESCE(rs.status, 'active') NOT IN ('deleted', 'purged', 'pending_delete', 'processed')
+                      AND COALESCE(rs.status, 'active') NOT IN ('deleted', 'purged', 'pending_delete')
                     ORDER BY d.created_at DESC""",
                 (current["content_sha256"], document_id),
             ).fetchall()
@@ -1503,7 +1469,7 @@ class DocFlowStore:
                         WHERE p.media_id={placeholder}
                           AND NOT (p.source_document_id={placeholder} AND p.source_version_id={placeholder})
                           AND p.source_document_id<>{placeholder}
-                          AND rs.status IN ('active', 'pending_review')
+                          AND rs.status IN ('active', 'processed', 'pending_review')
                         ORDER BY p.created_at DESC LIMIT 500""",
                     (media_id, document_id, version_id, document_id),
                 ).fetchall()
@@ -1528,6 +1494,32 @@ class DocFlowStore:
                         "details": {"placements": []},
                     })
                     entry["details"]["placements"].append(match)
+
+            # Recall by body as well as fields; this signal always requires review.
+            from rag_agent.document_match import compare_bodies
+            current_snapshot = self.get_version(document_id, version_id) or {}
+            body = current_snapshot.get("processed_markdown") or ""
+            body_rows = connection.execute(
+                f"""SELECT j.document_id, j.version_id, j.processed_markdown
+                    FROM docflow_jobs j
+                    JOIN docflow_document_heads h ON h.document_id=j.document_id AND h.current_version_id=j.version_id
+                    JOIN docflow_record_states s ON s.document_id=j.document_id AND s.version_id=j.version_id
+                    WHERE j.document_id<>{placeholder} AND s.status IN ('active','processed','pending_review')""",
+                (document_id,),
+            ).fetchall()
+            for body_row in body_rows:
+                key = (body_row["document_id"], body_row["version_id"])
+                if key in exact_keys:
+                    continue
+                match = compare_bodies(body, body_row["processed_markdown"] or "")
+                if match["score"] < .35:
+                    continue
+                entry = grouped.setdefault(key, {
+                    "matched_document_id": key[0], "matched_version_id": key[1],
+                    "candidate_type": "low_confidence", "score": match["score"],
+                    "reason": match["reason"], "details": {"placements": []},
+                })
+                entry["details"]["fulltext"] = match
 
             priority = {
                 "conflict": 5,
@@ -1715,6 +1707,50 @@ class DocFlowStore:
                 ),
             )
 
+    def media_publication(self, document_id: str) -> str | None:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT version_id FROM docflow_media_publications WHERE document_id={placeholder}", (document_id,),
+            ).fetchone()
+        return row["version_id"] if row else None
+
+    def publish_media(self, document_id: str, version_id: str) -> None:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            connection.execute(
+                f"""INSERT INTO docflow_media_publications(document_id, version_id, published_at)
+                    SELECT h.document_id, h.current_version_id, {placeholder}
+                    FROM docflow_document_heads h
+                    JOIN docflow_documents d ON d.document_id=h.document_id AND d.version_id=h.current_version_id
+                    JOIN docflow_record_states s ON s.document_id=d.document_id AND s.version_id=d.version_id
+                    WHERE h.document_id={placeholder} AND h.current_version_id={placeholder}
+                      AND d.media_package_status='uploaded' AND d.extraction_status='succeeded' AND s.status IN ('active','processed')
+                      AND NOT EXISTS (SELECT 1 FROM docflow_candidates c
+                          WHERE ((c.new_document_id=d.document_id AND c.new_version_id=d.version_id)
+                              OR (c.matched_document_id=d.document_id AND c.matched_version_id=d.version_id))
+                            AND c.status='pending')
+                    ON CONFLICT(document_id) DO UPDATE SET version_id=excluded.version_id, published_at=excluded.published_at""",
+                (datetime.now(timezone.utc).isoformat(), document_id, version_id),
+            )
+
+    def published_media_for(self, media_id: str) -> dict[str, Any] | None:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            row = connection.execute(
+                f"""SELECT p.document_id, p.version_id FROM docflow_media_publications p
+                    JOIN docflow_documents d ON d.document_id=p.document_id AND d.version_id=p.version_id
+                    JOIN docflow_record_states s ON s.document_id=d.document_id AND s.version_id=d.version_id
+                    WHERE d.media_id={placeholder} AND s.status NOT IN ('deleted','purged')
+                    ORDER BY p.published_at DESC LIMIT 1""", (media_id,),
+            ).fetchone()
+        return self.get_version(row["document_id"], row["version_id"]) if row else None
+
+    def withdraw_media(self, document_id: str) -> None:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            connection.execute(f"DELETE FROM docflow_media_publications WHERE document_id={placeholder}", (document_id,))
+
     def list_kb_sync_objects(self, *, limit: int = 1000) -> list[dict[str, Any]]:
         placeholder = "?" if self.dialect == "sqlite" else "%s"
         with self._connect() as connection:
@@ -1827,7 +1863,7 @@ class DocFlowStore:
             1 for row in rows
             if (row["document_id"], row["version_id"]) not in excluding
             and (
-                (row["status"] or "active") in {"active", "pending_review", "pending_delete"}
+                (row["status"] or "active") in {"active", "processed", "pending_review", "pending_delete"}
                 or ((row["status"] or "active") == "deleted" and not str(row["reason"] or "").startswith("用户从录入记录中删除"))
             )
         )
@@ -1853,7 +1889,7 @@ class DocFlowStore:
             1 for row in rows
             if (row["document_id"], row["version_id"]) not in excluding
             and (
-                (row["status"] or "active") in {"active", "pending_review", "pending_delete"}
+                (row["status"] or "active") in {"active", "processed", "pending_review", "pending_delete"}
                 or ((row["status"] or "active") == "deleted" and row["reason"] != "用户从录入记录中删除")
             )
         )
@@ -2164,7 +2200,6 @@ class DocFlowStore:
                            j.supplement_json, j.archive_path, j.created_at,
                            d.filename, d.media_id, d.content_sha256, d.tos_upload_status, d.tos_uri,
                            d.media_package_status, d.media_package_uri,
-                           d.media_package_status, d.media_package_uri,
                            m.media_name, v.version_number, v.parent_version_id,
                            v.restored_from_version_id, h.current_version_id,
                            COALESCE(s.status, 'active') AS record_state, s.reason AS record_state_reason,
@@ -2197,7 +2232,7 @@ class DocFlowStore:
             item["is_current"] = current_version_id == item["version_id"]
             item["archive_url"] = (
                 f"/api/docflow/jobs/{item['job_id']}/archive"
-                if item.get("archive_path") and item.get("record_state") != "purged" else None
+                if (item.get("archive_path") or item.get("media_package_uri")) and item.get("record_state") != "purged" else None
             )
             item["candidates"] = self.list_candidates(
                 document_id=item["document_id"],

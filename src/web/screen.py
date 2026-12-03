@@ -15,15 +15,18 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from web.file_management import router as file_router, archive_response
+from web.knowledge_import import router as knowledge_import_router
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from rag_agent.catalog import DocumentNotFoundError, LocalDocumentCatalog
 from rag_agent.llm import ModelConfigurationError, OpenAICompatibleClient, load_env_file
 from rag_agent.maintenance import MaintenancePipeline, MaintenanceStore
+from rag_agent.knowledge_health import needs_health_scan
 from rag_agent.volcengine import KnowledgeBaseConfig, KnowledgeBaseOperationPlanner
 from rag_agent.workflow import _document_labels, process_changed_documents, refresh_document_labels
 from web.docflow import (
@@ -36,14 +39,18 @@ from web.docflow import (
     tos_console_url,
 )
 from web.knowledge_sync import ArkKnowledgeSyncer, KnowledgeSyncError
-from web.docflow_store import DocFlowStoreError
-from web.tos_storage import router as tos_router
+from web.docflow_store import DocFlowStore, DocFlowStoreError
+from web.processing_runs import ProcessingRuns
+from web.tos_storage import router as tos_router, same_origin
+from web.upload_recovery import restore_cloud_assets
 from web.knowledge_cloud import router as knowledge_cloud_router
-from web.knowledge_input import knowledge_filename, knowledge_text, retain_source, source_path
+from web.knowledge_status import publication_status
+from web.knowledge_input import knowledge_filename, knowledge_text, retain_source
+from rag_agent.runtime import default_database, runtime_directory
 
 
 WEB_ROOT = Path(__file__).resolve().parent
-DEFAULT_ROOT = Path("/home/kali/app/original_knowledge")
+DEFAULT_ROOT = runtime_directory() / "imports"
 DEFAULT_REDIS_URL = "redis://127.0.0.1:6379/0"
 LABEL_ZH = {
     "normal": "正常",
@@ -68,10 +75,16 @@ def _reserve_docflow_upload(
 ) -> str:
     content_hash = hashlib.sha256(content).hexdigest()
     with _DOCFLOW_UPLOADS_LOCK:
-        processor.check_duplicate_content(content, allow_document_id=allow_document_id)
         if content_hash in _DOCFLOW_UPLOADS_INFLIGHT:
             raise DocFlowDuplicateError("该文件正在处理中，请勿重复提交。")
         _DOCFLOW_UPLOADS_INFLIGHT.add(content_hash)
+    try:
+        # Remote verification can take seconds; do not hold the global upload
+        # lock while waiting for TOS and block unrelated files.
+        processor.check_duplicate_content(content, allow_document_id=allow_document_id)
+    except BaseException:
+        _release_docflow_upload(content_hash)
+        raise
     return content_hash
 
 
@@ -126,7 +139,8 @@ class DocFlowCandidateDecision(BaseModel):
 
 
 class DocFlowHealthDecision(BaseModel):
-    preferred_document_id: str
+    preferred_document_id: str = ""
+    decision: str = "keep"
 
 
 class DocFlowRecordDeletePayload(BaseModel):
@@ -135,17 +149,6 @@ class DocFlowRecordDeletePayload(BaseModel):
 
 class DocumentScanPayload(BaseModel):
     document_ids: list[str] = Field(min_length=1, max_length=500)
-
-
-_DOCFLOW_RUNS: dict[str, dict[str, Any]] = {}
-_DOCFLOW_RUNS_LOCK = threading.Lock()
-
-
-def _docflow_run_update(job_id: str, **values: Any) -> None:
-    with _DOCFLOW_RUNS_LOCK:
-        current = _DOCFLOW_RUNS.get(job_id)
-        if current is not None:
-            current.update(values)
 
 
 def _normalize_document_path(value: str) -> str:
@@ -180,22 +183,12 @@ def _document_json(
     *,
     content: str | None = None,
     has_conflict_review: bool | None = None,
-    current_version_in_small_bucket: bool = False,
 ) -> dict[str, Any]:
     metadata = dict(record.metadata)
     label_keys = list(metadata.get("maintenance_labels", []))
-    # Older scans could persist "normal" together with a duplicate label.
-    # The current version's small-bucket membership is authoritative: keep
-    # published versions normal, otherwise expose the blocking duplicate state.
-    if "duplicate" in label_keys:
-        if current_version_in_small_bucket:
-            metadata["maintenance_status"] = "normal"
-            metadata["maintenance_gate"] = "ready"
-        elif metadata.get("maintenance_status") == "normal":
-            metadata["maintenance_status"] = "duplicate"
-            metadata["maintenance_gate"] = "blocked"
-        if metadata.get("maintenance_status") in {"normal", "duplicate"}:
-            label_keys = [label for label in label_keys if label != "duplicate"]
+    if "duplicate" in label_keys and metadata.get("maintenance_status") == "normal":
+        metadata["maintenance_status"] = "duplicate"
+        metadata["maintenance_gate"] = "blocked"
     if has_conflict_review is False:
         if metadata.get("maintenance_status") == "pending_review":
             waiting = bool(metadata.get("maintenance_run_id"))
@@ -211,7 +204,7 @@ def _document_json(
             "pending_review": ["pending_review"],
             "queued": ["queued"],
             "scan_error": ["scan_error"],
-            "duplicate": [],
+            "duplicate": ["duplicate"],
         }.get(metadata.get("maintenance_status"), ["unscanned"])
     visible_labels = {"normal", "conflict", "duplicate", "superseded", "scan_error", "unscanned", "to_delete", "pending_review", "claim_review"}
     visible_keys = ["pending_review" if label == "claim_review" else label for label in label_keys if label in visible_labels]
@@ -382,7 +375,7 @@ class ScreenContext:
             db
             or os.environ.get("SCREEN_CATALOG_DB")
             or os.environ.get("RAG_DATABASE_URL")
-            or root_value / ".rag-agent-catalog.sqlite3"
+            or default_database()
         )
         self.root = root_value
         self.db = db_value
@@ -755,9 +748,7 @@ class ScreenContext:
                 candidates = list(reconciliation.modified)
                 candidates.extend(
                     record for record in reconciliation.unchanged
-                    if (record.metadata.get("maintenance_needs_scan") is True
-                        or record.metadata.get("maintenance_version") != record.version
-                        or record.metadata.get("maintenance_status") not in {"normal", "duplicate", "pending_review"}
+                    if (needs_health_scan(record)
                         or record.metadata.get("knowledge_raw_tos_status") == "failed"
                         or (selected_ids is not None and self.has_pending_article_peer(record)))
                 )
@@ -773,7 +764,7 @@ class ScreenContext:
                 candidates.extend(
                     record for record in self.catalog.list(lifecycle="active")
                     if record.doc_id not in known_ids
-                    and record.metadata.get("maintenance_needs_scan") is True
+                    and needs_health_scan(record)
                 )
             queued = len(candidates)
             if max_documents is not None:
@@ -866,7 +857,7 @@ class ScreenContext:
                     source_name = record.metadata.get("knowledge_source_filename") or record.name
                     source_digest = record.metadata.get("knowledge_source_sha256")
                     raw_content = (
-                        source_path(self.root, source_name, source_digest).read_bytes()
+                        self.catalog.assets.read(source_digest)
                         if source_digest else self.catalog.read_version(version_id).encode("utf-8")
                     )
                     tos_upload = _upload_knowledge_raw_tos(
@@ -948,7 +939,7 @@ class ScreenContext:
         text = knowledge_text(filename, content)
         return self.ingest_knowledge_markdown(
             knowledge_filename(filename), text, process_now=True,
-            original_source=(filename, content) if Path(filename).suffix.casefold() == ".docx" else None,
+            original_source=(filename, content),
         )
 
     def ingest_knowledge_markdown(
@@ -984,7 +975,7 @@ class ScreenContext:
         metadata.pop("knowledge_source_filename", None)
         metadata.pop("knowledge_source_sha256", None)
         if original_source:
-            metadata.update(retain_source(self.root, *original_source))
+            metadata.update(retain_source(self.catalog.assets, *original_source))
         if process_now:
             try:
                 client = _ScanAgent(self.env_file)
@@ -1262,9 +1253,12 @@ def create_app(
     app = FastAPI(title="Screen 知识库维护平台", version="0.1.0")
     app.include_router(tos_router)
     app.include_router(knowledge_cloud_router)
+    app.include_router(file_router)
+    app.include_router(knowledge_import_router)
     app.state.context = context
-    app.state.docflow = DocFlowProcessor()
+    app.state.docflow = DocFlowProcessor(store=DocFlowStore(str(context.catalog.database.location)))
     context.docflow_store = app.state.docflow.store
+    runs = ProcessingRuns(context.catalog.database)
     app.state.docflow_lifecycle_worker_started = False
     app.state.docflow_kb_sync_lock = threading.Lock()
     app.state.docflow_kb_sync_worker_started = False
@@ -1301,6 +1295,9 @@ def create_app(
                 while True:
                     time.sleep(interval)
                     try:
+                        store = app.state.docflow.store
+                        if not context.catalog.list(lifecycle="active") and not store.list_kb_sync_objects(limit=1):
+                            continue
                         _run_kb_sync()
                     except Exception:
                         pass
@@ -1326,7 +1323,7 @@ def create_app(
         existing = next((item for item in ctx().catalog.list(lifecycle="active") if item.relative_path == relative_path), None)
         if existing and not version_of_document_id:
             raise HTTPException(status_code=409, detail={
-                "message": f"该文件已存储：{existing.name}。是否覆盖并创建新版本？",
+                "message": f"本地已有同名知识文档：{existing.name}。重新解析会追加新版本，保留历史记录。",
                 "document_id": existing.doc_id,
                 "version": existing.version,
             })
@@ -1359,41 +1356,12 @@ def create_app(
     def scan_status() -> dict[str, Any]:
         return ctx().scan_state()
 
-    @app.get("/api/docflow/knowledge-sync")
-    def docflow_knowledge_sync_status() -> dict[str, Any]:
+    @app.get("/api/docflow/knowledge-sync", dependencies=[Depends(same_origin)])
+    def docflow_knowledge_sync_status(verify_cloud: bool = False) -> dict[str, Any]:
         store = getattr(app.state.docflow, "store", None)
         if store is None:
             return {"latest_run": None, "objects": []}
-        objects = store.list_kb_sync_objects(limit=200)
-        tracked = {(item["document_id"], item["version_id"]) for item in objects}
-        for record in ctx().catalog.list(lifecycle="active"):
-            if record.metadata.get("ingest_source") != "docflow_knowledge_base":
-                continue
-            version_id = f"{record.doc_id}:v{record.version}"
-            if (record.doc_id, version_id) in tracked:
-                continue
-            status = (
-                "tos_only" if record.metadata.get("knowledge_raw_tos_uri")
-                else record.metadata.get("knowledge_raw_tos_status") or "awaiting_extraction"
-            )
-            objects.append({
-                "document_id": record.doc_id,
-                "version_id": version_id,
-                "filename": record.name,
-                "object_key": record.metadata.get("knowledge_raw_tos_uri"),
-                "content_sha256": record.content_hash,
-                "remote_document_id": None,
-                "status": status,
-                "reason": "当前版本尚未同步至火山方舟知识库",
-                "last_synced_at": None,
-            })
-        for item in objects:
-            if not item.get("filename"):
-                try:
-                    item["filename"] = ctx().catalog.get(item["document_id"]).name
-                except (DocumentNotFoundError, FileNotFoundError):
-                    item["filename"] = Path(str(item.get("object_key") or "")).name or item["document_id"]
-        return {"latest_run": store.latest_kb_sync_run(), "objects": objects}
+        return publication_status(store, ctx().catalog, verify_cloud=verify_cloud)
 
     @app.post("/api/docflow/knowledge-sync")
     def run_docflow_knowledge_sync() -> dict[str, Any]:
@@ -1435,9 +1403,7 @@ def create_app(
                 result["knowledge_base"] = ctx().ingest_knowledge_upload(filename, content)
             return result
         except DocFlowDuplicateError as exc:
-            raise HTTPException(status_code=409, detail={
-                "message": str(exc), "document_id": exc.document_id,
-            }) from exc
+            raise HTTPException(status_code=409, detail=exc.detail()) from exc
         except (DocFlowError, OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
@@ -1468,24 +1434,20 @@ def create_app(
             )
             if "knowledge_base" in selected_route.get("targets", []):
                 _validate_knowledge_overwrite(filename, version_of_document_id)
-            with _DOCFLOW_RUNS_LOCK:
-                _DOCFLOW_RUNS[job_id] = {
-                    "job_id": job_id,
-                    "status": "running",
-                    "progress": {"stage": "queued", "label": "已进入处理队列", "percent": 1},
-                    "result": None,
-                    "error": None,
-                }
+            queued = runs.create(
+                job_id, filename=filename, source_asset=ctx().catalog.assets.put(content),
+                progress={"stage": "queued", "label": "已进入处理队列", "percent": 1},
+            )
 
             def worker() -> None:
                 try:
                     if selected_route.get("targets") == ["knowledge_base"]:
-                        _docflow_run_update(
+                        runs.update(
                             job_id,
                             progress={"stage": "extracting", "label": "DeepSeek 正在抽取字段与声明", "percent": 20},
                         )
                         result = ctx().ingest_knowledge_upload(filename, content)
-                        _docflow_run_update(job_id, status="completed", progress={"stage": "completed", "label": "粗提取完成，等待手动扫描", "percent": 100}, result=result)
+                        runs.update(job_id, status="completed", progress={"stage": "completed", "label": "粗提取完成，等待手动扫描", "percent": 100}, result=result)
                         return
                     result = app.state.docflow.process_bytes(
                         content,
@@ -1493,36 +1455,47 @@ def create_app(
                         target=target,
                         media_id=media_id,
                         version_of_document_id=version_of_document_id,
-                        progress_callback=lambda progress: _docflow_run_update(job_id, progress=progress),
+                        progress_callback=lambda progress: runs.update(job_id, progress=progress),
                     )
                     if "knowledge_base" in selected_route.get("targets", []):
                         result["knowledge_base"] = ctx().ingest_knowledge_upload(filename, content)
-                    _docflow_run_update(job_id, status="completed", progress={"stage": "completed", "label": "处理完成", "percent": 100}, result=result)
+                    runs.update(job_id, status="completed", progress={"stage": "completed", "label": "处理完成", "percent": 100}, result=result)
                 except Exception as exc:
-                    _docflow_run_update(job_id, status="failed", progress={"stage": "failed", "label": "处理失败", "percent": 100}, error=friendly_docflow_error(exc))
+                    runs.update(job_id, status="failed", progress={"stage": "failed", "label": "处理失败", "percent": 100}, error=friendly_docflow_error(exc))
                 finally:
                     _release_docflow_upload(content_hash)
 
             threading.Thread(target=worker, name=f"docflow-{job_id[:8]}", daemon=True).start()
             reservation_transferred = True
-            return {"job_id": job_id, "status": "running", "progress": _DOCFLOW_RUNS[job_id]["progress"]}
+            return {"job_id": job_id, "status": "running", "progress": queued["progress"]}
         except DocFlowDuplicateError as exc:
-            raise HTTPException(status_code=409, detail={
-                "message": str(exc), "document_id": exc.document_id,
-            }) from exc
+            raise HTTPException(status_code=409, detail=exc.detail()) from exc
         except (DocFlowError, OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
             if not reservation_transferred:
                 _release_docflow_upload(content_hash)
 
+    @app.post("/api/docflow/documents/{document_id}/versions/{version_id}/restore-cloud", dependencies=[Depends(same_origin)])
+    def restore_docflow_cloud(document_id: str, version_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
+        reservation = None
+        try:
+            content = file.file.read(MAX_UPLOAD_BYTES + 1)
+            if not content or len(content) > MAX_UPLOAD_BYTES:
+                raise HTTPException(400, "上传文件不能为空或超过 20 MB")
+            reservation = _reserve_docflow_upload(app.state.docflow, content, allow_document_id=document_id)
+            return restore_cloud_assets(app.state.docflow, document_id, version_id, content)
+        except DocFlowDuplicateError as exc:
+            raise HTTPException(409, detail=exc.detail()) from exc
+        finally:
+            _release_docflow_upload(reservation)
+
     @app.get("/api/docflow/jobs/{job_id}")
     def get_docflow_job(job_id: str) -> dict[str, Any]:
-        with _DOCFLOW_RUNS_LOCK:
-            job = _DOCFLOW_RUNS.get(job_id)
-            if job is None:
-                raise HTTPException(status_code=404, detail="找不到该处理任务")
-            return dict(job)
+        job = runs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="找不到该处理任务")
+        return job
 
     @app.get("/api/docflow/records")
     def docflow_records(
@@ -1634,15 +1607,8 @@ def create_app(
                 "source_filename": filename,
             }
         content_hash = str(snapshot.get("content_sha256") or "")
-        source = processor._content_object_path(content_hash, filename)
         try:
-            if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != content_hash:
-                source = processor._load_content_object_from_tos(
-                    content_hash, filename, snapshot.get("tos_uri"),
-                )
-            if not source or not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != content_hash:
-                raise DocFlowError("原文件本地副本和 TOS 副本均不可用或校验失败")
-            return {"content": source.read_bytes().decode("utf-8-sig", "replace")}
+            return {"content": processor.read_original(content_hash).decode("utf-8-sig", "replace")}
         except (DocFlowError, OSError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -1739,6 +1705,10 @@ def create_app(
     @app.post("/api/docflow/health-tasks/{candidate_id}/decision")
     def decide_docflow_health_task(candidate_id: str, payload: DocFlowHealthDecision) -> dict[str, Any]:
         try:
+            if payload.decision == "keep_both":
+                return app.state.docflow.resolve_health_task(candidate_id, "", keep_both=True)
+            if payload.decision != "keep":
+                raise ValueError("请选择保留一方或两份都保留")
             return app.state.docflow.resolve_health_task(candidate_id, payload.preferred_document_id)
         except (DocFlowError, DocFlowStoreError, OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1768,19 +1738,18 @@ def create_app(
     @app.get("/api/docflow/jobs/{job_id}/archive")
     def download_docflow_job_archive(job_id: str) -> FileResponse:
         store = getattr(app.state.docflow, "store", None)
-        archive = store.archive_for_job(job_id) if store else None
-        output_root = Path(app.state.docflow.output_dir).resolve()
-        if not archive or not archive.is_file() or not archive.resolve().is_relative_to(output_root):
+        items, _ = store.list_jobs(job_ids=[job_id], include_terminal=True) if store else ([], 0)
+        if not items:
             raise HTTPException(status_code=404, detail="找不到该版本的 DocFlow 归档")
-        return FileResponse(archive, media_type="application/gzip", filename=archive.name)
+        return archive_response(app.state.docflow, items[0])
 
     @app.get("/api/docflow/media/{media_id}/download")
     def download_docflow_archive(media_id: str) -> FileResponse:
-        try:
-            archive = app.state.docflow.archive_path(media_id)
-        except (DocFlowError, FileNotFoundError) as exc:
-            raise HTTPException(status_code=404, detail="找不到该媒体的 DocFlow 归档") from exc
-        return FileResponse(archive, media_type="application/gzip", filename=archive.name)
+        processor = app.state.docflow
+        snapshot = processor.store.published_media_for(media_id) if processor.store else None
+        if not snapshot:
+            raise HTTPException(status_code=409, detail="该媒体尚无通过健康门禁的发布版本，请从录入记录查看具体版本")
+        return archive_response(processor, snapshot)
 
     @app.get("/api/dashboard")
     def dashboard() -> dict[str, Any]:
@@ -1876,12 +1845,6 @@ def create_app(
             for doc_id in (detail.get("new_doc_id"), detail.get("old_doc_id"))
             if doc_id
         }
-        docflow_store = getattr(app.state.docflow, "store", None)
-        small_bucket_versions = {
-            (item["document_id"], item["version_id"])
-            for item in docflow_store.list_kb_sync_objects(limit=100000)
-            if item.get("status") in {"uploaded", "registered", "succeeded"}
-        } if docflow_store is not None else set()
         version_rows: dict[str, list[dict[str, Any]]] = {}
         for record in records[start:start + page_size]:
             versions = ctx().catalog.list_versions(record.doc_id)
@@ -1894,7 +1857,6 @@ def create_app(
                     current = _document_json(
                         record,
                         has_conflict_review=record.doc_id in conflict_doc_ids,
-                        current_version_in_small_bucket=(record.doc_id, version_id) in small_bucket_versions,
                     )["metadata"]
                     status = current.get("maintenance_status", "unscanned")
                     labels = current.get("maintenance_label_keys", [])
@@ -1935,9 +1897,6 @@ def create_app(
                     **_document_json(
                     record,
                     has_conflict_review=record.doc_id in conflict_doc_ids,
-                    current_version_in_small_bucket=(
-                        record.doc_id, f"{record.doc_id}:v{record.version}"
-                    ) in small_bucket_versions,
                     ),
                     "versions": version_rows.get(record.doc_id, []),
                 }
@@ -2196,16 +2155,37 @@ def create_app(
 
     @app.post("/api/reviews/{task_id}/decision")
     def review_decision(task_id: str, payload: ReviewDecision) -> dict[str, Any]:
+        # Scan startup uses the same lock, so it cannot race an approval write.
+        with ctx().scan_lock:
+            if ctx().scan_state()["running"]:
+                raise HTTPException(409, "知识库正在扫描，请等待扫描完成后重新提交审批")
+            return apply_review_decision(task_id, payload)
+
+    def apply_review_decision(task_id: str, payload: ReviewDecision) -> dict[str, Any]:
         label = payload.label or payload.decision
+        if label == "keep_both":
+            details = ctx().visible_conflict_reviews()
+            target = next((item for item in details if task_id in {item.get("case_id"), item.get("task_id")}), None)
+            if not target:
+                raise HTTPException(409, "审核任务已变化，请刷新后重试")
+            case = [item for item in details if item.get("case_id") == target.get("case_id")]
+            document_ids = set()
+            for item in case:
+                review = ctx().store.decide_review(item["task_id"], "dismiss")
+                claim_ids = {review.claim_id, review.other_claim_id} - {None}
+                document_ids.update(ctx().store.document_ids_for_claims(claim_ids))
+            refresh_document_labels(ctx().catalog, ctx().store, document_ids)
+            ctx().cache.clear()
+            return {"status": "kept_both", "resolved_tasks": len(case)}
         if label in {"keep_new", "keep_existing"}:
             try:
                 details = ctx().visible_conflict_reviews()
                 detail = next((item for item in details if task_id in {item.get("case_id"), item.get("task_id")}), None)
                 if detail is None:
-                    raise KeyError(f"review case not found: {task_id}")
+                    raise HTTPException(409, "审核任务已变化，请刷新后重试")
                 winning_doc_id = detail.get("new_doc_id") if label == "keep_new" else detail.get("old_doc_id")
                 winning_version_id = detail.get("new_version_id") if label == "keep_new" else detail.get("old_version_id")
-                review = ctx().store.decide_review(task_id, label)
+                review = ctx().store.decide_review(detail["task_id"], label)
                 claim_ids = {review.claim_id}
                 if review.other_claim_id:
                     claim_ids.add(review.other_claim_id)
@@ -2317,9 +2297,6 @@ def create_app(
             return FileResponse(dist_index)
 
     return app
-
-
-app = create_app()
 
 
 def main() -> None:

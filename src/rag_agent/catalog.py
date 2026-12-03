@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
 import threading
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
@@ -11,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from .database import Database, DatabaseConnection
+from .assets import AssetStore
+from .runtime import default_database
 from .models import DocumentRecord, ReconcileReport
 
 
@@ -27,7 +28,7 @@ class InvalidDocumentPath(ValueError):
 
 
 class ConcurrentModificationError(RuntimeError):
-    """A source file changed while its hash was being calculated."""
+    """The stored document and version disagree."""
 
 
 def utc_now() -> str:
@@ -44,22 +45,8 @@ def stable_doc_id(relative_path: str) -> str:
     return "doc_" + digest[:32]
 
 
-def file_hash(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 class LocalDocumentCatalog:
-    """Manage local documents and a durable, crash-tolerant catalog.
-
-    The filesystem is the document source of truth. SQLite stores identity,
-    hashes, versions, and audit-friendly lifecycle state. A missing file is
-    reported as ``missing`` during reconciliation; it is never deleted from a
-    remote provider implicitly.
-    """
+    """Database-backed documents. ``root`` only scopes explicit file imports."""
 
     def __init__(
         self,
@@ -69,16 +56,16 @@ class LocalDocumentCatalog:
         extensions: Iterable[str] = SUPPORTED_EXTENSIONS,
     ) -> None:
         self.root = Path(root).expanduser().resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
         self.extensions = frozenset(
             "." + str(ext).lstrip(".").lower() for ext in extensions
         )
         if not self.extensions:
             raise ValueError("at least one document extension is required")
-        location = db_path or os.environ.get("RAG_DATABASE_URL") or self.root / ".rag-agent-catalog.sqlite3"
+        location = db_path or os.environ.get("RAG_DATABASE_URL") or default_database()
         self.database = Database(location)
         self.db_path = self.database.location
         self._initialize()
+        self.assets = AssetStore(self.database)
 
     def _connect(self) -> DatabaseConnection:
         return self.database.connect()
@@ -263,25 +250,6 @@ class LocalDocumentCatalog:
             )
         return relative.as_posix()
 
-    def _path(self, relative_path: str) -> Path:
-        return self.root / Path(relative_path)
-
-    @staticmethod
-    def _snapshot(path: Path) -> tuple[os.stat_result, str]:
-        """Hash a file only when its size/mtime stays stable during the read."""
-
-        for _ in range(3):
-            before = path.stat()
-            digest = file_hash(path)
-            after = path.stat()
-            if (before.st_size, before.st_mtime_ns, before.st_ino) == (
-                after.st_size,
-                after.st_mtime_ns,
-                after.st_ino,
-            ):
-                return after, digest
-        raise ConcurrentModificationError(f"file changed while reading: {path}")
-
     @staticmethod
     def _record(row: Any) -> DocumentRecord:
         try:
@@ -339,34 +307,20 @@ class LocalDocumentCatalog:
 
     def read(self, doc_id: str) -> str:
         record = self.get(doc_id)
-        path = self._path(record.relative_path)
-        if not path.is_file():
-            raise FileNotFoundError(path)
-        return path.read_text(encoding="utf-8")
+        return self.read_version(f"{doc_id}:v{record.version}")
 
-    def _atomic_write(self, path: Path, content: str) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-        temporary_path = Path(temporary)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary_path, path)
-        finally:
-            temporary_path.unlink(missing_ok=True)
-
-    def _upsert_file(
+    def _save_content(
         self,
         relative_path: str,
+        content: str,
         *,
         metadata: Mapping[str, Any] | None = None,
         force_version: bool = False,
         now: str | None = None,
     ) -> tuple[DocumentRecord, bool]:
-        path = self._path(relative_path)
-        stat, digest = self._snapshot(path)
+        path = Path(relative_path)
+        content_bytes = content.encode("utf-8")
+        digest = hashlib.sha256(content_bytes).hexdigest()
         doc_id = stable_doc_id(relative_path)
         timestamp = now or utc_now()
         metadata_dict = dict(metadata or {})
@@ -384,7 +338,7 @@ class LocalDocumentCatalog:
                      lifecycle, version, metadata_json, created_at, updated_at,
                      last_seen_at, deleted_at)
                     VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, NULL)""",
-                    (doc_id, relative_path, path.name, digest, stat.st_size, stat.st_mtime_ns,
+                    (doc_id, relative_path, path.name, digest, len(content_bytes), 0,
                      metadata_json, timestamp, timestamp, timestamp),
                 )
                 created = True
@@ -403,7 +357,7 @@ class LocalDocumentCatalog:
                     mtime_ns = ?, lifecycle = 'active', version = ?, metadata_json = ?,
                     updated_at = ?, last_seen_at = ?, deleted_at = NULL
                     WHERE doc_id = ?""",
-                    (path.name, digest, stat.st_size, stat.st_mtime_ns, version,
+                    (path.name, digest, len(content_bytes), 0, version,
                      metadata_json, timestamp, timestamp, doc_id),
                 )
             current = connection.execute(
@@ -416,9 +370,6 @@ class LocalDocumentCatalog:
                 "SELECT 1 FROM document_versions WHERE version_id = ?", (version_id,)
             ).fetchone()
             if existing_version is None:
-                content_bytes = path.read_bytes()
-                if hashlib.sha256(content_bytes).hexdigest() != current["content_hash"]:
-                    raise ConcurrentModificationError(f"file changed while saving version: {path}")
                 connection.execute(
                     """INSERT INTO document_versions
                     (version_id, doc_id, version, content_hash, content, metadata_json, created_at)
@@ -443,19 +394,16 @@ class LocalDocumentCatalog:
 
     def current_version_id(self, doc_id: str) -> str:
         record = self.get(doc_id)
-        self._upsert_file(record.relative_path)
-        record = self.get(doc_id)
         return f"{record.doc_id}:v{record.version}"
 
     def create(self, relative_path: str | Path, content: str, *, metadata: Mapping[str, Any] | None = None) -> DocumentRecord:
         normalized = self._relative_path(relative_path)
-        path = self._path(normalized)
-        if path.exists():
-            raise FileExistsError(path)
-        self._atomic_write(path, content)
         initial_metadata = dict(metadata or {})
         initial_metadata.setdefault("maintenance_needs_scan", True)
-        record, _ = self._upsert_file(normalized, metadata=initial_metadata)
+        with _WRITE_LOCK:
+            if self._find_row(stable_doc_id(normalized)) is not None:
+                raise FileExistsError(normalized)
+            record, _ = self._save_content(normalized, content, metadata=initial_metadata)
         return record
 
     def update(
@@ -467,10 +415,8 @@ class LocalDocumentCatalog:
         force_version: bool = False,
     ) -> DocumentRecord:
         record = self.get(doc_id)
-        path = self._path(record.relative_path)
-        self._atomic_write(path, content)
-        updated, _ = self._upsert_file(
-            record.relative_path, metadata=metadata, force_version=force_version,
+        updated, _ = self._save_content(
+            record.relative_path, content, metadata=metadata, force_version=force_version,
         )
         if updated.version != record.version:
             # 保存动作已经写入目录台账，但维护 Agent 还没有重新处理新版本。
@@ -532,9 +478,6 @@ class LocalDocumentCatalog:
 
     def delete(self, doc_id: str, *, remove_file: bool = True) -> DocumentRecord:
         record = self.get(doc_id)
-        path = self._path(record.relative_path)
-        if remove_file and path.exists():
-            path.unlink()
         timestamp = utc_now()
         with _WRITE_LOCK, self._connect() as connection:
             connection.execute(
@@ -564,9 +507,7 @@ class LocalDocumentCatalog:
         record = self.get(doc_id)
         if record.lifecycle != "deleted":
             return record
-        path = self._path(record.relative_path)
-        if not path.is_file():
-            raise FileNotFoundError(path)
+        self.read(doc_id)
         timestamp = utc_now()
         with _WRITE_LOCK, self._connect() as connection:
             connection.execute(
@@ -615,7 +556,11 @@ class LocalDocumentCatalog:
             ).fetchone()
         if row is None:
             raise KeyError(f"document version not found: {version_id}")
-        return self.update(doc_id, row["content"], metadata=record.metadata)
+        metadata = {**record.metadata, "restored_from_version_id": version_id}
+        if metadata.get("ingest_source") == "docflow_knowledge_base":
+            metadata.update(maintenance_needs_scan=True, maintenance_gate="blocked",
+                            maintenance_status="unscanned", maintenance_labels=["unscanned"])
+        return self.update(doc_id, row["content"], metadata=metadata, force_version=True)
 
     def purge_deleted(self, ttl_days: int = 30, *, now: datetime | None = None) -> int:
         """Physically remove soft-deleted records older than the configured TTL."""
@@ -648,69 +593,30 @@ class LocalDocumentCatalog:
                 connection.execute("DELETE FROM claims WHERE doc_id = ?", (doc_id,))
                 connection.execute("DELETE FROM document_versions WHERE doc_id = ?", (doc_id,))
                 connection.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
-                path = self._path(row["relative_path"])
-                path.unlink(missing_ok=True)
             return len(rows)
 
     def reconcile(self, document_ids: set[str] | None = None) -> ReconcileReport:
-        """Hash the source tree and update the catalog without remote side effects."""
+        """Check managed database records without importing files from the checkout."""
+        with _WRITE_LOCK:
+            records = self.list(lifecycle="active")
+            if document_ids is not None:
+                records = [record for record in records if record.doc_id in document_ids]
+            for record in records:
+                content = self.read_version(f"{record.doc_id}:v{record.version}").encode("utf-8")
+                if hashlib.sha256(content).hexdigest() != record.content_hash:
+                    raise ConcurrentModificationError(f"Database document checksum mismatch: {record.doc_id}")
+        return ReconcileReport((), (), tuple(records), ())
 
-        observed: dict[str, tuple[Path, os.stat_result, str]] = {}
-        records = self.list() if document_ids is None else [self.get(doc_id) for doc_id in document_ids]
-        known = {record.relative_path: record for record in records}
-        paths = self.root.rglob("*") if document_ids is None else (self._path(relative) for relative in known)
-        for path in sorted(paths):
-            if not path.is_file() or path.is_symlink() or path.resolve() == self.database.sqlite_path:
+    def import_directory(self) -> ReconcileReport:
+        """Explicit one-way import; scans never treat missing source files as deletion."""
+        added, modified, unchanged = [], [], []
+        for path in sorted(self.root.rglob("*")):
+            if not path.is_file() or path.is_symlink() or path.suffix.lower() not in self.extensions:
                 continue
-            if path.suffix.lower() not in self.extensions:
+            relative = self._relative_path(path)
+            old = self._find_row(stable_doc_id(relative))
+            if old is not None and old["lifecycle"] == "deleted":
                 continue
-            relative = path.relative_to(self.root).as_posix()
-            # 内容哈希是版本判断的唯一依据。文件系统的 mtime 精度可能不足，
-            # 连续保存同长度内容时不能仅凭 size + mtime 复用旧 hash。
-            stat, digest = self._snapshot(path)
-            observed[relative] = (path, stat, digest)
-
-        added: list[DocumentRecord] = []
-        modified: list[DocumentRecord] = []
-        unchanged: list[DocumentRecord] = []
-        timestamp = utc_now()
-
-        for relative in sorted(observed):
-            path, stat, digest = observed[relative]
-            record = known.get(relative)
-            if record is None:
-                current, _ = self._upsert_file(relative, now=timestamp)
-                added.append(current)
-            elif record.lifecycle == "deleted":
-                # A soft-deleted source remains on disk until its TTL expires.
-                # It must not be silently resurrected by a routine scan.
-                continue
-            elif record.content_hash != digest or record.lifecycle != "active":
-                current, _ = self._upsert_file(relative, now=timestamp)
-                modified.append(current)
-            else:
-                # Avoid a database write for the common unchanged case. A stat
-                # change with identical content still refreshes the catalog.
-                if record.size_bytes != stat.st_size or record.mtime_ns != stat.st_mtime_ns:
-                    current, _ = self._upsert_file(relative, now=timestamp)
-                else:
-                    current = record
-                unchanged.append(current)
-
-        missing: list[DocumentRecord] = []
-        observed_paths = set(observed)
-        for record in known.values():
-            if record.relative_path in observed_paths or record.lifecycle == "deleted":
-                continue
-            with _WRITE_LOCK, self._connect() as connection:
-                connection.execute(
-                    "UPDATE documents SET lifecycle = 'missing', updated_at = ? WHERE doc_id = ?",
-                    (timestamp, record.doc_id),
-                )
-                row = connection.execute(
-                    "SELECT * FROM documents WHERE doc_id = ?", (record.doc_id,)
-                ).fetchone()
-            assert row is not None
-            missing.append(self._record(row))
-
-        return ReconcileReport(tuple(added), tuple(modified), tuple(unchanged), tuple(missing))
+            record, changed = self._save_content(relative, path.read_text(encoding="utf-8"))
+            (added if old is None else modified if changed else unchanged).append(record)
+        return ReconcileReport(tuple(added), tuple(modified), tuple(unchanged), ())

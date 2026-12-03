@@ -58,3 +58,49 @@ def test_real_bucket_crud():
                     if item["key"] == key:
                         result = client.delete("/api/tos/object", params={"key": key, "etag": item["etag"]})
                         assert result.status_code == 200, f"Test-only object cleanup failed: {key}"
+
+
+@pytest.mark.skipif(not os.environ.get("TOS_LIVE_URL"), reason="Set TOS_LIVE_URL to the running platform")
+def test_real_directory_navigation_and_pagination():
+    source = Path(__file__).resolve().parents[1] / 'fixtures' / 'tos-crud-original.txt'
+    prefix = f'rag-agent-connectivity-test/{uuid.uuid4().hex}/'
+    keys = [prefix + name for name in ('顶层文件.txt', '资料/中文文件.txt', '媒体/原件.txt')]
+    created = []
+    with httpx.Client(base_url=os.environ['TOS_LIVE_URL'], timeout=30) as client:
+        assert client.get('/api/tos/objects').json()['bucket'] == 'wjz-rag'
+        try:
+            for key in keys:
+                with source.open('rb') as original:
+                    result = client.post('/api/tos/objects', data={'key': key}, files={'file': (source.name, original, 'text/plain')})
+                assert result.status_code == 201, result.text
+                created.append((key, result.json()['etag']))
+            token = None
+            found_files, found_folders = [], []
+            seen_tokens = set()
+            while True:
+                query = {'prefix': prefix, 'directory': 'true', 'limit': 1}
+                if token:
+                    query['continuation_token'] = token
+                page = client.get('/api/tos/objects', params=query).json()
+                assert page['connected'], page
+                found_files.extend(item['key'] for item in page['items'])
+                found_folders.extend(item['key'] for item in page['folders'])
+                token = page['next_token']
+                if not token:
+                    break
+                assert token not in seen_tokens
+                seen_tokens.add(token)
+            assert found_files == [keys[0]]
+            assert set(found_folders) == {prefix + '资料/', prefix + '媒体/'} and len(found_folders) == 2
+            child = client.get('/api/tos/objects', params={'prefix': prefix + '资料/', 'directory': 'true'}).json()
+            assert [item['key'] for item in child['items']] == [keys[1]] and child['folders'] == []
+            assert client.get('/api/tos/object', params={'key': keys[1]}).content == source.read_bytes()
+            flat = client.get('/api/tos/objects', params={'prefix': prefix}).json()
+            assert {item['key'] for item in flat['items']} == set(keys), 'Legacy flat listing remains compatible'
+            assert client.get('/api/tos/objects', params={'prefix': prefix.rstrip('/'), 'directory': 'true'}).status_code == 400
+        finally:
+            for key, etag in created:
+                assert key.startswith(prefix)
+                removed = client.delete('/api/tos/object', params={'key': key, 'etag': etag})
+                assert removed.status_code == 200, removed.text
+            assert client.get('/api/tos/objects', params={'prefix': prefix}).json()['items'] == []

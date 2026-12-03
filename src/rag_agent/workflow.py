@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 from .catalog import LocalDocumentCatalog, utc_now
 from .maintenance import MaintenancePipeline, MaintenanceStore
+from .knowledge_health import HEALTH_SCAN_REVISION, needs_health_scan
 from .models import ReconcileReport
 from .volcengine import KnowledgeBaseOperationPlanner
 
@@ -153,7 +154,7 @@ def process_changed_documents(
         for record in active_records:
             if record.doc_id in known_ids:
                 continue
-            if document_ids is not None or record.metadata.get("maintenance_needs_scan") is True:
+            if document_ids is not None or needs_health_scan(record):
                 changed.append((record, "modified"))
                 maintenance_modified += 1
                 maintenance_modified_ids.add(record.doc_id)
@@ -273,6 +274,7 @@ def process_changed_documents(
             metadata.pop("maintenance_error", None)
             metadata.pop("maintenance_needs_scan", None)
             metadata["maintenance_version"] = record.version
+            metadata["maintenance_health_revision"] = HEALTH_SCAN_REVISION
             metadata["maintenance_scanned_at"] = extraction.get("extracted_at") or utc_now()
         record = catalog.update_metadata(record.doc_id, metadata, expected_version=record.version)
         operation = planner.plan_add_or_replace(

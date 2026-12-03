@@ -14,6 +14,8 @@ from typing import Any, Callable, Protocol
 
 from .catalog import LocalDocumentCatalog, utc_now
 from .database import Database, DatabaseConnection
+from .document_match import document_body, normalized_body
+from .knowledge_health import needs_health_scan, recall_body_reviews
 
 
 RELATIONS = {"supports", "contradicts", "supersedes", "qualifies", "duplicate", "none"}
@@ -145,6 +147,8 @@ def chunk_document(text: str, max_chars: int = 4000) -> list[tuple[str, str]]:
 def _fixed_format_article_metadata(text: str, filename: str, relative_path: str) -> dict[str, Any]:
     """Read stable wrapper fields from the local knowledge Markdown format."""
 
+    text = document_body(text)
+
     def section(name: str) -> str:
         match = re.search(
             rf"(?ms)^##\s*{re.escape(name)}\s*\n(.*?)(?=^##\s+|\Z)", text,
@@ -158,14 +162,17 @@ def _fixed_format_article_metadata(text: str, filename: str, relative_path: str)
     title_match = re.search(r"(?m)^#\s+(.+?)\s*$", text)
     title = title_match.group(1).strip() if title_match else Path(filename).stem
     category = Path(filename).stem.split("_", 1)[0] if "_" in Path(filename).stem else None
-    published = bold_field("发布日期")
+    published = bold_field("发布日期") or section("发布日期")
     published_at = None
     if published:
         iso_match = re.search(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", published)
         short_match = re.search(r"\b(\d{2})-(\d{1,2})-(\d{1,2})\b", published)
+        chinese_match = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", published)
         try:
             if iso_match:
                 published_at = date(int(iso_match.group(1)), int(iso_match.group(2)), int(iso_match.group(3))).isoformat()
+            elif chinese_match:
+                published_at = date(*(int(value) for value in chinese_match.groups())).isoformat()
             elif short_match:
                 short_year = int(short_match.group(1))
                 year = 2000 + short_year if short_year < 70 else 1900 + short_year
@@ -176,9 +183,9 @@ def _fixed_format_article_metadata(text: str, filename: str, relative_path: str)
     metadata = {
         "knowledge_title": title,
         "knowledge_category": category,
-        "knowledge_source": bold_field("来源"),
+        "knowledge_source": bold_field("来源") or section("来源"),
         "knowledge_published_at": published_at,
-        "knowledge_source_url": bold_field("原文链接"),
+        "knowledge_source_url": bold_field("原文链接") or section("原文链接"),
         "knowledge_summary": section("核心摘要"),
         "knowledge_relative_path": relative_path,
     }
@@ -312,11 +319,16 @@ def _fallback_source_unit_claim(
     subject = re.split(r"[，,：:；;]|\s+(?:在|于|将|并|表示|称|推出|宣布|请求|计划)", text, maxsplit=1)[0].strip()
     if len(subject) < 2 or subject in GENERIC_SUBJECTS:
         subject = title
+    referential = text.startswith(("该", "此", "上述")) or (
+        text.startswith("其") and not text.startswith(("其他", "其余", "其中"))
+    )
+    if referential:
+        subject = title
     claim_type = "opinion" if unit["source_section"] == "行业观察" else "fact"
     return {
         "subject": subject[:200],
         "predicate": "原文陈述",
-        "object": text,
+        "object": f"{title}：{text}" if referential else text,
         "quote": text,
         "source_section": unit["source_section"],
         "claim_type": claim_type,
@@ -1953,16 +1965,16 @@ class MaintenancePipeline:
     ) -> dict[str, Any]:
         record = self.catalog.get(doc_id)
         version_id = f"{doc_id}:v{record.version}"
-        if (fast_markdown and record.metadata.get("maintenance_version") == record.version
-                and record.metadata.get("maintenance_needs_scan") is not True
-                and record.metadata.get("maintenance_status") in {"normal", "duplicate", "pending_review"}
+        if (fast_markdown and not needs_health_scan(record)
                 and not self._has_pending_article_peer(record)):
             return {
                 "doc_id": doc_id, "version_id": version_id, "created": 0,
                 "skipped": True, "reason": "maintenance scan already completed for this version",
                 "claim_ids": [], "pending_reviews": record.metadata.get("pending_review_count", 0),
             }
-        text = self.catalog.read_version(version_id)
+        text = document_body(self.catalog.read_version(version_id))
+        if not text.strip():
+            raise ClaimExtractionError("文档正文为空，无法完成健康检查")
         if stage_callback:
             stage_callback("screening", "正在比对文章标题与核心摘要", 20)
         fixed_markdown = record.name.casefold().endswith(".md") and bool(
@@ -1987,6 +1999,7 @@ class MaintenancePipeline:
             if any(record.metadata.get(key) != value for key, value in article_metadata.items()):
                 record = self.catalog.update_metadata(record.doc_id, merged_metadata)
         domain_relevant = _has_domain_signal(text, document_metadata)
+        body_pending = recall_body_reviews(self.catalog, self.store, record, text)
         if self.store.has_claims(version_id) and (
             domain_relevant
             or self.store.has_only_placeholder_claims(version_id)
@@ -1997,9 +2010,9 @@ class MaintenancePipeline:
                 "version_id": version_id,
                 "created": 0,
                 "skipped": True,
-                "reason": "claims already extracted for this document version",
+                "reason": "claims reused; full-body health comparison completed",
                 "claim_ids": [],
-                "pending_reviews": 0,
+                "pending_reviews": body_pending,
             }
         if not domain_relevant:
             self.store.invalidate_version_claims(version_id)
@@ -2143,7 +2156,7 @@ class MaintenancePipeline:
             "claim_ids": [claim.claim_id for claim in new_claims],
             "fallback_review": fallback_claim_id is not None,
             "candidate_pairs": len(pairs),
-            "pending_reviews": pending_count,
+            "pending_reviews": pending_count + body_pending,
         }
 
     def _extract_markdown_claims(
@@ -2301,7 +2314,7 @@ class MaintenancePipeline:
         claims_ready = self.store.has_claims(version_id)
         fields_ready = self.store.has_knowledge_fast_match_fields(version_id)
         if claims_ready and fields_ready:
-            text = self.catalog.read_version(version_id)
+            text = document_body(self.catalog.read_version(version_id))
             core_units = _knowledge_core_units(text)
             claims = [claim for claim in self.store.list_claims(doc_id=doc_id, limit=10000)
                       if claim.version_id == version_id]
@@ -2315,7 +2328,7 @@ class MaintenancePipeline:
                     "fallback_count": 0,
                 }
 
-        text = self.catalog.read_version(version_id)
+        text = document_body(self.catalog.read_version(version_id))
         metadata = _fixed_format_article_metadata(text, record.name, record.relative_path)
         claims = self._extract_markdown_claims(record, version_id, text, metadata)
         model_fast_fields = getattr(self, "_last_model_fast_fields", {})
@@ -2351,7 +2364,6 @@ class MaintenancePipeline:
         extracted_claims = [claim for claim in self.store.list_claims(doc_id=record.doc_id, limit=10000)
                             if claim.version_id == version_id]
         match_fields = _knowledge_fast_match_fields(text, metadata, extracted_claims)
-        summary = metadata["knowledge_summary"][:1800]
         title = metadata["knowledge_title"].split("_", 1)[-1]
         source_url = str(metadata.get("knowledge_source_url") or "").strip("<>").rstrip("/")
         ranked: list[tuple[float, str, str]] = []
@@ -2368,27 +2380,36 @@ class MaintenancePipeline:
         ]
         preferred_pending = max(same_title_pending, key=lambda item: item.updated_at) if same_title_pending else None
         eligible: dict[tuple[str, str], Any] = {}
+        from rag_agent.document_match import compare_bodies, changed_quotes
+        body_matches = {}
         for other in active_records:
             if other.doc_id == record.doc_id:
                 continue
             other_meta = other.metadata
+            other_version_id = f"{other.doc_id}:v{other.version}"
+            body_match = compare_bodies(text, self.catalog.read_version(other_version_id))
+            if body_match["score"] >= .35:
+                body_matches[(other.doc_id, other_version_id)] = body_match
+            if body_match["relation"] == "content_duplicate":
+                exact_duplicate |= (other.created_at, other.doc_id) < (record.created_at, record.doc_id)
+                continue
             other_title = str(other_meta.get("knowledge_title") or Path(other.name).stem).split("_", 1)[-1]
             same_title = other_title.strip().casefold() == title.strip().casefold()
             is_preferred_pending = bool(preferred_pending and preferred_pending.doc_id == other.doc_id)
-            if preferred_pending and same_title and not is_preferred_pending:
+            if preferred_pending and same_title and not is_preferred_pending and body_match["score"] < .35:
                 continue
             if not is_preferred_pending:
                 candidate_key = (other.doc_id, f"{other.doc_id}:v{other.version}")
                 if self.candidate_version_ids is not None:
-                    if candidate_key not in self.candidate_version_ids:
+                    if candidate_key not in self.candidate_version_ids and body_match["score"] < .35:
                         continue
                 elif (other_meta.get("maintenance_version") != other.version
                         or other_meta.get("maintenance_gate") != "ready"
-                        or other_meta.get("maintenance_needs_scan") is True):
+                        or other_meta.get("maintenance_needs_scan") is True) and body_match["score"] < .35:
                     continue
             other_version_id = f"{other.doc_id}:v{other.version}"
             if not self.store.has_knowledge_fast_match_fields(other_version_id):
-                other_text = self.catalog.read_version(other_version_id)
+                other_text = document_body(self.catalog.read_version(other_version_id))
                 other_article_metadata = _fixed_format_article_metadata(
                     other_text, other.name, other.relative_path,
                 )
@@ -2409,15 +2430,12 @@ class MaintenancePipeline:
         }
         for (candidate_doc_id, candidate_version_id), other in eligible.items():
             other_meta = other.metadata
-            other_title = str(other_meta.get("knowledge_title") or Path(other.name).stem).split("_", 1)[-1]
-            if other.content_hash == record.content_hash:
-                exact_duplicate = True
-                break
             other_url = str(other_meta.get("knowledge_source_url") or "").strip("<>").rstrip("/")
             if source_url and source_url == other_url:
                 score = 2.0
             else:
-                score = bm25_scores.get((candidate_doc_id, candidate_version_id), 0.0)
+                score = max(bm25_scores.get((candidate_doc_id, candidate_version_id), 0.0),
+                            body_matches.get((candidate_doc_id, candidate_version_id), {}).get("score", 0.0))
                 if score <= 0:
                     continue
             ranked.append((score, candidate_doc_id, candidate_version_id))
@@ -2432,33 +2450,57 @@ class MaintenancePipeline:
                             and (record.doc_id, previous["version_id"]) not in self.candidate_version_ids):
                         break
                     if previous["content_hash"] != record.content_hash:
-                        previous_text = self.catalog.read_version(previous["version_id"])
+                        previous_text = document_body(self.catalog.read_version(previous["version_id"]))
                         if _knowledge_fact_text(previous_text) != _knowledge_fact_text(text):
                             ranked.append((3.0, record.doc_id, previous["version_id"]))
                     break
 
         candidates = []
         if not exact_duplicate:
-            for _, candidate_doc_id, candidate_id in sorted(ranked, reverse=True)[:3]:
-                candidate_text = self.catalog.read_version(candidate_id)
+            seen_bodies = set()
+            for _, candidate_doc_id, candidate_id in sorted(
+                ranked, key=lambda item: (-item[0], self.catalog.get(item[1]).created_at, item[1], item[2]),
+            ):
+                candidate_text = document_body(self.catalog.read_version(candidate_id))
+                body = normalized_body(candidate_text)
+                if body in seen_bodies:
+                    continue
+                seen_bodies.add(body)
                 if candidate_doc_id != record.doc_id or _comparison_value(candidate_text) != _comparison_value(text):
                     candidates.append({
                         "candidate_id": candidate_id, "doc_id": candidate_doc_id,
                         "text": candidate_text,
                     })
+                    if len(candidates) == 3:
+                        break
 
         extracted_at = utc_now()
         prepared_conflicts = []
         duplicate = exact_duplicate
-        if candidates:
+        model_candidates = []
+        for candidate in candidates:
+            other_text = candidate["text"]
+            body_match = body_matches.get((candidate["doc_id"], candidate["candidate_id"]))
+            changed = (
+                _changed_fact_quotes(text, other_text) or changed_quotes(text, other_text)
+            ) if body_match and body_match["relation"] == "similar" else None
+            if changed:
+                prepared_conflicts.append((candidate, [
+                    {"subject": title, "predicate": "正文差异", "object": quote,
+                     "quote": quote, "_source_chunk": source, "source_section": "正文", "confidence": .85}
+                    for quote, source in zip(changed, (text, other_text))
+                ]))
+            else:
+                model_candidates.append(candidate)
+        if model_candidates:
             if stage_callback:
                 stage_callback("classifying", "发现相似文章，健康 Agent 正在核对", 55)
-            results = self.agent.review_knowledge_article(text, candidates)
+            results = self.agent.review_knowledge_article(text, model_candidates)
             if not isinstance(results, list) or any(not isinstance(item, dict) for item in results):
                 raise ValueError("健康 Agent 返回的核对结果格式无效")
             by_id = {item.get("candidate_id"): item for item in results
                      if isinstance(item.get("candidate_id"), str)}
-            for candidate in candidates:
+            for candidate in model_candidates:
                 result = by_id.get(candidate["candidate_id"], {})
                 relation = result.get("relation")
                 if relation not in ("none", "duplicate", "contradicts"):
@@ -2471,9 +2513,9 @@ class MaintenancePipeline:
                     str(other_article_title).split("_", 1)[-1]
                 )
                 if relation != "contradicts" and same_article:
-                    changed_quotes = _changed_fact_quotes(text, other_text)
-                    if changed_quotes:
-                        new_quote, old_quote = changed_quotes
+                    changed_fact_pair = _changed_fact_quotes(text, other_text)
+                    if changed_fact_pair:
+                        new_quote, old_quote = changed_fact_pair
                         prepared_conflicts.append((candidate, [
                             {
                                 "subject": title, "predicate": "核心事实", "object": new_quote,
@@ -2528,13 +2570,19 @@ class MaintenancePipeline:
                 item=old_item, extracted_at=extracted_at,
             )
             claim_ids.add(new.claim_id)
+            pair = [new, old]
+            other_record = self.catalog.get(candidate["doc_id"])
+            if (record.created_at, record.doc_id) < (other_record.created_at, other_record.doc_id):
+                pair.reverse()
             self.store._create_review(
-                task_type="relation", claim_id=new.claim_id, other_claim_id=old.claim_id,
+                task_type="relation", claim_id=pair[0].claim_id, other_claim_id=pair[1].claim_id,
                 proposed_relation="contradicts", effective_at=None, confidence=0.85,
                 reason=CONFLICT_REVIEW_REASON,
             )
         self.catalog.update_metadata(record.doc_id, {
             **record.metadata, **metadata, "article_duplicate_version": record.version if duplicate else None,
+            "body_match_evidence": [{"document_id": key[0], "version_id": key[1], **value}
+                                    for key, value in body_matches.items()],
         }, expected_version=record.version)
         persisted_claim_count = sum(
             claim.version_id == version_id
@@ -2545,7 +2593,7 @@ class MaintenancePipeline:
             "doc_id": record.doc_id, "version_id": version_id, "created": persisted_claim_count,
             "skipped": False, "claim_ids": sorted(claim_ids), "candidate_pairs": len(candidates),
             "pending_reviews": len(prepared_conflicts), "extracted_at": extracted_at,
-            "screened_locally": not candidates,
+            "screened_locally": not model_candidates,
         }
 
     def reconcile_document_relations(self, doc_id: str) -> dict[str, int]:

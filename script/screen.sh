@@ -14,7 +14,7 @@ if [[ -f "$ENV_FILE" ]]; then
   set +a
 fi
 
-ROOT="${RAG_SOURCE_ROOT:-/home/kali/app/original_knowledge}"
+ROOT="${RAG_SOURCE_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/DocFlow/imports}"
 PORT="${SCREEN_PORT:-9663}"
 PYTHON_BIN="${SCREEN_PYTHON:-python3}"
 

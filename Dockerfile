@@ -26,4 +26,4 @@ RUN python -m pip install --no-deps --no-build-isolation . \
 
 USER 1000:1000
 EXPOSE 9663 8663
-ENTRYPOINT ["python", "-m", "uvicorn", "web.screen:app", "--app-dir", "/app/src", "--host", "0.0.0.0"]
+ENTRYPOINT ["python", "-m", "uvicorn", "web.screen:create_app", "--factory", "--app-dir", "/app/src", "--host", "0.0.0.0"]

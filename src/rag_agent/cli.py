@@ -24,14 +24,16 @@ def _record_json(record: object) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Maintain local RAG source documents")
-    parser.add_argument("--root", type=Path, required=True, help="local document directory")
+    parser = argparse.ArgumentParser(description="Maintain database-backed RAG documents")
+    parser.add_argument("--root", type=Path, required=True, help="namespace and explicit directory import source")
     parser.add_argument("--db", help="SQLite path or PostgreSQL URL; defaults to RAG_DATABASE_URL or local SQLite")
     parser.add_argument("--env-file", type=Path, default=Path(".env"), help="model API environment file")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    scan = commands.add_parser("scan", help="reconcile files and update the catalog")
+    scan = commands.add_parser("scan", help="verify managed database documents")
     scan.set_defaults(handler=_scan)
+    directory_import = commands.add_parser("import-directory", help="explicitly import files into the database")
+    directory_import.set_defaults(handler=_import_directory)
 
     listing = commands.add_parser("list", help="list catalog entries")
     listing.add_argument("--lifecycle", choices=("active", "missing", "deleted"))
@@ -134,6 +136,13 @@ def _scan(args: argparse.Namespace) -> int:
         "unchanged": len(report.unchanged),
         "missing": len(report.missing),
     }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _import_directory(args: argparse.Namespace) -> int:
+    report = _catalog(args).import_directory()
+    print(json.dumps({"added": len(report.added), "modified": len(report.modified),
+                      "unchanged": len(report.unchanged)}, ensure_ascii=False))
     return 0
 
 

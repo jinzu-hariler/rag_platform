@@ -5,6 +5,10 @@
 .env.*
 !.env.example
 .pytest_cache/
+output/
+knowledge/
+media/
+local-preview/
 __pycache__/
 *.py[cod]
 *.sqlite3
@@ -17,4 +21,10 @@ dist/
 node_modules/
 *.egg-info/
 resources/*
+output/service-upgrade.stdout.log
+output/service-upgrade.stderr.log
+output/service-recovery.stdout.log
+output/service-recovery.stderr.log
+output/service-ui-9663.stdout.log
+output/service-ui-9663.stderr.log
 

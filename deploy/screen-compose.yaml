@@ -7,9 +7,7 @@ services:
       - /home/kali/app/rag_agent/.env
     environment:
       SCREEN_PORT: "9663"
-      RAG_SOURCE_ROOT: /home/kali/app/original_knowledge
-      DOCFLOW_DATABASE_NAME: docflow
-      DOCFLOW_OUTPUT_DIR: /home/kali/app/rag_agent/output
+      RAG_SOURCE_ROOT: /var/lib/docflow/imports
       HTTP_PROXY: ${SCREEN_PROXY-http://127.0.0.1:10808}
       HTTPS_PROXY: ${SCREEN_PROXY-http://127.0.0.1:10808}
       NO_PROXY: ${SCREEN_NO_PROXY-localhost,127.0.0.1,::1,192.168.100.10}
@@ -17,8 +15,7 @@ services:
       https_proxy: ${SCREEN_PROXY-http://127.0.0.1:10808}
       no_proxy: ${SCREEN_NO_PROXY-localhost,127.0.0.1,::1,192.168.100.10}
     volumes:
-      - /home/kali/app/original_knowledge:/home/kali/app/original_knowledge
-      - /home/kali/app/rag_agent/output:/home/kali/app/rag_agent/output
+      - /home/kali/app/docflow-data:/var/lib/docflow
     user: "1000:1000"
     init: true
     restart: unless-stopped
@@ -47,8 +44,6 @@ services:
       SCREEN_PORT: "8663"
       RAG_SOURCE_ROOT: /home/kali/app/rag_agent-test-data/knowledge
       SCREEN_CATALOG_DB: /home/kali/app/rag_agent-test-data/screen.sqlite3
-      DOCFLOW_DATABASE_NAME: docflow_dev
-      DOCFLOW_OUTPUT_DIR: /home/kali/app/rag_agent-test-data/output
       TOS_PREFIX: docflow-dev
       HTTP_PROXY: ${SCREEN_PROXY-http://127.0.0.1:10808}
       HTTPS_PROXY: ${SCREEN_PROXY-http://127.0.0.1:10808}

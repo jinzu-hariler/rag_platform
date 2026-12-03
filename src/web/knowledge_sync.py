@@ -15,10 +15,14 @@ from typing import Any
 from urllib.parse import quote
 
 from rag_agent.llm import load_env_file
+from web.object_naming import publication_key, allocate_key
 
 
 class KnowledgeSyncError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status_code: int | None = None, document_missing: bool = False):
+        super().__init__(message)
+        self.status_code = status_code
+        self.document_missing = document_missing
 
 
 def _now() -> str:
@@ -144,12 +148,22 @@ class ArkKnowledgeSyncer:
                 result = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = ""
+            body = {}
             try:
                 body = json.loads(exc.read().decode("utf-8"))
                 detail = str(body.get("message") or "")
             except (UnicodeDecodeError, json.JSONDecodeError):
                 pass
-            raise KnowledgeSyncError(_safe_error(f"知识库请求失败: {detail or type(exc).__name__} (HTTP {exc.code})", config.kb_api_key)) from exc
+            # This provider reports a deleted document as HTTP 400/code 1001001,
+            # not HTTP 404. Match the exact doc/info diagnostic for this ID;
+            # arbitrary validation/auth errors must never trigger re-registration.
+            document_missing = (
+                path == "/api/knowledge/doc/info" and exc.code == 400
+                and str(body.get("code")) == "1001001"
+                and detail == f"doc not exist, please check your parameter doc_id: {payload.get('doc_id')}"
+            )
+            raise KnowledgeSyncError(_safe_error(f"知识库请求失败: {detail or type(exc).__name__} (HTTP {exc.code})", config.kb_api_key),
+                                     status_code=exc.code, document_missing=document_missing) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise KnowledgeSyncError(_safe_error(f"知识库网络请求失败: {type(exc).__name__}", config.kb_api_key)) from exc
         if not isinstance(result, dict) or result.get("code") not in (None, 0, "0"):
@@ -171,7 +185,8 @@ class ArkKnowledgeSyncer:
             if metadata.get("ingest_source") != "docflow_knowledge_base":
                 continue
             labels = set(metadata.get("maintenance_labels") or [])
-            if metadata.get("maintenance_needs_scan") or metadata.get("maintenance_gate") != "ready":
+            if (metadata.get("maintenance_needs_scan") or metadata.get("maintenance_gate") != "ready"
+                    or metadata.get("maintenance_version") != record.version):
                 continue
             if labels.intersection({"conflict", "duplicate", "to_delete", "pending_review", "scan_error", "unscanned"}):
                 continue
@@ -189,9 +204,8 @@ class ArkKnowledgeSyncer:
 
     @staticmethod
     def _object_key(config: KnowledgeSyncConfig, document: dict[str, Any]) -> str:
-        name = re.sub(r"[^\w.() -]+", "_", Path(document["filename"]).name, flags=re.UNICODE)
-        version = re.sub(r"[^\w.-]+", "_", str(document["version_id"]), flags=re.UNICODE)
-        return f"{config.tos_prefix}/{document['document_id']}/{version}/{name}"
+        version = document["version_id"].rsplit(":", 1)[-1]
+        return publication_key(config.tos_prefix, document["filename"], document["document_id"], version)
 
     @staticmethod
     def _response_data(response: dict[str, Any]) -> dict[str, Any]:
@@ -241,6 +255,7 @@ class ArkKnowledgeSyncer:
         self.store.start_kb_sync_run(run_id)
         summary = {"eligible": 0, "uploaded": 0, "registered": 0, "unchanged": 0, "removed": 0, "failed": 0}
         config: KnowledgeSyncConfig | None = None
+        tos_client = None
         try:
             config = self._config()
             tos_client = self._tos(config)
@@ -249,12 +264,13 @@ class ArkKnowledgeSyncer:
             prior_items = self.store.list_kb_sync_objects(limit=5000)
             prior = {(item["document_id"], item["version_id"]): item for item in prior_items}
             active_versions = {(item["document_id"], item["version_id"]) for item in eligible}
-            active_document_ids = {item["document_id"] for item in eligible}
+            # Waiting/failed new versions must not withdraw a usable old version.
+            active_document_ids = {record.doc_id for record in self.catalog.list(lifecycle="active")}
             active_remote_ids: dict[str, str] = {}
             for document in eligible:
-                key = self._object_key(config, document)
                 version_key = (document["document_id"], document["version_id"])
                 previous = prior.get(version_key)
+                key = previous["object_key"] if previous else self._object_key(config, document)
                 remote_id = self._provider_doc_id(document["version_id"])
                 previous_remote_id_valid = False
                 if previous and previous.get("remote_document_id"):
@@ -265,45 +281,72 @@ class ArkKnowledgeSyncer:
                         # Legacy rows may contain local IDs such as ``doc_x:v4``.
                         # Reimport with a valid deterministic ID and retain an explicit failure if Ark cannot reconcile it.
                         remote_id = self._provider_doc_id(document["version_id"])
-                if (
-                    previous
-                    and previous.get("status") in {"succeeded", "registered"}
-                    and previous_remote_id_valid
-                    and previous.get("content_sha256") == document["content_sha256"]
-                    and previous.get("version_id") == document["version_id"]
-                ):
-                    summary["unchanged"] += 1
-                    active_remote_ids[document["document_id"]] = remote_id
-                    continue
                 item = {**document, "object_key": key, "remote_document_id": remote_id, "status": "uploading", "reason": None}
                 self.store.upsert_kb_sync_object(item)
                 try:
+                    exists = False
+                    if previous:
+                        try:
+                            head = tos_client.head_object(config.tos_bucket, key)
+                            meta = head.meta or {}
+                            if (meta.get("version_id", meta.get("source_version_id")) != document["version_id"]
+                                    or meta.get("content_sha256") != document["content_sha256"]):
+                                raise KnowledgeSyncError("已登记发布路径存在归属或哈希不一致的对象，禁止覆盖")
+                            exists = True
+                        except Exception as exc:
+                            if getattr(exc, "status_code", None) != 404:
+                                raise
+                    else:
+                        version = document["version_id"].rsplit(":", 1)[-1]
+                        key, exists = allocate_key(tos_client, config.tos_bucket, config.tos_prefix,
+                                                   document["filename"], document["document_id"], version,
+                                                   document["version_id"], document["content_sha256"])
+                        item["object_key"] = key
+                        self.store.upsert_kb_sync_object(item)
                     with tempfile.NamedTemporaryFile(prefix="docflow-kb-", suffix=Path(document["filename"]).suffix or ".md", delete=False) as temp:
                         temp_path = Path(temp.name)
                         temp.write(document["content"].encode("utf-8"))
                     try:
-                        tos_client.put_object_from_file(
-                            config.tos_bucket, key, str(temp_path),
-                            content_type="text/markdown; charset=utf-8",
-                            meta={"doc_id": remote_id, "source_version_id": document["version_id"], "content_sha256": document["content_sha256"]},
-                        )
+                        if not exists:
+                            tos_client.put_object_from_file(
+                                config.tos_bucket, key, str(temp_path),
+                                forbid_overwrite=True,
+                                content_type="text/markdown; charset=utf-8",
+                                meta={"doc_id": remote_id, "document_id": document["document_id"], "version_id": document["version_id"],
+                                      "source_version_id": document["version_id"], "content_sha256": document["content_sha256"]},
+                            )
                     finally:
                         temp_path.unlink(missing_ok=True)
-                    summary["uploaded"] += 1
-                    add = self._knowledge_request(config, "/api/knowledge/doc/add", {
-                        **self._knowledge_target(config),
-                        "doc_id": remote_id,
-                        "add_type": "tos",
-                        "tos_path": f"{config.tos_bucket}/{key}",
-                    })
-                    response_data = self._response_data(add)
-                    response_doc_id = response_data.get("doc_id") or response_data.get("docId")
-                    if response_doc_id:
-                        remote_id = self._validate_provider_doc_id(response_doc_id, source="add 响应")
-                    else:
-                        remote_id = self._validate_provider_doc_id(remote_id, source="同步请求")
+                    summary["uploaded"] += int(not exists)
+                    remote_exists = False
+                    if previous and previous_remote_id_valid:
+                        try:
+                            self._knowledge_request(config, "/api/knowledge/doc/info", {
+                                **self._knowledge_target(config), "doc_id": remote_id,
+                            })
+                            remote_exists = True
+                        except KnowledgeSyncError as exc:
+                            if exc.status_code != 404 and not exc.document_missing:
+                                raise
+                    if not remote_exists:
+                        add = self._knowledge_request(config, "/api/knowledge/doc/add", {
+                            **self._knowledge_target(config), "doc_id": remote_id,
+                            "add_type": "tos", "tos_path": f"{config.tos_bucket}/{key}",
+                        })
+                        response_data = self._response_data(add)
+                        response_doc_id = response_data.get("doc_id") or response_data.get("docId")
+                        remote_id = self._validate_provider_doc_id(response_doc_id or remote_id, source="add 响应")
                     self._wait_processed(config, remote_id)
-                    summary["registered"] += 1
+                    latest = self.catalog.get(document["document_id"])
+                    if f"{latest.doc_id}:v{latest.version}" != document["version_id"] or latest.lifecycle != "active":
+                        raise KnowledgeSyncError("录入版本已变化，保留上一发布版本，等待最新版本审批")
+                    if (latest.metadata.get("maintenance_gate") != "ready"
+                            or latest.metadata.get("maintenance_version") != latest.version
+                            or latest.metadata.get("maintenance_needs_scan") is True):
+                        raise KnowledgeSyncError("云端解析期间健康门禁已变化，保留上一发布版本")
+                    unchanged = (exists and remote_exists and previous.get("status") == "succeeded"
+                                 and previous.get("content_sha256") == document["content_sha256"])
+                    summary["unchanged" if unchanged else "registered"] += 1
                     self.store.upsert_kb_sync_object({
                         **document, "object_key": key, "remote_document_id": remote_id,
                         "status": "succeeded", "reason": None, "last_synced_at": _now(),
@@ -332,10 +375,19 @@ class ArkKnowledgeSyncer:
                             raise KnowledgeSyncError(
                                 "新旧版本共用同一 Ark 文档 ID，无法确认删除只影响旧版本；已保留远端对象并标记失败"
                             )
-                        self._knowledge_request(config, "/api/knowledge/doc/delete", {
-                            **self._knowledge_target(config), "doc_id": item["remote_document_id"],
-                        })
-                        tos_client.delete_object(config.tos_bucket, key)
+                        try:
+                            self._knowledge_request(config, "/api/knowledge/doc/info", {
+                                **self._knowledge_target(config), "doc_id": item["remote_document_id"],
+                            })
+                        except KnowledgeSyncError as exc:
+                            if exc.status_code != 404 and not exc.document_missing:
+                                raise
+                        else:
+                            self._knowledge_request(config, "/api/knowledge/doc/delete", {
+                                **self._knowledge_target(config), "doc_id": item["remote_document_id"],
+                            })
+                        # Retain version assets for history and rollback. Only the
+                        # managed remote index is retired here.
                     self.store.upsert_kb_sync_object({
                         **item, "status": "deleted", "reason": "来源文档不再满足知识库准入条件",
                         "last_synced_at": _now(),
@@ -359,3 +411,6 @@ class ArkKnowledgeSyncer:
             )
             self.store.finish_kb_sync_run(run_id, status="failed", summary=summary, error=error)
             raise KnowledgeSyncError(error) from exc
+        finally:
+            if tos_client is not None:
+                tos_client.close()
