@@ -481,6 +481,8 @@ class LocalDocumentCatalog:
                     "knowledge_raw_tos_uri",
                     "knowledge_raw_tos_sha256",
                     "knowledge_raw_tos_version_id",
+                    "knowledge_source_filename",
+                    "knowledge_source_sha256",
                 ):
                     pending_metadata.pop(key, None)
                 pending_metadata["knowledge_raw_tos_status"] = "pending_extraction"

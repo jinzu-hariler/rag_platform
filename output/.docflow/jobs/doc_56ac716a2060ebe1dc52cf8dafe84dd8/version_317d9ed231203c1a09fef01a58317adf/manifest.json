@@ -1,0 +1,1229 @@
+{
+  "document_id": "doc_56ac716a2060ebe1dc52cf8dafe84dd8",
+  "version_id": "version_317d9ed231203c1a09fef01a58317adf",
+  "version_number": 1,
+  "parent_version_id": null,
+  "is_current": true,
+  "content_sha256": "34139791617c75f0f8a8b48852f9bceb48d94cf2d35143c91f605d159411657f",
+  "media_id": "1769587226166604",
+  "placement_record_ids": [
+    "placement_b1cccf34afcf1d730f993181e0320606",
+    "placement_7454eb26e3a89d4420d6f3ca7cfe6038",
+    "placement_ce2179ce0d23c8591ecc5e85e073e5dd",
+    "placement_1558e1535175f8e63ad43c3cfc5dbb71",
+    "placement_dd40dea15b965d8301ae0c332b3240a7",
+    "placement_22814e076e2098c711d53afbe379879a",
+    "placement_ae51c91b36f60a5e8b00e78002a300c0",
+    "placement_2cba81768598a3f7eabe44e4c5bd6c0b",
+    "placement_e7e8d5eb821f78b57fc74967cb0f6672",
+    "placement_6348fbbbc66785461ead2ebefe0ad56d",
+    "placement_6ea5c9afcc70256e27a47d0dc78c3220",
+    "placement_8a12d636219b974b485606738ad0c2d6",
+    "placement_1b7738eb2fbb6b91561783a2d7eb64bc"
+  ],
+  "filename": "纽约邮报购物指南合作_NewYorkPost Commerce 2026_v3.0.pdf",
+  "created_at": "2026-12-03T03:32:45+00:00",
+  "route": {
+    "targets": [
+      "media"
+    ],
+    "confidence": "format_rule",
+    "reason": [
+      "PDF 固定进入媒体抽取逻辑"
+    ],
+    "llm_used": false
+  },
+  "extraction_status": {
+    "status": "succeeded",
+    "method": "mineru+deepseek-flash",
+    "error": null
+  },
+  "extracted_fields": [
+    {
+      "field": "media_name",
+      "value": "New York Post",
+      "evidence": "## New York Post 纽约邮报"
+    },
+    {
+      "field": "region",
+      "value": "美国（全国性媒体，用户覆盖全美，约9%来自纽约地区，91%来自纽约以外地区）",
+      "evidence": "全美覆盖：用户覆盖全美，约有9%来自纽约地区；91%来自纽约以外地区"
+    },
+    {
+      "field": "platform_website",
+      "value": "www.nypost.com",
+      "evidence": "www.nypost.com"
+    },
+    {
+      "field": "source_year",
+      "value": "2026",
+      "evidence": "COMMERCE 2026"
+    },
+    {
+      "field": "sponsorship_categories",
+      "value": "榜单展位、品牌独家文章、编辑测评与引用授权",
+      "evidence": "榜单展位 | 品牌独家文章 | 编辑测评与引用授权"
+    },
+    {
+      "field": "sponsorship_categories",
+      "value": "适合的品类：具有极强时尚属性的服装鞋帽配饰及化妆品",
+      "evidence": "适合的品类：具有极强时尚属性的服装鞋帽配饰及化妆品"
+    },
+    {
+      "field": "source_publication_date",
+      "value": "2025年12月30日",
+      "evidence": "截至2025年12月30日"
+    },
+    {
+      "field": "placement_name",
+      "value": "购物榜单中的商品推荐位 Round-up List Inclusion",
+      "evidence": "合作形式 – 购物榜单中的商品推荐位Round-up List Inclusion",
+      "placement_name": "购物榜单中的商品推荐位 Round-up List Inclusion"
+    },
+    {
+      "field": "placement_type",
+      "value": "购物榜单商品推荐位",
+      "evidence": "合作形式 – 购物榜单中的商品推荐位Round-up List Inclusion",
+      "placement_name": "购物榜单中的商品推荐位 Round-up List Inclusion"
+    },
+    {
+      "field": "Ad Duration",
+      "value": "推荐位展示有效期为30天；展示期满后榜单持续存在，但推荐位可能被关闭",
+      "evidence": "有效期：推荐位展示有效期为30天；在展示期满后，该榜单将持续存在，但该推荐位可能被关闭",
+      "placement_name": "购物榜单中的商品推荐位 Round-up List Inclusion"
+    },
+    {
+      "field": "mini_quantity",
+      "value": "一个展位里只展示一款产品",
+      "evidence": "产品数量：一个展位里只展示一款产品",
+      "placement_name": "购物榜单中的商品推荐位 Round-up List Inclusion"
+    },
+    {
+      "field": "ad_size",
+      "value": "不超过200单词+1张照片",
+      "evidence": "素材要求：不超过200单词+1张照片",
+      "placement_name": "购物榜单中的商品推荐位 Round-up List Inclusion"
+    },
+    {
+      "field": "inventory_note",
+      "value": "上线日期以订单约定为准；榜单中的排位以订单约定为准；素材截止比上线日期提前至少1周；内容由NYP编辑承担，发布前向客户提供Draft Preview，客户确认后发布",
+      "evidence": "上线日期：以订单约定为准",
+      "placement_name": "购物榜单中的商品推荐位 Round-up List Inclusion"
+    },
+    {
+      "field": "placement_name",
+      "value": "品牌独家合作形式1 – 单品短文Deal Post",
+      "evidence": "品牌独家合作形式1 – 单品短文Deal Post",
+      "placement_name": "品牌独家合作形式1 – 单品短文Deal Post"
+    },
+    {
+      "field": "placement_type",
+      "value": "品牌独家单品短文",
+      "evidence": "品牌独家合作形式1 – 单品短文Deal Post",
+      "placement_name": "品牌独家合作形式1 – 单品短文Deal Post"
+    },
+    {
+      "field": "Ad Duration",
+      "value": "发布后长期在线",
+      "evidence": "有效期：发布后长期在线",
+      "placement_name": "品牌独家合作形式1 – 单品短文Deal Post"
+    },
+    {
+      "field": "mini_quantity",
+      "value": "全文围绕一款产品",
+      "evidence": "产品数量：全文围绕一款产品",
+      "placement_name": "品牌独家合作形式1 – 单品短文Deal Post"
+    },
+    {
+      "field": "ad_size",
+      "value": "300-500单词+2张照片",
+      "evidence": "素材要求：300-500单词+2张照片",
+      "placement_name": "品牌独家合作形式1 – 单品短文Deal Post"
+    },
+    {
+      "field": "inventory_note",
+      "value": "上线日期以订单约定为准；素材截止比上线日期提前至少2周；内容由NYP编辑承担，发布前向客户提供Preview，客户确认后发布",
+      "evidence": "素材截止：比上线日期提前至少2周",
+      "placement_name": "品牌独家合作形式1 – 单品短文Deal Post"
+    },
+    {
+      "field": "placement_name",
+      "value": "品牌独家合作形式2 – 多款产品长文Dedicated Article",
+      "evidence": "品牌独家合作形式2 – 多款产品长文Dedicated Article",
+      "placement_name": "品牌独家合作形式2 – 多款产品长文Dedicated Article"
+    },
+    {
+      "field": "placement_type",
+      "value": "品牌独家多产品长文",
+      "evidence": "品牌独家合作形式2 – 多款产品长文Dedicated Article",
+      "placement_name": "品牌独家合作形式2 – 多款产品长文Dedicated Article"
+    },
+    {
+      "field": "Ad Duration",
+      "value": "发布后长期在线",
+      "evidence": "有效期：发布后长期在线",
+      "placement_name": "品牌独家合作形式2 – 多款产品长文Dedicated Article"
+    },
+    {
+      "field": "mini_quantity",
+      "value": "一篇文章内可包含多款产品",
+      "evidence": "产品数量：一篇文章内可包含多款产品",
+      "placement_name": "品牌独家合作形式2 – 多款产品长文Dedicated Article"
+    },
+    {
+      "field": "ad_size",
+      "value": "500-700单词+多张照片",
+      "evidence": "素材要求：500-700单词+多张照片",
+      "placement_name": "品牌独家合作形式2 – 多款产品长文Dedicated Article"
+    },
+    {
+      "field": "inventory_note",
+      "value": "上线日期以订单约定为准；素材截止比上线日期提前至少2周；内容由NYP编辑承担，发布前向客户提供Draft Preview，客户确认后发布",
+      "evidence": "素材截止：比上线日期提前至少2周",
+      "placement_name": "品牌独家合作形式2 – 多款产品长文Dedicated Article"
+    },
+    {
+      "field": "Ad Duration",
+      "value": "发布后长期在线；搭配1-year Digital Editorial Content Usage License，授权有效期一年",
+      "evidence": "*合作Editorial Review一定会搭配1-year Digital Editorial Content Usage License；客户可在官网及在线商城页面上引用Editorial Review内容，授权有效期一年。",
+      "placement_name": null
+    },
+    {
+      "field": "mini_quantity",
+      "value": "全文围绕一款产品",
+      "evidence": "产品数量：全文围绕一款产品",
+      "placement_name": null
+    },
+    {
+      "field": "inventory_note",
+      "value": "客户需寄送样品给NYP编辑；素材截止比上线日期提前至少3周；内容由NYP编辑承担，发布前不会向客户提供Draft Preview",
+      "evidence": "内容制作：NYP编辑承担，发布前不会向客户提供Draft Preview",
+      "placement_name": null
+    },
+    {
+      "field": "placement_name",
+      "value": "导流包（Push Notification / X Post / Newsletter Inclusion / Shopping Section Homepage Inclusion）",
+      "evidence": "以上每种合作形式都配有导流包",
+      "placement_name": "导流包（Push Notification / X Post / Newsletter Inclusion / Shopping Section Homepage Inclusion）"
+    },
+    {
+      "field": "placement_type",
+      "value": "内容导流增值包",
+      "evidence": "以上每种合作形式都配有导流包",
+      "placement_name": "导流包（Push Notification / X Post / Newsletter Inclusion / Shopping Section Homepage Inclusion）"
+    },
+    {
+      "field": "inventory_note",
+      "value": "Push Notification 在App及官网上推送推荐阅读通知；X/Twitter Post 推特导流；Newsletter Inclusion 进入每日电邮推荐阅读（如内容发布日期恰逢Prime Day/Black Friday/Cyber Monday等促销旺季，则导流有可能不包含Newsletter Inclusion）；Shopping Section Homepage Inclusion 在购物频道首页信息流内出现",
+      "evidence": "• Push Notification 在App及官网上推送推荐阅读通知",
+      "placement_name": "导流包（Push Notification / X Post / Newsletter Inclusion / Shopping Section Homepage Inclusion）"
+    },
+    {
+      "field": "placement_name",
+      "value": "探展报道、CES榜单合作",
+      "evidence": "合作形式 – 探展报道、CES榜单等",
+      "placement_name": "探展报道、CES榜单合作"
+    },
+    {
+      "field": "placement_type",
+      "value": "展会报道及榜单合作",
+      "evidence": "合作形式 – 探展报道、CES榜单等",
+      "placement_name": "探展报道、CES榜单合作"
+    },
+    {
+      "field": "inventory_note",
+      "value": "每年派出多名编辑记者报道CES大会、发布CES最佳产品榜单；2027年CES传播合作详情需尽早联系",
+      "evidence": "欲了解2027年CES传播合作详情，请尽早与我方联系。",
+      "placement_name": "探展报道、CES榜单合作"
+    },
+    {
+      "field": "placement_name",
+      "value": "主要购物季全品类主榜单中的商品展位1个,位置在前10",
+      "evidence": "主要购物季全品类主榜单中的商品展位1个,位置在前10Main Round-up List, 1x List Inclusion",
+      "placement_name": "主要购物季全品类主榜单中的商品展位1个,位置在前10"
+    },
+    {
+      "field": "placement_type",
+      "value": "榜单展位List Inclusion",
+      "evidence": "榜单展位List Inclusion",
+      "placement_name": "主要购物季全品类主榜单中的商品展位1个,位置在前10"
+    },
+    {
+      "field": "Ad Duration",
+      "value": "30-day",
+      "evidence": "30-day",
+      "placement_name": "主要购物季全品类主榜单中的商品展位1个,位置在前10"
+    },
+    {
+      "field": "placement_name",
+      "value": "品类榜单中的商品展位1个,位置前5但不在榜首",
+      "evidence": "品类榜单中的商品展位1个,位置前5但不在榜首Category Round-up List, 1x List Inclusion",
+      "placement_name": "品类榜单中的商品展位1个,位置前5但不在榜首"
+    },
+    {
+      "field": "placement_type",
+      "value": "榜单展位List Inclusion",
+      "evidence": "榜单展位List Inclusion",
+      "placement_name": "品类榜单中的商品展位1个,位置前5但不在榜首"
+    },
+    {
+      "field": "Ad Duration",
+      "value": "30-day",
+      "evidence": "30-day",
+      "placement_name": "品类榜单中的商品展位1个,位置前5但不在榜首"
+    },
+    {
+      "field": "placement_name",
+      "value": "品类榜单中的商品展位1个,位置为榜首",
+      "evidence": "品类榜单中的商品展位1个,位置为榜首Category Round-up List, 1x List Inclusion, Top Spot",
+      "placement_name": "品类榜单中的商品展位1个,位置为榜首"
+    },
+    {
+      "field": "placement_type",
+      "value": "榜单展位List Inclusion",
+      "evidence": "榜单展位List Inclusion",
+      "placement_name": "品类榜单中的商品展位1个,位置为榜首"
+    },
+    {
+      "field": "Ad Duration",
+      "value": "30-day",
+      "evidence": "30-day",
+      "placement_name": "品类榜单中的商品展位1个,位置为榜首"
+    },
+    {
+      "field": "placement_name",
+      "value": "1篇单品短文",
+      "evidence": "1篇单品短文1x Deal Post",
+      "placement_name": "1篇单品短文"
+    },
+    {
+      "field": "placement_type",
+      "value": "单品短文Deal Post",
+      "evidence": "单品短文Deal Post",
+      "placement_name": "1篇单品短文"
+    },
+    {
+      "field": "Ad Duration",
+      "value": "Long term",
+      "evidence": "Long term",
+      "placement_name": "1篇单品短文"
+    },
+    {
+      "field": "placement_name",
+      "value": "1篇品牌独占长文",
+      "evidence": "1篇品牌独占长文1x Dedicated Article",
+      "placement_name": "1篇品牌独占长文"
+    },
+    {
+      "field": "placement_type",
+      "value": "品牌长文Dedicated Article",
+      "evidence": "品牌长文**Dedicated Article",
+      "placement_name": "1篇品牌独占长文"
+    },
+    {
+      "field": "Ad Duration",
+      "value": "Long term",
+      "evidence": "Long term",
+      "placement_name": "1篇品牌独占长文"
+    },
+    {
+      "field": "placement_type",
+      "value": "产品测评Editorial Review",
+      "evidence": "产品测评***Editorial Review",
+      "placement_name": null
+    },
+    {
+      "field": "Ad Duration",
+      "value": "Long term",
+      "evidence": "Long term",
+      "placement_name": null
+    },
+    {
+      "field": "placement_type",
+      "value": "长文+测评",
+      "evidence": "长文+测评",
+      "placement_name": null
+    }
+  ],
+  "web_research": {
+    "status": "succeeded",
+    "llm_used": true,
+    "query": "多主题搜索（7 个主题）",
+    "queries": [
+      "\"New York Post\" official website media kit advertising",
+      "\"New York Post\" media kit rate card ad formats placements",
+      "\"New York Post\" audience reach circulation demographics newsletter",
+      "\"New York Post\" sponsorship advertising opportunities pricing",
+      "\"New York Post\" \"购物榜单中的商品推荐位 Round-up List Inclusion\" advertising media kit",
+      "\"New York Post\" \"购物榜单商品推荐位\" advertising media kit",
+      "\"New York Post\" \"品牌独家合作形式1 – 单品短文Deal Post\" advertising media kit"
+    ],
+    "pages": [
+      {
+        "candidate_url": "https://nypost.com/tag/advertising",
+        "final_url": "https://nypost.com/tag/advertising/",
+        "status": "fetched",
+        "status_code": 200,
+        "title": "advertising | Latest News | New York Post",
+        "fetched_at": "2026-12-03T03:32:37+00:00"
+      },
+      {
+        "candidate_url": "https://www.washingtonpost.com/wp-stat/site/mediakit/20-1090-01-General.pdf",
+        "final_url": "https://www.washingtonpost.com/wp-stat/site/mediakit/20-1090-01-General.pdf",
+        "status": "fetched",
+        "title": "output_cache_1610645567671.10.64.69.40_1610645567360_-446088310",
+        "fetched_at": "2026-12-03T03:32:40+00:00",
+        "retrieval_method": "tavily_raw_content"
+      },
+      {
+        "candidate_url": "https://careers.nypost.com/",
+        "final_url": "https://careers.nypost.com/",
+        "status": "fetched",
+        "title": "New York Post Advertising",
+        "fetched_at": "2026-12-03T03:32:35+00:00",
+        "retrieval_method": "tavily_raw_content"
+      },
+      {
+        "candidate_url": "https://ypost.tech.blog/",
+        "final_url": "https://ypost.tech.blog/",
+        "status": "fetched",
+        "status_code": 200,
+        "title": "Ypost | Y post | ny post – Ypost",
+        "fetched_at": "2026-12-03T03:32:36+00:00"
+      },
+      {
+        "candidate_url": "https://nypost.com/2026/11/27/shopping/our-editors-reveal-their-top-black-friday-sale-picks",
+        "final_url": "https://nypost.com/2026/11/27/shopping/our-editors-reveal-their-top-black-friday-sale-picks/",
+        "status": "fetched",
+        "status_code": 200,
+        "title": "Our shopping reporters reveal what's really in their Black Friday carts",
+        "fetched_at": "2026-12-03T03:32:38+00:00"
+      },
+      {
+        "candidate_url": "https://nypost.com/why-trust-post-wanted-by-new-york-post",
+        "final_url": "https://nypost.com/why-trust-post-wanted-by-new-york-post/",
+        "status": "fetched",
+        "status_code": 200,
+        "title": "Why Trust Post Wanted by the New York Post",
+        "fetched_at": "2026-12-03T03:32:37+00:00"
+      },
+      {
+        "candidate_url": "https://newscorp.com/page/3?state=new-york",
+        "final_url": "https://newscorp.com/page/3?state=new-york",
+        "status": "fetched",
+        "title": "New York Archives - Page 3 of 13 - News Corp",
+        "fetched_at": "2026-12-03T03:32:36+00:00",
+        "retrieval_method": "tavily_raw_content"
+      },
+      {
+        "candidate_url": "https://web.archive.org/web/20220116092607/http://advertising.nypost.com",
+        "final_url": "https://web.archive.org/web/20220120171445/https://advertising.nypost.com/",
+        "status": "fetched",
+        "status_code": 200,
+        "title": "The New York Post Network",
+        "fetched_at": "2026-12-03T03:32:37+00:00"
+      },
+      {
+        "candidate_url": "https://www.quora.com/How-much-does-it-cost-to-advertise-in-the-New-York-Daily-News-and-New-York-Post",
+        "final_url": "https://www.quora.com/How-much-does-it-cost-to-advertise-in-the-New-York-Daily-News-and-New-York-Post",
+        "status": "fetched",
+        "title": "How much does it cost to advertise in the New York Daily News and New York Post? - Quora",
+        "fetched_at": "2026-12-03T03:32:38+00:00",
+        "retrieval_method": "tavily_raw_content"
+      },
+      {
+        "candidate_url": "https://improvado.io/resources/new-york-times-mediakit",
+        "final_url": "https://improvado.io/resources/new-york-times-mediakit",
+        "status": "fetched",
+        "status_code": 200,
+        "title": "New York Times Media Kit",
+        "fetched_at": "2026-12-03T03:32:38+00:00"
+      },
+      {
+        "candidate_url": "https://www.gaebler.com/New+York+Post-NY-Newspaper-Advertising-Costs++8414",
+        "final_url": "https://www.gaebler.com/New+York+Post-NY-Newspaper-Advertising-Costs++8414",
+        "status": "fetched",
+        "status_code": 200,
+        "title": "New York Post - NY - Newspaper Advertising Costs",
+        "fetched_at": "2026-12-03T03:32:37+00:00"
+      },
+      {
+        "candidate_url": "https://web.archive.org/web/20170614212852/http://advertising.nypost.com",
+        "final_url": "https://web.archive.org/web/20170602212059/http://advertising.nypost.com/",
+        "status": "fetched",
+        "status_code": 200,
+        "title": "The New York Post Network",
+        "fetched_at": "2026-12-03T03:32:38+00:00"
+      }
+    ],
+    "fetch_diagnostics": [
+      {
+        "host": "careers.nypost.com",
+        "status": "fetched",
+        "reason": null,
+        "status_code": null,
+        "media_match": true,
+        "retrieval_method": "tavily_raw_content"
+      },
+      {
+        "host": "ypost.tech.blog",
+        "status": "fetched",
+        "reason": null,
+        "status_code": 200,
+        "media_match": true,
+        "retrieval_method": "http"
+      },
+      {
+        "host": "newscorp.com",
+        "status": "fetched",
+        "reason": null,
+        "status_code": null,
+        "media_match": true,
+        "retrieval_method": "tavily_raw_content"
+      },
+      {
+        "host": "nypost.com",
+        "status": "fetched",
+        "reason": null,
+        "status_code": 200,
+        "media_match": true,
+        "retrieval_method": "http"
+      },
+      {
+        "host": "nypost.com",
+        "status": "fetched",
+        "reason": null,
+        "status_code": 200,
+        "media_match": true,
+        "retrieval_method": "http"
+      },
+      {
+        "host": "www.gaebler.com",
+        "status": "fetched",
+        "reason": null,
+        "status_code": 200,
+        "media_match": true,
+        "retrieval_method": "http"
+      },
+      {
+        "host": "web.archive.org",
+        "status": "fetched",
+        "reason": null,
+        "status_code": 200,
+        "media_match": true,
+        "retrieval_method": "http"
+      },
+      {
+        "host": "nypost.com",
+        "status": "fetched",
+        "reason": null,
+        "status_code": 200,
+        "media_match": true,
+        "retrieval_method": "http"
+      },
+      {
+        "host": "www.quora.com",
+        "status": "fetched",
+        "reason": null,
+        "status_code": null,
+        "media_match": true,
+        "retrieval_method": "tavily_raw_content"
+      },
+      {
+        "host": "improvado.io",
+        "status": "fetched",
+        "reason": null,
+        "status_code": 200,
+        "media_match": true,
+        "retrieval_method": "http"
+      },
+      {
+        "host": "web.archive.org",
+        "status": "fetched",
+        "reason": null,
+        "status_code": 200,
+        "media_match": true,
+        "retrieval_method": "http"
+      },
+      {
+        "host": "www.washingtonpost.com",
+        "status": "fetched",
+        "reason": null,
+        "status_code": null,
+        "media_match": true,
+        "retrieval_method": "tavily_raw_content"
+      }
+    ],
+    "fields": [
+      {
+        "field": "kpi_metrics",
+        "value": "月独立访客 93.6MM；月页面浏览量 515MM（ComScore Media Metrix 2021年11月，New York Post Network）",
+        "source_url": "https://web.archive.org/web/20220120171445/https://advertising.nypost.com/",
+        "source_title": "The New York Post Network",
+        "fetched_at": "2026-12-03T03:32:37+00:00",
+        "evidence": "Unique Visitors 93.6 MM Page Views 515 MM Source: ComScore Media Metrix November 2021 (New York Post Network)"
+      },
+      {
+        "field": "kpi_metrics",
+        "value": "月独立访客约9000万",
+        "source_url": "https://newscorp.com/page/3?state=new-york",
+        "source_title": "New York Archives - Page 3 of 13 - News Corp",
+        "fetched_at": "2026-12-03T03:32:36+00:00",
+        "evidence": "averaging 90 million unique viewers a month"
+      },
+      {
+        "field": "kpi_metrics",
+        "value": "月独立访客超9000万",
+        "source_url": "https://newscorp.com/page/3?state=new-york",
+        "source_title": "New York Archives - Page 3 of 13 - News Corp",
+        "fetched_at": "2026-12-03T03:32:36+00:00",
+        "evidence": "averaging over 90 million unique visitors a month"
+      },
+      {
+        "field": "kpi_metrics",
+        "value": "社交视频月均播放量3.13亿次",
+        "source_url": "https://newscorp.com/page/3?state=new-york",
+        "source_title": "New York Archives - Page 3 of 13 - News Corp",
+        "fetched_at": "2026-12-03T03:32:36+00:00",
+        "evidence": "where our videos average 313 million monthly views"
+      },
+      {
+        "field": "placement_format",
+        "value": "数字广告形式：Custom Takeovers、Mobile Ads、Roadblocks、Interactive Ad Units、Real-Time Ads、Editorial Sponsorships、Cover Wraps、Custom Print Ads",
+        "source_url": "https://web.archive.org/web/20220120171445/https://advertising.nypost.com/",
+        "source_title": "The New York Post Network",
+        "fetched_at": "2026-12-03T03:32:37+00:00",
+        "evidence": "Custom Takeovers Netflix – Evil Genius Mobile Ads The 100 Roadblocks Bloomingdales Dispatch Pop TV Flack Editorial Sponsorships Mercedes-Benz Cover Wraps Pretty Woman The Musical Custom Print Ads Bacardi"
+      },
+      {
+        "field": "booking_type",
+        "value": "自助广告平台（Self-service ad platform）",
+        "source_url": "https://web.archive.org/web/20220120171445/https://advertising.nypost.com/",
+        "source_title": "The New York Post Network",
+        "fetched_at": "2026-12-03T03:32:37+00:00",
+        "evidence": "New! Learn more about our self-service ad platform. GET STARTED"
+      },
+      {
+        "field": "remark",
+        "value": "广告联系：全国印刷与数字 Scott Lareau；程序化与合作 Amanda Gomez；印刷收入/出版人 Alexa Patrick Judge；分类广告与法律公告 Caitlin Lloyd；Post Studios studios@nypost.com",
+        "source_url": "https://web.archive.org/web/20220120171445/https://advertising.nypost.com/",
+        "source_title": "The New York Post Network",
+        "fetched_at": "2026-12-03T03:32:37+00:00",
+        "evidence": "National - Print & Digital Scott Lareau slareau@nypost.com Programmatic & Partnerships Amanda Gomez agomez@nypost.com EVP Print Revenue/Publisher Alexa Patrick Judge pjudge@nypost.com Classified Ads and Legal Notices Caitlin Lloyd clloyd@nypost.com Post Studios studios@nypost.com"
+      },
+      {
+        "field": "remark",
+        "value": "广告联系：本地广告 VP Caitlin Lloyd；全国广告 VP Scott Lareau；收入运营 SVP Amanda Gomez；商务 VP Jackie Goldstein",
+        "source_url": "https://careers.nypost.com/",
+        "source_title": "New York Post Advertising",
+        "fetched_at": "2026-12-03T03:32:35+00:00",
+        "evidence": "VP, Local Advertising Caitlin Lloyd VP, National Advertising Scott Lareau SVP, Revenue Operations Amanda Gomez VP, Commerce Jackie Goldstein"
+      },
+      {
+        "field": "remark",
+        "value": "Post Studios 为 New York Post、Page Six、Decider 的in-house创意策略机构，提供多平台广告解决方案",
+        "source_url": "https://newscorp.com/page/3?state=new-york",
+        "source_title": "New York Archives - Page 3 of 13 - News Corp",
+        "fetched_at": "2026-12-03T03:32:36+00:00",
+        "evidence": "Post Studios, the in-house creative strategy agency for the New York Post, Page Six, and Decider"
+      },
+      {
+        "field": "remark",
+        "value": "Post Wanted 明确标注合作内容并披露联盟链接收益",
+        "source_url": "https://nypost.com/why-trust-post-wanted-by-new-york-post/",
+        "source_title": "Why Trust Post Wanted by the New York Post",
+        "fetched_at": "2026-12-03T03:32:37+00:00",
+        "evidence": "at Post Wanted, we clearly label partnership content and disclaim if we receive anything from our affiliate links"
+      },
+      {
+        "field": "remark",
+        "value": "New York Post 可能从联盟及广告合作中获得收入",
+        "source_url": "https://nypost.com/2026/11/27/shopping/our-editors-reveal-their-top-black-friday-sale-picks/",
+        "source_title": "Our shopping reporters reveal what's really in their Black Friday carts",
+        "fetched_at": "2026-12-03T03:32:38+00:00",
+        "evidence": "New York Post may receive revenue from affiliate and advertising partnerships for sharing this content and/or when you make a purchase."
+      },
+      {
+        "field": "remark",
+        "value": "商务团队联系人：Jackie Goldstein（VP, Commerce）、Barret Wertz（Editorial Director, Commerce）、Holly J. Coley（Commerce Deputy Editor）等",
+        "source_url": "https://nypost.com/why-trust-post-wanted-by-new-york-post/",
+        "source_title": "Why Trust Post Wanted by the New York Post",
+        "fetched_at": "2026-12-03T03:32:37+00:00",
+        "evidence": "Jackie Goldstein, Vice President, Commerce Barret Wertz, Editorial Director, Commerce Holly J. Coley, Commerce Deputy Editor"
+      },
+      {
+        "field": "remark",
+        "value": "印刷广告参考估算价约每栏英寸711美元（第三方估算，非官方报价）",
+        "source_url": "https://www.gaebler.com/New+York+Post-NY-Newspaper-Advertising-Costs++8414",
+        "source_title": "New York Post - NY - Newspaper Advertising Costs",
+        "fetched_at": "2026-12-03T03:32:37+00:00",
+        "evidence": "The newspaper's estimated ad rate is $711.00."
+      },
+      {
+        "field": "remark",
+        "value": "New York Post 广告部电话 (212) 930-8000，地址 1211 Avenue Of The Americas, New York, NY 10036-8790",
+        "source_url": "https://www.gaebler.com/New+York+Post-NY-Newspaper-Advertising-Costs++8414",
+        "source_title": "New York Post - NY - Newspaper Advertising Costs",
+        "fetched_at": "2026-12-03T03:32:37+00:00",
+        "evidence": "New York Post 1211 Avenue Of The Americas New York, NY 10036-8790 Phone: (212) 930-8000"
+      },
+      {
+        "field": "remark",
+        "value": "日发行量约724,000（第三方页面数据）",
+        "source_url": "https://www.gaebler.com/New+York+Post-NY-Newspaper-Advertising-Costs++8414",
+        "source_title": "New York Post - NY - Newspaper Advertising Costs",
+        "fetched_at": "2026-12-03T03:32:37+00:00",
+        "evidence": "The newspaper has a daily circulation of approximately 724,000."
+      },
+      {
+        "field": "remark",
+        "value": "日发行量230,634（第三方博客数据）",
+        "source_url": "https://ypost.tech.blog/",
+        "source_title": "Ypost | Y post | ny post – Ypost",
+        "fetched_at": "2026-12-03T03:32:36+00:00",
+        "evidence": "Circulation : 230,634 daily"
+      },
+      {
+        "field": "remark",
+        "value": "广告联系：Caitlin Lloyd 212.930.5753 clloyd@nypost.com；Post Studios & Creative Services Victoria Shobe studios@nypost.com",
+        "source_url": "https://ypost.tech.blog/",
+        "source_title": "Ypost | Y post | ny post – Ypost",
+        "fetched_at": "2026-12-03T03:32:36+00:00",
+        "evidence": "Advertising Caitlin Lloyd 212.930.5753 clloyd@nypost.com Post Studios & Creative Services Victoria Shobe studios@nypost.com"
+      }
+    ],
+    "placements": []
+  },
+  "tos_upload": {
+    "status": "uploaded",
+    "uri": "tos://wjz-rag/rag-agent/objects/34139791617c75f0f8a8b48852f9bceb48d94cf2d35143c91f605d159411657f/%E7%BA%BD%E7%BA%A6%E9%82%AE%E6%8A%A5%E8%B4%AD%E7%89%A9%E6%8C%87%E5%8D%97%E5%90%88%E4%BD%9C_NewYorkPost%20Commerce%202026_v3.0.pdf",
+    "console_url": "https://console.volcengine.com/tos/bucket?bucketName=wjz-rag&region=cn-beijing&prefix=rag-agent%2Fobjects%2F34139791617c75f0f8a8b48852f9bceb48d94cf2d35143c91f605d159411657f%2F%E7%BA%BD%E7%BA%A6%E9%82%AE%E6%8A%A5%E8%B4%AD%E7%89%A9%E6%8C%87%E5%8D%97%E5%90%88%E4%BD%9C_NewYorkPost+Commerce+2026_v3.0.pdf"
+  },
+  "media_package_upload": {
+    "status": "uploaded",
+    "uri": "tos://wjz-rag/docflow-media-small/media/1769587226166604/versions/version_317d9ed231203c1a09fef01a58317adf/970605fd5e2bec11c739bd5baca82ba026502c91fe6ac9eb9d7548c329369301/version_317d9ed231203c1a09fef01a58317adf.tar.gz",
+    "content_sha256": "970605fd5e2bec11c739bd5baca82ba026502c91fe6ac9eb9d7548c329369301",
+    "console_url": "https://console.volcengine.com/tos/bucket?bucketName=wjz-rag&region=cn-beijing&prefix=docflow-media-small%2Fmedia%2F1769587226166604%2Fversions%2Fversion_317d9ed231203c1a09fef01a58317adf%2F970605fd5e2bec11c739bd5baca82ba026502c91fe6ac9eb9d7548c329369301%2Fversion_317d9ed231203c1a09fef01a58317adf.tar.gz"
+  },
+  "media_package_console_url": "https://console.volcengine.com/tos/bucket?bucketName=wjz-rag&region=cn-beijing&prefix=docflow-media-small%2Fmedia%2F1769587226166604%2Fversions%2Fversion_317d9ed231203c1a09fef01a58317adf%2F970605fd5e2bec11c739bd5baca82ba026502c91fe6ac9eb9d7548c329369301%2Fversion_317d9ed231203c1a09fef01a58317adf.tar.gz",
+  "tos_console_url": "https://console.volcengine.com/tos/bucket?bucketName=wjz-rag&region=cn-beijing&prefix=rag-agent%2Fobjects%2F34139791617c75f0f8a8b48852f9bceb48d94cf2d35143c91f605d159411657f%2F%E7%BA%BD%E7%BA%A6%E9%82%AE%E6%8A%A5%E8%B4%AD%E7%89%A9%E6%8C%87%E5%8D%97%E5%90%88%E4%BD%9C_NewYorkPost+Commerce+2026_v3.0.pdf",
+  "supplement_json": {
+    "media_placement_info": [
+      {
+        "标题": null,
+        "media_id": "1769587226166604",
+        "media_name": "New York Post",
+        "region": null,
+        "platform_website": null,
+        "placement_name": "购物榜单中的商品推荐位 Round-up List Inclusion",
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": "购物榜单商品推荐位",
+        "placement_format": "数字广告形式：Custom Takeovers、Mobile Ads、Roadblocks、Interactive Ad Units、Real-Time Ads、Editorial Sponsorships、Cover Wraps、Custom Print Ads",
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": "自助广告平台（Self-service ad platform）",
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": "月独立访客 93.6MM；月页面浏览量 515MM（ComScore Media Metrix 2021年11月，New York Post Network）",
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": null,
+        "min_spend": null,
+        "Ad Duration": "推荐位展示有效期为30天；展示期满后榜单持续存在，但推荐位可能被关闭",
+        "inventory_note": "上线日期以订单约定为准；榜单中的排位以订单约定为准；素材截止比上线日期提前至少1周；内容由NYP编辑承担，发布前向客户提供Draft Preview，客户确认后发布",
+        "editorial_restriction": null,
+        "mini_quantity": "一个展位里只展示一款产品",
+        "max_quantity": null,
+        "remark": "广告联系：全国印刷与数字 Scott Lareau；程序化与合作 Amanda Gomez；印刷收入/出版人 Alexa Patrick Judge；分类广告与法律公告 Caitlin Lloyd；Post Studios studios@nypost.com",
+        "marketing_purpose": null,
+        "ad_size": "不超过200单词+1张照片",
+        "unit_price(net_price)": null,
+        "discount_rate": null,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      },
+      {
+        "标题": null,
+        "media_id": "1769587226166604",
+        "media_name": "New York Post",
+        "region": null,
+        "platform_website": null,
+        "placement_name": "品牌独家合作形式1 – 单品短文Deal Post",
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": "品牌独家单品短文",
+        "placement_format": "数字广告形式：Custom Takeovers、Mobile Ads、Roadblocks、Interactive Ad Units、Real-Time Ads、Editorial Sponsorships、Cover Wraps、Custom Print Ads",
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": "自助广告平台（Self-service ad platform）",
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": "月独立访客 93.6MM；月页面浏览量 515MM（ComScore Media Metrix 2021年11月，New York Post Network）",
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": null,
+        "min_spend": null,
+        "Ad Duration": "发布后长期在线",
+        "inventory_note": "上线日期以订单约定为准；素材截止比上线日期提前至少2周；内容由NYP编辑承担，发布前向客户提供Preview，客户确认后发布",
+        "editorial_restriction": null,
+        "mini_quantity": "全文围绕一款产品",
+        "max_quantity": null,
+        "remark": "广告联系：全国印刷与数字 Scott Lareau；程序化与合作 Amanda Gomez；印刷收入/出版人 Alexa Patrick Judge；分类广告与法律公告 Caitlin Lloyd；Post Studios studios@nypost.com",
+        "marketing_purpose": null,
+        "ad_size": "300-500单词+2张照片",
+        "unit_price(net_price)": null,
+        "discount_rate": null,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      },
+      {
+        "标题": null,
+        "media_id": "1769587226166604",
+        "media_name": "New York Post",
+        "region": null,
+        "platform_website": null,
+        "placement_name": "品牌独家合作形式2 – 多款产品长文Dedicated Article",
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": "品牌独家多产品长文",
+        "placement_format": "数字广告形式：Custom Takeovers、Mobile Ads、Roadblocks、Interactive Ad Units、Real-Time Ads、Editorial Sponsorships、Cover Wraps、Custom Print Ads",
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": "自助广告平台（Self-service ad platform）",
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": "月独立访客 93.6MM；月页面浏览量 515MM（ComScore Media Metrix 2021年11月，New York Post Network）",
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": null,
+        "min_spend": null,
+        "Ad Duration": "发布后长期在线",
+        "inventory_note": "上线日期以订单约定为准；素材截止比上线日期提前至少2周；内容由NYP编辑承担，发布前向客户提供Draft Preview，客户确认后发布",
+        "editorial_restriction": null,
+        "mini_quantity": "一篇文章内可包含多款产品",
+        "max_quantity": null,
+        "remark": "广告联系：全国印刷与数字 Scott Lareau；程序化与合作 Amanda Gomez；印刷收入/出版人 Alexa Patrick Judge；分类广告与法律公告 Caitlin Lloyd；Post Studios studios@nypost.com",
+        "marketing_purpose": null,
+        "ad_size": "500-700单词+多张照片",
+        "unit_price(net_price)": null,
+        "discount_rate": null,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      },
+      {
+        "标题": null,
+        "media_id": "1769587226166604",
+        "media_name": "New York Post",
+        "region": null,
+        "platform_website": null,
+        "placement_name": null,
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": null,
+        "placement_format": "数字广告形式：Custom Takeovers、Mobile Ads、Roadblocks、Interactive Ad Units、Real-Time Ads、Editorial Sponsorships、Cover Wraps、Custom Print Ads",
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": "自助广告平台（Self-service ad platform）",
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": "月独立访客 93.6MM；月页面浏览量 515MM（ComScore Media Metrix 2021年11月，New York Post Network）",
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": null,
+        "min_spend": null,
+        "Ad Duration": "发布后长期在线；搭配1-year Digital Editorial Content Usage License，授权有效期一年",
+        "inventory_note": "客户需寄送样品给NYP编辑；素材截止比上线日期提前至少3周；内容由NYP编辑承担，发布前不会向客户提供Draft Preview",
+        "editorial_restriction": null,
+        "mini_quantity": "全文围绕一款产品",
+        "max_quantity": null,
+        "remark": "广告联系：全国印刷与数字 Scott Lareau；程序化与合作 Amanda Gomez；印刷收入/出版人 Alexa Patrick Judge；分类广告与法律公告 Caitlin Lloyd；Post Studios studios@nypost.com",
+        "marketing_purpose": null,
+        "ad_size": null,
+        "unit_price(net_price)": null,
+        "discount_rate": null,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      },
+      {
+        "标题": null,
+        "media_id": "1769587226166604",
+        "media_name": "New York Post",
+        "region": null,
+        "platform_website": null,
+        "placement_name": "导流包（Push Notification / X Post / Newsletter Inclusion / Shopping Section Homepage Inclusion）",
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": "内容导流增值包",
+        "placement_format": "数字广告形式：Custom Takeovers、Mobile Ads、Roadblocks、Interactive Ad Units、Real-Time Ads、Editorial Sponsorships、Cover Wraps、Custom Print Ads",
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": "自助广告平台（Self-service ad platform）",
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": "月独立访客 93.6MM；月页面浏览量 515MM（ComScore Media Metrix 2021年11月，New York Post Network）",
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": null,
+        "min_spend": null,
+        "Ad Duration": null,
+        "inventory_note": "Push Notification 在App及官网上推送推荐阅读通知；X/Twitter Post 推特导流；Newsletter Inclusion 进入每日电邮推荐阅读（如内容发布日期恰逢Prime Day/Black Friday/Cyber Monday等促销旺季，则导流有可能不包含Newsletter Inclusion）；Shopping Section Homepage Inclusion 在购物频道首页信息流内出现",
+        "editorial_restriction": null,
+        "mini_quantity": null,
+        "max_quantity": null,
+        "remark": "广告联系：全国印刷与数字 Scott Lareau；程序化与合作 Amanda Gomez；印刷收入/出版人 Alexa Patrick Judge；分类广告与法律公告 Caitlin Lloyd；Post Studios studios@nypost.com",
+        "marketing_purpose": null,
+        "ad_size": null,
+        "unit_price(net_price)": null,
+        "discount_rate": null,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      },
+      {
+        "标题": null,
+        "media_id": "1769587226166604",
+        "media_name": "New York Post",
+        "region": null,
+        "platform_website": null,
+        "placement_name": "探展报道、CES榜单合作",
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": "展会报道及榜单合作",
+        "placement_format": "数字广告形式：Custom Takeovers、Mobile Ads、Roadblocks、Interactive Ad Units、Real-Time Ads、Editorial Sponsorships、Cover Wraps、Custom Print Ads",
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": "自助广告平台（Self-service ad platform）",
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": "月独立访客 93.6MM；月页面浏览量 515MM（ComScore Media Metrix 2021年11月，New York Post Network）",
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": null,
+        "min_spend": null,
+        "Ad Duration": null,
+        "inventory_note": "每年派出多名编辑记者报道CES大会、发布CES最佳产品榜单；2027年CES传播合作详情需尽早联系",
+        "editorial_restriction": null,
+        "mini_quantity": null,
+        "max_quantity": null,
+        "remark": "广告联系：全国印刷与数字 Scott Lareau；程序化与合作 Amanda Gomez；印刷收入/出版人 Alexa Patrick Judge；分类广告与法律公告 Caitlin Lloyd；Post Studios studios@nypost.com",
+        "marketing_purpose": null,
+        "ad_size": null,
+        "unit_price(net_price)": null,
+        "discount_rate": null,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      },
+      {
+        "标题": null,
+        "media_id": "1769587226166604",
+        "media_name": "New York Post",
+        "region": null,
+        "platform_website": null,
+        "placement_name": "主要购物季全品类主榜单中的商品展位1个,位置在前10",
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": "榜单展位List Inclusion",
+        "placement_format": "数字广告形式：Custom Takeovers、Mobile Ads、Roadblocks、Interactive Ad Units、Real-Time Ads、Editorial Sponsorships、Cover Wraps、Custom Print Ads",
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": "自助广告平台（Self-service ad platform）",
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": "月独立访客 93.6MM；月页面浏览量 515MM（ComScore Media Metrix 2021年11月，New York Post Network）",
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": null,
+        "min_spend": null,
+        "Ad Duration": "30-day",
+        "inventory_note": null,
+        "editorial_restriction": null,
+        "mini_quantity": null,
+        "max_quantity": null,
+        "remark": "广告联系：全国印刷与数字 Scott Lareau；程序化与合作 Amanda Gomez；印刷收入/出版人 Alexa Patrick Judge；分类广告与法律公告 Caitlin Lloyd；Post Studios studios@nypost.com",
+        "marketing_purpose": null,
+        "ad_size": null,
+        "unit_price(net_price)": null,
+        "discount_rate": null,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      },
+      {
+        "标题": null,
+        "media_id": "1769587226166604",
+        "media_name": "New York Post",
+        "region": null,
+        "platform_website": null,
+        "placement_name": "品类榜单中的商品展位1个,位置前5但不在榜首",
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": "榜单展位List Inclusion",
+        "placement_format": "数字广告形式：Custom Takeovers、Mobile Ads、Roadblocks、Interactive Ad Units、Real-Time Ads、Editorial Sponsorships、Cover Wraps、Custom Print Ads",
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": "自助广告平台（Self-service ad platform）",
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": "月独立访客 93.6MM；月页面浏览量 515MM（ComScore Media Metrix 2021年11月，New York Post Network）",
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": null,
+        "min_spend": null,
+        "Ad Duration": "30-day",
+        "inventory_note": null,
+        "editorial_restriction": null,
+        "mini_quantity": null,
+        "max_quantity": null,
+        "remark": "广告联系：全国印刷与数字 Scott Lareau；程序化与合作 Amanda Gomez；印刷收入/出版人 Alexa Patrick Judge；分类广告与法律公告 Caitlin Lloyd；Post Studios studios@nypost.com",
+        "marketing_purpose": null,
+        "ad_size": null,
+        "unit_price(net_price)": null,
+        "discount_rate": null,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      },
+      {
+        "标题": null,
+        "media_id": "1769587226166604",
+        "media_name": "New York Post",
+        "region": null,
+        "platform_website": null,
+        "placement_name": "品类榜单中的商品展位1个,位置为榜首",
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": "榜单展位List Inclusion",
+        "placement_format": "数字广告形式：Custom Takeovers、Mobile Ads、Roadblocks、Interactive Ad Units、Real-Time Ads、Editorial Sponsorships、Cover Wraps、Custom Print Ads",
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": "自助广告平台（Self-service ad platform）",
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": "月独立访客 93.6MM；月页面浏览量 515MM（ComScore Media Metrix 2021年11月，New York Post Network）",
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": null,
+        "min_spend": null,
+        "Ad Duration": "30-day",
+        "inventory_note": null,
+        "editorial_restriction": null,
+        "mini_quantity": null,
+        "max_quantity": null,
+        "remark": "广告联系：全国印刷与数字 Scott Lareau；程序化与合作 Amanda Gomez；印刷收入/出版人 Alexa Patrick Judge；分类广告与法律公告 Caitlin Lloyd；Post Studios studios@nypost.com",
+        "marketing_purpose": null,
+        "ad_size": null,
+        "unit_price(net_price)": null,
+        "discount_rate": null,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      },
+      {
+        "标题": null,
+        "media_id": "1769587226166604",
+        "media_name": "New York Post",
+        "region": null,
+        "platform_website": null,
+        "placement_name": "1篇单品短文",
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": "单品短文Deal Post",
+        "placement_format": "数字广告形式：Custom Takeovers、Mobile Ads、Roadblocks、Interactive Ad Units、Real-Time Ads、Editorial Sponsorships、Cover Wraps、Custom Print Ads",
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": "自助广告平台（Self-service ad platform）",
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": "月独立访客 93.6MM；月页面浏览量 515MM（ComScore Media Metrix 2021年11月，New York Post Network）",
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": null,
+        "min_spend": null,
+        "Ad Duration": "Long term",
+        "inventory_note": null,
+        "editorial_restriction": null,
+        "mini_quantity": null,
+        "max_quantity": null,
+        "remark": "广告联系：全国印刷与数字 Scott Lareau；程序化与合作 Amanda Gomez；印刷收入/出版人 Alexa Patrick Judge；分类广告与法律公告 Caitlin Lloyd；Post Studios studios@nypost.com",
+        "marketing_purpose": null,
+        "ad_size": null,
+        "unit_price(net_price)": null,
+        "discount_rate": null,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      },
+      {
+        "标题": null,
+        "media_id": "1769587226166604",
+        "media_name": "New York Post",
+        "region": null,
+        "platform_website": null,
+        "placement_name": "1篇品牌独占长文",
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": "品牌长文Dedicated Article",
+        "placement_format": "数字广告形式：Custom Takeovers、Mobile Ads、Roadblocks、Interactive Ad Units、Real-Time Ads、Editorial Sponsorships、Cover Wraps、Custom Print Ads",
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": "自助广告平台（Self-service ad platform）",
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": "月独立访客 93.6MM；月页面浏览量 515MM（ComScore Media Metrix 2021年11月，New York Post Network）",
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": null,
+        "min_spend": null,
+        "Ad Duration": "Long term",
+        "inventory_note": null,
+        "editorial_restriction": null,
+        "mini_quantity": null,
+        "max_quantity": null,
+        "remark": "广告联系：全国印刷与数字 Scott Lareau；程序化与合作 Amanda Gomez；印刷收入/出版人 Alexa Patrick Judge；分类广告与法律公告 Caitlin Lloyd；Post Studios studios@nypost.com",
+        "marketing_purpose": null,
+        "ad_size": null,
+        "unit_price(net_price)": null,
+        "discount_rate": null,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      },
+      {
+        "标题": null,
+        "media_id": "1769587226166604",
+        "media_name": "New York Post",
+        "region": null,
+        "platform_website": null,
+        "placement_name": null,
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": "产品测评Editorial Review",
+        "placement_format": "数字广告形式：Custom Takeovers、Mobile Ads、Roadblocks、Interactive Ad Units、Real-Time Ads、Editorial Sponsorships、Cover Wraps、Custom Print Ads",
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": "自助广告平台（Self-service ad platform）",
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": "月独立访客 93.6MM；月页面浏览量 515MM（ComScore Media Metrix 2021年11月，New York Post Network）",
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": null,
+        "min_spend": null,
+        "Ad Duration": "Long term",
+        "inventory_note": null,
+        "editorial_restriction": null,
+        "mini_quantity": null,
+        "max_quantity": null,
+        "remark": "广告联系：全国印刷与数字 Scott Lareau；程序化与合作 Amanda Gomez；印刷收入/出版人 Alexa Patrick Judge；分类广告与法律公告 Caitlin Lloyd；Post Studios studios@nypost.com",
+        "marketing_purpose": null,
+        "ad_size": null,
+        "unit_price(net_price)": null,
+        "discount_rate": null,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      },
+      {
+        "标题": null,
+        "media_id": "1769587226166604",
+        "media_name": "New York Post",
+        "region": null,
+        "platform_website": null,
+        "placement_name": null,
+        "placement_id": null,
+        "page_position": null,
+        "Media Resources Type": null,
+        "hyperlink": null,
+        "placement_type": "长文+测评",
+        "placement_format": "数字广告形式：Custom Takeovers、Mobile Ads、Roadblocks、Interactive Ad Units、Real-Time Ads、Editorial Sponsorships、Cover Wraps、Custom Print Ads",
+        "page_type": null,
+        "page_url_example": null,
+        "demo": null,
+        "booking_type": "自助广告平台（Self-service ad platform）",
+        "exclusivity": null,
+        "third_party_tracking": null,
+        "kpi_type（可多选）": null,
+        "kpi_metrics": "月独立访客 93.6MM；月页面浏览量 515MM（ComScore Media Metrix 2021年11月，New York Post Network）",
+        "kpi_value": null,
+        "pricing_model": null,
+        "rate_card": null,
+        "min_spend": null,
+        "Ad Duration": "Long term",
+        "inventory_note": null,
+        "editorial_restriction": null,
+        "mini_quantity": null,
+        "max_quantity": null,
+        "remark": "广告联系：全国印刷与数字 Scott Lareau；程序化与合作 Amanda Gomez；印刷收入/出版人 Alexa Patrick Judge；分类广告与法律公告 Caitlin Lloyd；Post Studios studios@nypost.com",
+        "marketing_purpose": null,
+        "ad_size": null,
+        "unit_price(net_price)": null,
+        "discount_rate": null,
+        "currency": null,
+        "shelf_status": null,
+        "tax_rate": null
+      }
+    ],
+    "publication_date": {
+      "value": "2025年12月30日",
+      "source": "uploaded_file",
+      "evidence": "截至2025年12月30日"
+    }
+  },
+  "processed_markdown": "COMMERCE 2026\n\n榜单展位 | 品牌独家文章 | 编辑测评与引用授权\n\n## New York Post 纽约邮报\n\nwww.nypost.com\n\n1801年创刊于纽约，后逐渐发展成为读者遍布全美的全国性媒体——以月独立访问人数计算，New York Post是美国第四大新闻媒体（排名详见右图）。\n\nNew York Post以报道美国国内新闻、娱乐及名人新闻（PageSix和Entertainment频道）、体育赛事（Sports频道），购物指南（Shopping频道）而闻名全美。\n\n网站月独立访问人数为7750万，网站用户家庭平均收入11.3万美元。\n\n网站用户男性/女性：45%/55%。\n\n全美覆盖：用户覆盖全美，约有9%来自纽约地区；91%来自纽约以外地区，其中新泽西州、加州、德州、佛州、康涅狄克州、宾夕法尼亚州都属于用户分布多的地区。\n\n社交平台粉丝数（截至2025年12月30日）\n\n• nypost@Tiktok - 340万\n\n• nypost@Facebook - 720万\n\n• nypost@Instagram - 210万\n\n• nypost@Twitter - 350万\n\n• nypost@Youtube – 233万\n\n## TOP DIGITAL NEWS MEDIA BRANDS\n\nCW\n\n![](images/c65329a3b6ec2450e0e8a93bb47854308131e9edc3d988d76680aed2182f6877.jpg)\n\nUnique Visitors\n\n106.8MM\n\nThe New York Times\n\nPOST DIGITAL NETWORK NEW YORK POST\n\n100.4MM\n\nThe Washington Past\n\nTHE WALL STREET JOURNAL. | BARRON'S GROUP\n\nDaily Mail\n\n97.9MM\n\n75.6MM\n\n45.7MM\n\n44.4MM\n\n34.4MM\n\nJune 26, 2026 | 8:42pm\n\n![](images/a9c9926ce959d7f0421026af64baa54442af783acac13a2f64d1414eb7419ee2.jpg)  \nAmazon Prime Day is back! The New York Post Shopping team is tracking the best deals on tried and tested products. Post-reader favorites and lowest prices of the vear. Don't wait for Black Friday — you can already score major discounts on top kids toys, sell-out-risk viral products, the hottest tech and more\n\nNEW YORK POST\n\n## PRIMEDAY\n\n![](images/5ea19e9ef2da62a31e56fdabd621ee0a33f08114f312141a15c92ad45247d30b.jpg)  \nAmazon Prime Day is over, but these 101+ of the best deals are still live\n\n![](images/512ea297eb3d94e9610ddbe2d5fb31f3fb7449086d02e3bdcff8080cfa8e0d29.jpg)\n\n![](images/8fe756345b5681bef18337890d8c025138721360dfc62703be7ef2bab0b90a63.jpg)  \nLIVE Shop the 187+ best 4tho July deals to celebrate America's \"biggest birthday  \nDon't worry,mygo-to COSRX snail mucin with 100K+ravereviewsis stil on sale after Prime Day\n\n![](images/4810032f72a2c7e29e1fce0572d185d3fb11863f877a38f35b82e6c5a6bd3876.jpg)  \nBryan Johnson claims travelis'barbaric'on the body, but wearing this may blunt the effects\n\nSHOPOUREDITOR'S TOP PICKS  \n![](images/17c9ad2373243eff2e380b5f0227a8a1e485c5434237dde51b5d0710c534bdfe.jpg)\n\n![](images/d535ca8306b3d90ce896d6a3996aa4b28670d3b93729952e5d204f0e13616549.jpg)  \nBISSELL Little Green Portable Cleaner\n\n![](images/705d6f9fd1ba335254dbfac5bd0e14d6e361802c2532c78e267e8596bd87bfeb.jpg)  \nDon't let ate\" in the name foo 554:99 \\$74.99  \nApple deals don't come around 5129:00\\$89.00  \nAmazon Kindle Paperwhite 16GB  \nBUYNOW  \n5159.99 \\$124.99\n\n## THELATEST\n\n![](images/adee883dab7886c09d677f3118172ca7e1e10e681499806a9003e25093f75d08.jpg)  \nI'll admit,Ido love the jelly shoes trend - and these are 33% off on Amazon after Prime Day June 29, 2026 | 8:26am  \nIwas a traveleditor and still packed like anidiot untilI found this \\$19 extended Prime Day secret (not kidding)\n\n![](images/9ee7f0c530e45e6646657f556b661808bcf7af4f6cc8d114258e82bda2935a1d.jpg)  \nMy gut test told me to skip veggies— but 'm not skipping Grüns at 30% off post-Prime Day\n\n![](images/2592e95b84bd71a9b749602e64e17a9ce273fc04cba9a8d735de05ec31b42b8f.jpg)\n\n![](images/d020f1ea5805c666565b6b0a73ce42ee4e73bcbde8e9d9f3d73c903eb97918d4.jpg)  \nPutt your money to good use with these extended Prime Day golf deals you don't want to miss  \nYou're notugly, youjust missed Prime Day beauty sales— here are 29 extended deals to add to cart Jupe 27. 2020 1 12:10pm\n\n![](images/e4f68b07701c4dd0a6a57999d52b2361cd996c592e21a4f25deb136d7bda7f91.jpg)\n\n![](images/48426f8d45b22c07394ff7bfd94f90011268403a3aa2fae9926880817fcb88c1.jpg)\n\n![](images/041e7f2bce0aa1b1a69c1acbe1b86aafd65a91997408bd52996cde1837d91e17.jpg)\n\n![](images/bd8416ab2698847be56721dc3477945dae5e83ea65c2094a608a59ecee0774dd.jpg)\n\n![](images/c49add46d68d723dcdcaee9a212deeca3d44e7c1c542e299501ceae285cbcd22.jpg)\n\n![](images/d1f1718b8a09360869c390f8b1dbbb0dc4a4c3db49cf60c3691de581b66e34d9.jpg)\n\n![](images/bb85f76a2174742c9f082642b3a24440f1486a52b8697d6a1e628c15782c074a.jpg)\n\n![](images/c58e51c259eb1389e64f125385e0d9200e2def6b8435b346bf5c4f1d222fe55b.jpg)  \nImpulse purchase or just smart? This compact travelsteameris 23% for Prime Day — rightin time for vacation travel\n\n![](images/b5d68b8026a88bb79541ffc588a44f5aa567fa05c4c85587e38fbbb8192e0795.jpg)\n\n![](images/a56a48e9c25cd70bdaeb095e31ca85d1b139ab2966acf43db0870d4f9cfdb3f3.jpg)\n\nJune 26, 2026 | 10:42pm\n\n![](images/229170e044ec49ac506af15ae08bd226cc16a7f2ab58251bdd40412485222701.jpg)\n\n![](images/26ba777b0d14c0cfb491d971ffe68a7da81e1654becdb89dd4942e502370ba70.jpg)\n\n![](images/c32d72acd6fa003ab81be6556cffbee8bdc9811fc3a6cdd3ab61402009b32c1c.jpg)  \nThe electrolytes I've been drinking for years are 20% off for Prime Day June 26, 2025 10:15pm  \nPrime Day laptop deals are powering down soon, so shop these before they disappear  \nClock's ticking: 14 underrated Prime Day day 4 deals to bag before midnight June 20, 2026  8:22pm  \nListen up, Prime Day headphone deals are ringing - Airpods, Beats, more our writers love June 26, 2026 | 8:02pm  \nPrime Day clothing deals include Michael Kors, Free People and Levi's: 93+ faves and counting!  \nKeep it 100: You won't believe these 67+ Amazon Prime Day deals under \\$100  \nJune 26, 2026 | 6:50pm  \nYou're going to want to press play on these Prime Day 4K Blu-ray deals June 26. 2026 | 6:13pm  \nInflation who? We just found 63+ under-\\$25 Prime Day deals on essentials you can't live without June 26, 2026 | 5:11pm\n\nThe thermal brush making waves in hair careis 36% off for Prime Day — hurry, sale almost over\n\nJune 26, 2026 | 9:50pm\n\nKeep your drinks cold and your wallet happy with YETI deals up to 30% off June 26, 2026 | 9:39pm\n\nDon't fight it (or wait): 43+ Amazon Prime Day deals worth the splurge on the last day of Prime Day\n\n![](images/86a6f66a783beb01d0b82a2a5ffbedb746883a1eaf94a61c968d4c4625d00818.jpg)\n\n![](images/c7576928faa3b80329cda4d22819f7c657969c4827c67ec27849ec65664e14a1.jpg)\n\n![](images/5518ca13a35558bc1dca6e28a715e324b62fc378901c0196ba9ab0ac388e62fa.jpg)\n\n![](images/e16c49c4598c7489fc5dd8007f0905bb794a991e0f75fb3502626ca633aacf3e.jpg)\n\n![](images/e31ae8cab7e4a6533f964ccbe2c1120c203c10b94f777e0da5cac3f36e44f3f8.jpg)\n\n![](images/d004a6053494af04aeaebf7314d47ac3ebb7f0eee6710e58b8d0878292665478.jpg)\n\n![](images/5d88e9e69889c27363552d2044b6d3b8e2535e29c0adad96fcc1bba352b3374d.jpg)\n\npatches for you\n\n![](images/faad38c13fbdc203679b62d7d9cd11a9683db8a4450de8ab7461eb1a4bb4e2fe.jpg)\n\n![](images/1d3b4e44999404456d4a1f408bc0908aecbb6fc6757054a621ead41ff3ddcea1.jpg)\n\n![](images/1f798dcc9be349f6f852b02d496c19b95173c7c16031c5ce3abd457583cddd39.jpg)  \nYour carpet texted — it needs you to grab these extended Prime Day vacuum deals while theylast  \nExtended Apple Prime Day deals: Siriously low prices on AirPods, iPads,  \nPrime Day is over, but Audible's deal is still going strong — Get 3 months and \\$20forfree  \nFLOORED! Amazon slashed the price of my 'holy grail' Miele vacuum in this rare Prime Day deal  \nIt's your last chance to shop these showstopping Prime Day TV deals Jane 26. 2006 110:57pm  \nImpulse purchase or just smart? This compact travelsteameris 23% for Prime Day — right in time for vacation travel\n\nStretch, sweat, squat: 39+ extended Prime Day fitness deals that you can still lift\n\nBrew your coffee with a side of whimsy for under \\$100 with this extended Prime Day Nespresso deal\n\nThe beat goes on with this extended Prime Day headphones deal June 27. 2006 19:30mm\n\n# 合作形式 – 购物榜单中的商品推荐位Round-up List Inclusion\n\n## 两大类榜单\n\n• 所有主要购物季Best Deals全品类榜单 - SpringSales/PresidentialDay/MemorialDay/Mother’sDay/SummerPD/BTS/PD/BF/CM/ChristmasGifts/Valentine’sDay… (点击这里查看2026 Summer Prime Day榜单汇总）\n\n• 在重大购物季及年中多次更新的品类榜单 - Bedding&Mattress/TravelEsstential/ PetsEsstential/GardenEsstentials/AirConditions/LawnMowers/TrainingEquipment…\n\n有效期：推荐位展示有效期为30天；在展示期满后，该榜单将持续存在，但该推荐位可能被关闭\n\n上线日期：以订单约定为准\n\n榜单中的排位：以订单约定为准\n\n产品数量：一个展位里只展示一款产品\n\n素材要求：不超过200单词+1张照片\n\n素材截止：比上线日期提前至少1周\n\n内容制作：NYP编辑承担，在发布前向客户提供Draft Preview，在客户确认后发布\n\n![](images/5c13ea5fa3323b44049e81d0fde88c5667a25993124bfa1db89af4a27ebbd7b8.jpg)\n\n![](images/c2c9acbd49234d7e31b3237efcb4c9c1119c4689424410256f6bbbbf457aff69.jpg)\n\nSHOPPING\n\n# Sihoo Doro C300 Pro V2: A New Standard in Ergonomic Comfort\n\nBy Emma Sutton-Williams\n\nPublished May 18, 2026, 8:45 p.m. ET\n\n![](images/890bfa77420fa025ec147682bcd6ea89dfa73d9409054190b9d98624769a0406.jpg)\n\nG Add The New York Post on Google\n\nNew York Post may receive revenue from affiliate and advertising partnerships for sharing this content and/or when you make a purchase.\n\nSihoo, the brand known for its high-end ergonomic chairs, is drawing attention again with the upqraded Sihoo Doro C300 Pro V2. Designed to provide adaptive full-body support throughout long workdays, the chair combines ergonomic innovation with a more accessible price point through an additional exclusive discount code\n\nSihoo integrates Smart Weight-Sensing and Adaptive Lumbar Support across its more accessible tiers This real posture philosophy gives the chair its support as you shift, lean, or recline throughout a long workday, rather than just supporting you in one fixed, upright position\n\n## 品牌独家合作形式1 – 单品短文Deal Post\n\n有效期：发布后长期在线\n\n上线日期：以订单约定为准\n\n产品数量：全文围绕一款产品\n\n素材要求：300-500单词+2张照片\n\n素材截止：比上线日期提前至少2周\n\n内容制作：NYP编辑承担，在发布前向客户提供Preview，在客户确认后发布\n\n## 品牌独家合作形式2 – 多款产品长文Dedicated Article\n\n有效期：发布后长期在线\n\n上线日期：以订单约定为准\n\n产品数量：一篇文章内可包含多款产品\n\n素材要求：500-700单词+多张照片\n\n素材截止：比上线日期提前至少2周\n\n内容制作：NYP编辑承担，在发布前向客户提供Draft Preview，在客户确认后发布\n\n案例：NatureAids 营养软糖 / Sihoo 人体工学椅 / RedMagic游戏性能手机 / Dreame蒸汽拖把 / X-sense烟雾报警器 / Beatbot泳池机器人 / Roborock 扫地机器人 / Waterdrop 净水器 / Hypershell 人体外骨骼 / Huanuo屏幕支架……更多品类案例请联系我方提供\n\n![](images/b029bb66c55d0e66790045fd74040355d89b950930ecb10965d72079927dcd6c.jpg)\n\n![](images/0132e3ef2417068726c59cc23e0b0638069ee553ad3a2674a85507f46cd89f0c.jpg)\n\n![](images/fad9abdb10c90e1c8adfdd459ca94ce11b31a18cf17ab1c1a52a442a67f91cf4.jpg)\n\nThis tool teaches you how to make the most of your Al prompts...\n\nThis \\$30 PDF Converter & Editor tool will come in handy way..\n\nI report on Amazon deals 24/7, and these gloves have the...\n\nTake \\$400 off a 13-inch iPad Pro before the deal goes away\n\n![](images/9b632ddcc12a3b026a7b2be17655191b4548e9fd53f3ef199ede834759091271.jpg)\n\nSHOPPING\n\n## Conquer new terrain with the Hypershell X Ultra AI Exoskeleton\n\nBy Emma Sutton-Wiliams Published Sep. 15, 2025, 3:46 p m. F7\n\n![](images/15e3d43532dcef04d7b9fe7b1e68ce6b460565922eb968e6c41b6552e196acda.jpg)\n\n![](images/c6aadef4d3e679070759d57f47fac38457649e5cc2db511cec9929403467de5b.jpg)\n\nImagine a world where every ste your body keeps up with your am Hypershell X Ultra, the world's be\n\nPlanning a trip to the end of the w Mount Everest or traveling to Anta\n\n![](images/004ccf0cdc4c52fbd3b30292eaf67f152ba8f831c73ce5d3057c6199ab32ecd4.jpg)\n\nThis exoskeleton empowers you feel confident in your new abilitie exploring new city streets.\n\nAt the core of the Hypershell X U horsepower to reduce physical e compared to moving without this\n\n![](images/dfd51af092d0e3156d0cc604ccd0554ef083b2e9815d7307ec1d46751806706b.jpg)\n\n## nypost·Following Paid partnership Original audio\n\n![](images/c025c83c1af4494772cb955b20d4d7e9561411ad038b4e2bc70694994c13a5c8.jpg)\n\n## nypost24w\n\nOur editors tested the @hypershell.tech exoskeleton—an Al-powered wearable designed to enhance body movement and deliver precise support exactly when and where you need it—and we were shocked by its power and efficiency. Learn more and check out our full review at the link in our bio. #Sponsored See translation\n\n## 合作形式 – 编辑测评&测评内容引用授权\\*Editorial Review\n\n有效期：发布后长期在线\n\n上线日期：以订单约定为准\n\n产品数量：全文围绕一款产品\n\n素材要求：客户需寄送样品给NYP编辑，素材包括但不限于产品介绍及照片\n\n素材截止：比上线日期提前至少3周\n\n内容制作：NYP编辑承担，发布前不会向客户提供Draft Preview\n\n\\*合作Editorial Review一定会搭配1-year Digital Editorial Content Usage License；客户可在官网及在线商城页面上引用Editorial Review内容，授权有效期一年。\n\n可在基础套餐上升级IGReel发布，IG Reel由NYP编辑出场演示并介绍产品，发布账号为NYP主账号。\n\n案例：Beatbot 泳池机器人 / Waterdrop 净水器 / Roborock 扫地机器人 / Reolink 安全摄像头 / / Dreame 扫地机器人 / Ulike 脱毛仪 / Hypershell 人体外骨骼……\n\n更多品类案例请联系我方提供\n\nReaches over 3.7M follower)\n\n## 以上每种合作形式都配有导流包\n\n• Push Notification 在App及官网上推送推荐阅读通知\n\n• X/Twitter Post 推特导流\n\n• Newsletter Inclusion 进入每日电邮推荐阅读 （如内容发布日期恰逢Prime Day/Black Friday/Cyber Monday等促销旺季，则导流有可能不包含Newsletter Inclusion）\n\n• Shopping Section Homepage Inclusion 在购物频道首页信息流内出现\n\n## NEWSLETTER INCLUSION\n\n## Page Six\n\nBen Affleck makes surprising comment about ex Jennifer Lopez amid divorce\n\n![](images/f495b96ee60d827b69fcbc3113637b5656baf35197bbd4d4181c603b598dbfed.jpg)  \nPUSH NOTIFICATION  \nTaylor Sweift was \"shocked' by Traris Kelce's last minute\" appearance at Indianopolis Eras Tour show  \nThe NFL ator celivenod an arraucing auproe io fhe pop ster anet hey Sarily whes le stexded her soncelt sver tbe weakanal  \n'Cerson the Magnvificent' reveels another darker side of Johnny Carson - who was 'two different people' when he drank  \niorera Cuesen prwjertal a corddeet, gutk witoel persona ian hadttree marsiagss that anded..  \nPromoting round-ups and dedicated content\n\n## X POST\n\nSends to shopping segment (Desktop + Android)\n\n## HOME PAGE\n\n## POST WANTED\n\nMusicto ourears:Iwearthese Bose QuietComfort Headphones everyday - now they're \\$140 off on Amazon\n\nSeal up savings with 26% off the FoodSaver Vacuum Sealer today on Amazon\n\nI've been paying for this high-techfacial treatment for years - nowl can do it athomefor under \\$60 thanks tothisAmazondeal\n\nTikTokers swear by this viralwalkingpad forgetting more stepsin - It's under \\$100 on Amazon\n\nAmazon slashes prices on the dishwasher-safe HENCKELS Premium Qaality 15-Piece Knife Set -available for 22% off today\n\nHomepage inclusion for all content on NY Post, Page Six, and Decider.\n\n![](images/9c53346ccbd10936a6b4469aad035bc07045f342e7d586f60451d081df98263f.jpg)\n\n![](images/f77f806870079b164cac9a35c18fafb2ecfec27e286830d0d4d16dbc08787b91.jpg)\n\nThe only pair of Crocs that won't give a French fashion critic an...\n\nBallerina Farm says viral hydration drink is inspired by cows —...\n\n## CES unwrapped: Laifen elevates the art of getting ready, from brush to blowout\n\nBy Victoria McDonnell Published Jan, 8. 2026, 3:41 p.m. ET\n\n![](images/1193e4c9a5371113104384980b94df791f86a17a0fca63f29fc3f8defa877ce9.jpg)\n\n![](images/7a4901934fff286bdae2ba28a238f73d88e1ec08c62a97fd5a6be070fecfca92.jpg)  \nCES is usually a whirlwind of flashing screens and big promises about the \"future,\" but Laifen took a totally different approach — and it worked. Its ethos centers on swapping tech chaos for calm, everyday comfort. Instead of hyping some far-off sci-fi dream. Laifen focused on the moments we all know well brushing your teeth half-awake, drying your hair before rushing out the door, packing light for a weekend trip. Its booth felt more like a stylish bathroom or bedroom than a tech expo, proving that when everyday routines are done right, they can actually feel kind of special.\n\nNew '60 Minutes' boss storms out of staff meeting after...\n\n11-year-old boy loses leg in shark attack as he begs rescuers not.\n\nHeartbreaking first pie show greatgrandmother who wa\n\n## Best of CES 2026: The wildest and most wonderful gadgets from tech's big show\n\n## 合作形式 – 探展报道、CES榜单等\n\nNew York Post纽约邮报，每年派出多名编辑记者报道CES大会、发布CES最佳产品榜单，欲了解2027年CES传播合作详情，请尽早与我方联系。\n\n添加右侧二维码联系时，请务必注明您代表的品牌、您的职务及中文姓名，谢谢！\n\n![](images/b2e8c313478efeedd186554209957a8e5ba86c55b4f7fc98857de2cd2a0aa7ac.jpg)\n\nChannel endless summer vibes with these sorbet-inspired...\n\n## Smart homes, made for real life: Dreame brings a practical take to CES\n\n![](images/88d9092202e3fecfc392e948904f427ccbf2442d06f7e8edacf17334f3ecb727.jpg)\n\n合作形式总结（全部形式均不打AD标）\n\n<table><tr><td>合作名称Category</td><td>合作内容(每种形式都配有标准导流包,还可增配多种导流)Basic Package</td><td>在线时长Duration</td><td>制作需时Lead Time</td></tr><tr><td rowspan=\"3\">榜单展位List Inclusion</td><td>主要购物季全品类主榜单中的商品展位1个,位置在前10Main Round-up List, 1x List Inclusion</td><td>30-day</td><td>1-week</td></tr><tr><td>品类榜单中的商品展位1个,位置前5但不在榜首Category Round-up List, 1x List Inclusion</td><td>30-day</td><td>1-week</td></tr><tr><td>品类榜单中的商品展位1个,位置为榜首Category Round-up List, 1x List Inclusion, Top Spot</td><td>30-day</td><td>1-week</td></tr><tr><td>单品短文Deal Post</td><td>1篇单品短文1x Deal Post</td><td>Long term</td><td>2-week</td></tr><tr><td>品牌长文**Dedicated Article</td><td>1篇品牌独占长文1x Dedicated Article</td><td>Long term</td><td>2-week</td></tr><tr><td>产品测评***Editorial Review</td><td>1篇产品测评+为期1年的测评内容引用授权1x Editorial Review &amp; 1-Year Content Licensing</td><td>Long term</td><td>3-week</td></tr><tr><td>长文+测评</td><td>1篇编辑测评+为期1年的测评内容引用授权+1篇品牌独占长文1x Editorial Review &amp; 1-Year Content Licensing + 1x Dedicated Article</td><td>Long term</td><td>2-week (dedicated)3-week (editorial)</td></tr></table>\n\n另有其它定制合作包，请联系我方了解详情。\n\n时尚潮流、名人新闻、美容穿搭 – PAGE SIX频道New York Post网站的PageSix频道，是美国最大的时尚媒体之一，流量比包括VOGUE、NYT Fashion、ELLE、BAZAAR在内的许多时尚垂直类媒体都要大（以独立访问人数统计的排名见右侧）。它以报道独家名人新闻、提供时尚潮流、穿搭建议闻名欧美。作为NYPost.com的主力频道之一，它也拥有独立域名https://pagesix.com/。\n\n![](images/ccc1d0460d2890573e0cf33a1aab9f706d3ea98d03b0607792aeb5d2d6bf7bec.jpg)\n\nTotal Unique Visitors\n\n## Page Six.\n\nUs\n\n0 18.6 MM\n\n2 16.1 MM\n\n## VOGUE\n\nThe New York Times Fashion\n\nELLE\n\n## BAZAAR\n\n3 12.0 MM\n\n4 10.4 MM\n\n5 10.1 MM\n\n6 5.7 MM\n\n![](images/e1e82f20b8845a56eda6cf8f9ebe74e7b2231d79a4dc6fe57731ab9216022f0a.jpg)\n\n合作形式 – 购物榜单中的商品推荐位/品牌独占长文/Deal Post 单品软文/编辑测评+内容引用授权Round-up List Inclusion/Dedicated Article/Deal Post/Editorial Review & 1-year license适合的品类：具有极强时尚属性的服装鞋帽配饰及化妆品\n\n## PAGE SIX 在多个大促季节推出多个榜单，以下以黑五和年末送礼季为例\n\n<table><tr><td>Page Six Black Friday/Cyber Week</td></tr><tr><td>Style/Designer deals (clothing, shoes, jewelry, etc.)</td></tr><tr><td>Beauty deals</td></tr><tr><td>Shoe deals: Birkenstock, Ugg, New Balance and more</td></tr><tr><td>Deals on Royal loved items</td></tr><tr><td>Taylor Swift deals example</td></tr><tr><td>Apple deals</td></tr><tr><td>Fitness deals</td></tr><tr><td>Best jewelry</td></tr></table>\n\n## Page Six Holidays Gift Guides\n\n<table><tr><td>Best Advent Calenders/Value Gift Sets from celeb-loved brands</td></tr><tr><td>Best Christmas pajamas, inspired by famous families</td></tr><tr><td>Best men&#x27;s luxury gifts</td></tr><tr><td>Best Stocking Stuffer ideas for everyone, inspired by celebs</td></tr><tr><td>Page Six Editors Best Holiday Gift Picks</td></tr><tr><td>Best women&#x27;s luxury gifts</td></tr><tr><td>Best Last Minute gifts, inspired by celebrities</td></tr><tr><td>Best fitness gifts, inspired by celebrities</td></tr><tr><td>Best Quiet Luxury gifts</td></tr><tr><td>Best Cozy gifts, per celebs</td></tr><tr><td>Best Jewelry Gifts</td></tr></table>\n\nEven Julia Roberts loves Birkenstocks and we found her chic silver pair on sale Aunust 18 2026 + 11:30gm\n\n## SHOPPING\n\n![](images/7d1844e0681d076452b829489c5b9bc4b9d353dbfc2d7299854efd5d685a9412.jpg)\n\n![](images/c80930389b6fc14974130687f3546b3e4b8500da885f7990443cb7c1186a4477.jpg)\n\n李佳\n\n![](images/2b0b6f7955e3875cdf02e8eba6f77de74b376c829269cf31108fffc25864acb0.jpg)\n\nNew York Post （纽约邮报），是 News Corp （新闻集团） 旗下媒体\n\n新闻集团由默多克创立，总部在纽约，该集团旗下的全球知名媒体还包括The Wall Street Journal\n\n(华尔街日报)、The Times （泰晤士报）和 The Sun（巴伦周刊）。\n\n李佳 | 新闻集团中国区媒体销售负责人\n\n微信号：lijia7714 （添加微信时，请务必注明您代表的品牌、您的职务及中文姓名，谢谢！）\n\nJasmin.li@wsjbarrons.com\n\n上海市淮海中路999号环贸广场办公楼二期1504-1508室\n\n![](images/e71e5bc3fbc1f34c452ee4c836a4cc3ce055756c97819c345a7435ac5520e934.jpg)\n\n![](images/8bfedbf1361a8fe630404cdd046cd83f16faf84dd1bbceb429cac98a49a9406b.jpg)\n\n## POST DIGITAL NETWORK.\n\n## TOP DMAS\n\n, New York (8%)\n\n. Los Angeles (3%)\n\n. Washington DC (3%)\n\n. Chicago (3%)\n\n. Boston (2%)\n\n. Atlanta (2%)\n\n. sF/oak/sJ (2%)\n\n. Philadelphia (2%)\n\n. Dallas (2%)\n\n. Seattle (2%)\n\n## DEMOGRAPHICS\n\n. 77% College Educated\n\n. 61% Own Residence\n\n. 65% Parents\n\n. 45% Married\n\n. 52% HHI S100k+\n\n. 4% Value of primary residence \\$1MM+\n\n. 5% Value of portfolio \\$1MM+\n\nDIGITAL SOURCE: COMSCORE MEDIA METRIX MAY 2024: COMSCORE PLAN METRIX APRIL 2024: GOOGLE ANALYTICS MAY 2024\n\n75.6 ILLI UNIQUES\n\nTHE NY DMA\\*\n\n55%45%\n\n42% ADULTS 18-49\n\n46% ADULTS 25-54\n\n## NEW YORK POST\n\n65.0 MM MONTHLY UNIQUES\n\n![](images/fe40c1c3fdcae41e8d06a38f4672fe62e15b26f3a77aae8edcdc1fe2244deab6.jpg)\n\n45% MALE\n\n![](images/8de323d6f9a0bb2fe7348101c6f809f1074a71acbd6c3ea852356a9d54ffb2a3.jpg)\n\n55% FEMALE\n\n![](images/3824be5f91bd702fa693e7099bc7dfeba9b8fd5b85272bf43558adf1f487d473.jpg)\n\n![](images/e794e786f1a2383f7b69e8f3660e088525becb10a841de080daded51422878a5.jpg)\n\n\\$112K AVG HHI\n\n42% AGE 18-49\n\nNEW YORK POST LOG IN\n\n## THEATER\n\n![](images/06e2cc0057389dfe8f29da10777dca688dbd9c040524c0a2780a31939896b67e.jpg)\n\n## Page Six\n\nBy Jotnny Olesinski Apl4, 2025 |91pmUptarle\n\n21.1 MM MONTHLY UNIQUES\n\n'Shucked' review: Broadway's best and funniest new musical\n\n43% MALE\n\n57% FEMALE\n\n![](images/60f9b6c7c91f8309f4da149cdd8262595516600cc3fd771e459c3aed787b9a64.jpg)\n\n\\$118K AVG HHI\n\n![](images/6c958aec43d0bf2a167f9e3daea6576547397ef56acb10a7caba300333df495e.jpg)\n\n![](images/de774129eece8773028666aa10f929b0fc91a3d3d401666c96ed7dd537bc7dc4.jpg)\n\n47% AGE 18-49\n\n![](images/dd1b147fcd7ee86efb69e39eb88b3532dfc3a14b437ff5a13c8eaf39d31e44fa.jpg)\n\n![](images/bc497a1530a761d5fe07d507cffae4abc04d25396ab82e17e8d8be0138cde036.jpg)  \nShanna Moakler shades Kourtney Kardsehian She posts more with my kids than hers\n\n![](images/fb5229cf09e62bd52dd7db6563d7d2ecea1f8a5e696ce698650b2c6342c84c1e.jpg)\n\n![](images/83ed8713de043fd5670fbc6e477e0d9e990e44658d2485eef8c1c8544064672a.jpg)  \nRyle Richanda srya a,pid picture lecito atiacks onher martiase  \nMoonbin,mombsrof K-pop group Asto deod at25 in suapactedsueida\n\n![](images/6fcd5662ac7480850ab65a3d3680b1ca81e86dd7b80bc8aea849b1cf26153045.jpg)\n\n![](images/7b02bbc07a995c124a4b9aecc277401c0e09a8f38dfd812744c3d93a57c75b63.jpg)\n\n![](images/f6c7f634468f9a11d7d01f5d5949a0a5b4c502efb0996a1608388c8e91420ebf.jpg)  \nGet the latest news from Pago Six\n\n## DECIDER\n\n6.3 MM MONTHLY UNIQUES\n\n![](images/bf6e9b59fb05307844cd5d4955debfb5f82e5dcc57a4a68f23ed06f552048029.jpg)\n\n45% MALE\n\n![](images/839566501a30bdf5c6e3510f31f650e942ffb0a21888ec084807b431bedb0725.jpg)\n\n55% FEMALE\n\n![](images/a50daceade18f63bc90ec476f4d45a2a4b7daac6daa41ccfb0a85a5ccb7c451d.jpg)\n\n\\$83K AVG HHI\n\n![](images/e500e8f0e823a8e7b4aeb437da4b9cdfa30dc4c14f6e3ed3f3799b6badf342ca.jpg)\n\n35% AGE 18-49\n\n![](images/61ca3db2d5e4d80de92800150e6f1c6cf898b467a01e685ab06e30eed9c05949.jpg)\n\nThe Mandalorian' Season 3 Ending Explained: Is Moff Gideon Dead? And Is There a 'Mandalorian' End Credit Scene?\n\n![](images/148490299a97bfcb779bcb37fb9e586ff78bf6a4923fd767039a84935b14f1ed.jpg)\n\n![](images/8cde5b7b5bd4a24dea621a79a1a6bad3cd573cc10fd666020790e09862dfdc48.jpg)  \nNetflis Will Soom Stert Bocking Accoumts of Pesaveord Sharers en Compamy Roils Ount \"Pald Sraring\" Plans  \n6 Exsunial Waco Shoves And Movies You Cem Stream éghe Now\n\n![](images/5ecf0c0e6c8f3309014eff93475b837c5d5dea68a236a848fcb083ef8df79a40.jpg)",
+  "archive_path": "D:\\fosho_code\\rag_agent\\output\\.docflow\\archives\\doc_56ac716a2060ebe1dc52cf8dafe84dd8\\version_317d9ed231203c1a09fef01a58317adf.tar.gz",
+  "candidates": []
+}

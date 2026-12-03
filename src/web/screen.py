@@ -39,6 +39,7 @@ from web.knowledge_sync import ArkKnowledgeSyncer, KnowledgeSyncError
 from web.docflow_store import DocFlowStoreError
 from web.tos_storage import router as tos_router
 from web.knowledge_cloud import router as knowledge_cloud_router
+from web.knowledge_input import knowledge_filename, knowledge_text, retain_source, source_path
 
 
 WEB_ROOT = Path(__file__).resolve().parent
@@ -862,9 +863,15 @@ class ScreenContext:
                         continue
                     if scan_mode == "document_scan":
                         on_progress({"phase": "stage", "stage": "archiving", "label": "正在归档当前版本原件", "percent": 95})
+                    source_name = record.metadata.get("knowledge_source_filename") or record.name
+                    source_digest = record.metadata.get("knowledge_source_sha256")
+                    raw_content = (
+                        source_path(self.root, source_name, source_digest).read_bytes()
+                        if source_digest else self.catalog.read_version(version_id).encode("utf-8")
+                    )
                     tos_upload = _upload_knowledge_raw_tos(
-                        record.name,
-                        self.catalog.read_version(version_id).encode("utf-8"),
+                        source_name,
+                        raw_content,
                         record.doc_id,
                         record.version,
                     )
@@ -937,12 +944,20 @@ class ScreenContext:
                 raise ValueError("只有活跃文档可以扫描")
         return self._queue_scan(full_scan=False, document_ids=doc_ids)
 
+    def ingest_knowledge_upload(self, filename: str, content: bytes) -> dict[str, Any]:
+        text = knowledge_text(filename, content)
+        return self.ingest_knowledge_markdown(
+            knowledge_filename(filename), text, process_now=True,
+            original_source=(filename, content) if Path(filename).suffix.casefold() == ".docx" else None,
+        )
+
     def ingest_knowledge_markdown(
         self,
         filename: str,
         content: str,
         *,
         process_now: bool = False,
+        original_source: tuple[str, bytes] | None = None,
     ) -> dict[str, Any]:
         """Store KB Markdown and optionally return a one-pass preview."""
         safe_name = Path(filename.replace("\\", "/")).name.strip()
@@ -966,6 +981,10 @@ class ScreenContext:
         metadata.pop("knowledge_raw_tos_uri", None)
         metadata.pop("knowledge_raw_tos_status", None)
         metadata.pop("knowledge_raw_tos_version_id", None)
+        metadata.pop("knowledge_source_filename", None)
+        metadata.pop("knowledge_source_sha256", None)
+        if original_source:
+            metadata.update(retain_source(self.root, *original_source))
         if process_now:
             try:
                 client = _ScanAgent(self.env_file)
@@ -1036,7 +1055,9 @@ class ScreenContext:
             record = self.catalog.update_metadata(record.doc_id, metadata, expected_version=record.version)
             if schedule_tos_upload:
                 self._schedule_knowledge_tos_upload(
-                    safe_name, content.encode("utf-8"), record.doc_id, record.version,
+                    original_source[0] if original_source else safe_name,
+                    original_source[1] if original_source else content.encode("utf-8"),
+                    record.doc_id, record.version,
                 )
             self.cache.clear()
             scan = {
@@ -1300,7 +1321,7 @@ def create_app(
             app.state.docflow_kb_sync_lock.release()
 
     def _validate_knowledge_overwrite(filename: str, version_of_document_id: str | None) -> None:
-        safe_name = Path(filename.replace("\\", "/")).name.strip()
+        safe_name = knowledge_filename(filename)
         relative_path = _normalize_document_path(safe_name)
         existing = next((item for item in ctx().catalog.list(lifecycle="active") if item.relative_path == relative_path), None)
         if existing and not version_of_document_id:
@@ -1401,9 +1422,7 @@ def create_app(
             )
             if selected_route.get("targets") == ["knowledge_base"]:
                 _validate_knowledge_overwrite(filename, version_of_document_id)
-                return ctx().ingest_knowledge_markdown(
-                    filename, content.decode("utf-8-sig", "replace"), process_now=True,
-                )
+                return ctx().ingest_knowledge_upload(filename, content)
             result = app.state.docflow.process_bytes(
                 content,
                 filename,
@@ -1413,9 +1432,7 @@ def create_app(
             )
             if "knowledge_base" in selected_route.get("targets", []):
                 _validate_knowledge_overwrite(filename, version_of_document_id)
-                result["knowledge_base"] = ctx().ingest_knowledge_markdown(
-                    filename, content.decode("utf-8-sig", "replace"), process_now=True,
-                )
+                result["knowledge_base"] = ctx().ingest_knowledge_upload(filename, content)
             return result
         except DocFlowDuplicateError as exc:
             raise HTTPException(status_code=409, detail={
@@ -1467,11 +1484,7 @@ def create_app(
                             job_id,
                             progress={"stage": "extracting", "label": "DeepSeek 正在抽取字段与声明", "percent": 20},
                         )
-                        result = ctx().ingest_knowledge_markdown(
-                            filename,
-                            content.decode("utf-8-sig", "replace"),
-                            process_now=True,
-                        )
+                        result = ctx().ingest_knowledge_upload(filename, content)
                         _docflow_run_update(job_id, status="completed", progress={"stage": "completed", "label": "粗提取完成，等待手动扫描", "percent": 100}, result=result)
                         return
                     result = app.state.docflow.process_bytes(
@@ -1483,9 +1496,7 @@ def create_app(
                         progress_callback=lambda progress: _docflow_run_update(job_id, progress=progress),
                     )
                     if "knowledge_base" in selected_route.get("targets", []):
-                        result["knowledge_base"] = ctx().ingest_knowledge_markdown(
-                            filename, content.decode("utf-8-sig", "replace"), process_now=True,
-                        )
+                        result["knowledge_base"] = ctx().ingest_knowledge_upload(filename, content)
                     _docflow_run_update(job_id, status="completed", progress={"stage": "completed", "label": "处理完成", "percent": 100}, result=result)
                 except Exception as exc:
                     _docflow_run_update(job_id, status="failed", progress={"stage": "failed", "label": "处理失败", "percent": 100}, error=friendly_docflow_error(exc))

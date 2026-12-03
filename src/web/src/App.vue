@@ -347,7 +347,7 @@ function selectDocflowFile(event) {
   docflowFile.value = file
   docflowResult.value = null
   const extension = String(file?.name || '').split('.').pop().toLowerCase()
-  if (['md', 'txt'].includes(extension)) docflowTarget.value = 'knowledge_base'
+  if (['md', 'txt', 'docx'].includes(extension)) docflowTarget.value = 'knowledge_base'
   else if (['pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp'].includes(extension)) docflowTarget.value = 'media'
   if (docflowPreviewUrl.value) URL.revokeObjectURL(docflowPreviewUrl.value)
   docflowPreviewUrl.value = file && file.type.startsWith('image/') ? URL.createObjectURL(file) : ''

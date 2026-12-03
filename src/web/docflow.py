@@ -38,6 +38,7 @@ from web.docflow_store import (
     DocFlowStoreError,
     media_id_is_valid,
 )
+from web.mineru_download import download_result_archive
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -1184,15 +1185,14 @@ def _mineru_extract_text(
             if not zip_url:
                 raise DocFlowError("MinerU 已完成但没有返回 full_zip_url")
             try:
-                with _mineru_open(urllib.request.Request(zip_url, headers={"User-Agent": "DocFlow/0.1"}), timeout=120) as response:
-                    archive = zipfile.ZipFile(io.BytesIO(response.read()))
-                    with archive:
-                        markdown_name = next((name for name in archive.namelist() if name.endswith("/full.md") or name == "full.md"), None)
-                        if not markdown_name:
-                            raise DocFlowError("MinerU 结果包中没有 full.md")
-                        markdown = archive.read(markdown_name).decode("utf-8", "replace").strip()
-                        _emit_progress(progress_callback, "mineru", "MinerU 解析完成，正在准备字段抽取", 40)
-                        return markdown
+                archive = zipfile.ZipFile(io.BytesIO(download_result_archive(zip_url)))
+                with archive:
+                    markdown_name = next((name for name in archive.namelist() if name.endswith("/full.md") or name == "full.md"), None)
+                    if not markdown_name:
+                        raise DocFlowError("MinerU 结果包中没有 full.md")
+                    markdown = archive.read(markdown_name).decode("utf-8", "replace").strip()
+                    _emit_progress(progress_callback, "mineru", "MinerU 解析完成，正在准备字段抽取", 40)
+                    return markdown
             except (urllib.error.HTTPError, urllib.error.URLError, zipfile.BadZipFile) as exc:
                 if isinstance(exc, urllib.error.HTTPError):
                     detail = exc.read().decode("utf-8", "replace")[:300]
@@ -1501,7 +1501,7 @@ class DocFlowProcessor:
         if selected not in allowed:
             raise DocFlowError("上传入口只支持自动、媒体资料或知识库资料")
         suffix = Path(filename).suffix.casefold()
-        if suffix in {".md", ".txt"}:
+        if suffix in {".md", ".txt", ".docx"}:
             return {
                 "targets": ["knowledge_base"], "confidence": "format_rule",
                 "reason": [f"{suffix.upper().lstrip('.')} 固定进入知识库抽取逻辑"], "llm_used": False,
