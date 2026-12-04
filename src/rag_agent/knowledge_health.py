@@ -26,6 +26,13 @@ def recall_body_reviews(catalog, store, record, text: str) -> int:
     pending = 0
     duplicate = False
     candidates = []
+    parent_id = record.metadata.get("parent_version_id")
+    if parent_id and any(item["version_id"] == parent_id for item in catalog.list_versions(record.doc_id)):
+        parent_text = document_body(catalog.read_version(parent_id))
+        match = compare_bodies(text, parent_text)
+        evidence.append({"document_id": record.doc_id, "version_id": parent_id, "explicit_parent": True, **match})
+        if parent_text != text:
+            candidates.append((record, parent_id, parent_text))
     for other in sorted(catalog.list(lifecycle="active"), key=lambda item: (item.created_at, item.doc_id)):
         if other.doc_id == record.doc_id:
             continue
@@ -64,7 +71,8 @@ def recall_body_reviews(catalog, store, record, text: str) -> int:
         store._create_review(task_type="relation", claim_id=claims[0].claim_id,
                              other_claim_id=claims[1].claim_id, proposed_relation="contradicts",
                              effective_at=None, confidence=.85,
-                             reason="全文片段相似但正文存在差异，需人工核对；不依据相似分数自动合并或删除")
+                             reason="同一文档版本间存在正文差异，需核对关键事实" if other.doc_id == record.doc_id else
+                             "全文片段相似但正文存在差异，需人工核对；不依据相似分数自动合并或删除")
         pending += 1
     catalog.update_metadata(record.doc_id, {
         **catalog.get(record.doc_id).metadata, "body_match_evidence": evidence,

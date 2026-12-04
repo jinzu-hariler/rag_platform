@@ -31,6 +31,7 @@ from rag_agent.llm import ModelConfigurationError, ModelSettings, OpenAICompatib
 from web.docflow_store import (
     DB_COLUMNS,
     FLAG_FIELDS,
+    LIBRARY_DELETE_REASON,
     NUMERIC_FIELDS,
     PLACEMENT_FIELDS,
     TEXT_FIELDS,
@@ -1375,7 +1376,7 @@ class DocFlowProcessor:
                     )
             raise DocFlowDuplicateError(
                 f"本地已有相同内容的录入记录：{existing['filename']}。"
-                "如需重新解析，可以追加新版本；原历史版本不会被覆盖。",
+                "相同内容应复用已有版本，不会追加新版本。",
                 document_id=existing["document_id"],
                 version_id=existing["version_id"],
             )
@@ -2587,7 +2588,26 @@ class DocFlowProcessor:
             raise DocFlowError("单个文件不能超过 20 MB")
         safe_name = _clean_filename(filename)
         content_hash = hashlib.sha256(content).hexdigest()
-        self.check_duplicate_content(content, allow_document_id=version_of_document_id)
+        existing = self.store.find_successful_document_by_hash(content_hash)
+        if existing:
+            snapshot = self.store.get_version(existing["document_id"], existing["version_id"])
+            if snapshot:
+                return {
+                    "document_id": snapshot["document_id"], "version_id": snapshot["version_id"],
+                    "version_number": snapshot["version_number"], "is_current": snapshot["is_current"],
+                    "filename": snapshot["filename"], "content_sha256": content_hash,
+                    "created_new_version": False, "reused_existing_version": True, "reuse_reason": "原件完全一致",
+                    "route": snapshot["route"], "media_id": snapshot.get("media_id"),
+                    "processing": {"extraction": {"status": "reused", "method": "existing_version"},
+                                   "web_research": {"status": "not_applicable"},
+                                   "tos_upload": {"status": "unchanged", "reason": "复用已有版本，不重复上传云端"}},
+                    "extracted_fields": snapshot["extraction_fields"],
+                    "web_supplement_fields": snapshot["web_supplement_fields"],
+                    "processed_markdown": snapshot["processed_markdown"], "supplement_json": snapshot["supplement_json"],
+                    "archive_url": f"/api/files/media/{snapshot['document_id']}/{snapshot['version_id']}/download"
+                        if snapshot.get("archive_path") or snapshot.get("media_package_uri") else None,
+                    "scan": {"mode": "reused_existing_version", "queued": 0},
+                }
         parent_version_id = None
         if version_of_document_id:
             if not self.store:
@@ -3627,7 +3647,8 @@ class DocFlowProcessor:
                     except Exception as exc:
                         self.store.set_record_state(
                             item["document_id"], item["version_id"], "deleted",
-                            reason=f"TOS 原件清理失败，等待重试：{friendly_docflow_error(exc)}",
+                            reason=(f"{LIBRARY_DELETE_REASON}；" if str(item.get("reason") or "").startswith(LIBRARY_DELETE_REASON) else "")
+                                + f"TOS 原件清理失败，等待重试：{friendly_docflow_error(exc)}",
                             purge_after=item.get("purge_after"),
                         )
                         continue

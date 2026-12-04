@@ -10,6 +10,7 @@ const emit = defineEmits(['inspect', 'rollback'])
         <b>v{{ version.version_number }}</b>
         <el-tag v-if="version.is_current" size="small" effect="plain">最新录入</el-tag>
         <el-tag v-if="version.version_id === group.published_version_id" size="small" type="success">正在生效</el-tag>
+        <el-tag v-if="version.duplicate_of_version_number" size="small" type="warning">历史重复 · 同 v{{ version.duplicate_of_version_number }}</el-tag>
         <p>{{ stamp(version.created_at) }} · {{ label(version.record_state) }}</p>
         <small>{{ version.version_id }}</small>
       </div>

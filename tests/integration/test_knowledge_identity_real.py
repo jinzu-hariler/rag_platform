@@ -1,0 +1,237 @@
+"""Version identity acceptance with the user's actual conflicting IAB documents.
+
+No substitute parsers or cloud clients. Default checks use genuine stored originals
+without external writes. The opt-in case calls the real extraction service through
+the upload API, then performs the real health scan in the isolated database.
+"""
+import json
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from rag_agent.document_identity import IdentityChoiceRequired, content_fingerprint
+from rag_agent.knowledge_health import recall_body_reviews
+from rag_agent.llm import OpenAICompatibleClient
+from rag_agent.workflow import process_changed_documents
+from web.screen import create_app
+
+ROOT = Path(__file__).resolve().parents[2]
+SAMPLES = Path(r"D:\notes_fosho\知识库文档\测试文档")
+OTHER = Path(r"D:\notes_fosho\知识库文档\新文档\original_knowledge\original_knowledge\广告行业标准与技术_程序化SChain验证提升供应路径可信度_26-09-15_17.md")
+
+
+@pytest.fixture
+def identity(tmp_path, monkeypatch):
+    samples = sorted(SAMPLES.glob("*.md"), key=lambda path: len(path.name))
+    if len(samples) != 2:
+        pytest.skip("Requires the user's two actual conflicting test files")
+    app = create_app(tmp_path / "no-source-folder", tmp_path / "platform.sqlite3", ROOT / ".env")
+    monkeypatch.setenv("TOS_ACCESS_KEY", "")
+    monkeypatch.setenv("TOS_SECRET_KEY", "")
+    return app, TestClient(app), samples
+
+
+def ingest(app, source, **kwargs):
+    raw = source.read_bytes()
+    return app.state.context.ingest_knowledge_markdown(source.name, raw.decode("utf-8-sig"),
+                                                       original_source=(source.name, raw), **kwargs)
+
+
+def upload(client, source, *, filename=None, asynchronous=False, **fields):
+    return client.post("/api/docflow/jobs" + ("/async" if asynchronous else ""),
+                       files={"file": (filename or source.name, source.read_bytes(), "text/markdown")},
+                       data={"target": "knowledge_base", **fields})
+
+
+def wait_upload(client, response):
+    assert response.status_code in {201, 202}, response.text
+    job = response.json()
+    until = time.monotonic() + 90
+    while job["status"] == "running" and time.monotonic() < until:
+        time.sleep(.2)
+        job = client.get(f"/api/docflow/jobs/{job['job_id']}").json()
+    assert job["status"] == "completed", job
+    return job["result"]
+
+
+def test_exact_and_renamed_uploads_reuse_without_resetting_health(identity):
+    app, client, (source, _) = identity
+    first = ingest(app, source)
+    catalog = app.state.context.catalog
+    record = catalog.get(first["document_id"])
+    approved = {**record.metadata, "maintenance_gate": "ready", "maintenance_status": "normal"}
+    catalog.update_metadata(record.doc_id, approved)
+    for filename, fields in ((source.name, {}), ("改名但内容相同.md", {}),
+                             (source.name, {"version_of_document_id": record.doc_id})):
+        response = upload(client, source, filename=filename, asynchronous=True, **fields)
+        reused = wait_upload(client, response)
+        assert reused["version_id"] == first["version_id"]
+        assert reused["created_new_version"] is False
+        assert reused["reused_existing_version"] is True
+        assert catalog.get(record.doc_id).metadata == approved
+    assert len(catalog.list_versions(record.doc_id)) == 1
+    with catalog.database.connect() as db:
+        assert db.execute("SELECT count(*) AS n FROM document_uploads").fetchone()["n"] == 4
+    assert client.get("/api/files").json()["total"] == 1
+
+
+def test_different_name_conflict_is_revision_candidate_and_confirmed_parent(identity):
+    app, client, (original, revised) = identity
+    first = ingest(app, original)
+    doc = first["document_id"]
+    response = upload(client, revised, asynchronous=True)
+    assert response.status_code == 409, response.text
+    candidate = response.json()["detail"]["candidates"][0]
+    assert candidate["document_id"] == doc
+    assert candidate["score"] > .9
+    assert "文章标题一致" in candidate["reasons"]
+    assert "引用同一原文链接" in candidate["reasons"]
+    assert "2026 年 9 月 22 日" in candidate["diff"]
+    assert "2026 年 12 月 22 日" in candidate["diff"]
+    assert len(app.state.context.catalog.list_versions(doc)) == 1
+    second = ingest(app, revised, version_of_document_id=doc, expected_version_id=first["version_id"])
+    assert second["version_number"] == 2 and second["document_id"] == doc
+    catalog = app.state.context.catalog
+    assert catalog.get(doc).metadata["parent_version_id"] == first["version_id"]
+    assert catalog.get(doc).metadata["maintenance_gate"] == "blocked"
+    for result, source in ((first, original), (second, revised)):
+        base = f"/api/library/knowledge_base/{doc}/{result['version_id']}"
+        manifest = client.get(base).json()
+        assert manifest["assets"][0]["filename"] == source.name
+        assert client.get(base + "/original").content == source.read_bytes()
+    assert recall_body_reviews(catalog, app.state.context.store, catalog.get(doc), catalog.read(doc)) == 1
+    reviews = app.state.context.store.pending_review_details(limit=100)
+    assert len(reviews) == 1
+    assert reviews[0]["new_doc_id"] == reviews[0]["old_doc_id"] == doc
+    assert reviews[0]["new_version_id"] != reviews[0]["old_version_id"]
+    # Re-upload of an old version is NOT an implicit rollback.
+    reused = upload(client, original).json()
+    assert reused["version_id"] == first["version_id"] and reused["is_current"] is False
+    assert catalog.get(doc).version == 2
+    assert upload(client, original, version_of_document_id=doc, expected_version_id=first["version_id"]).status_code == 409
+
+
+def test_same_filename_does_not_force_unrelated_documents_together(identity):
+    app, client, (source, _) = identity
+    if not OTHER.is_file():
+        pytest.skip("Requires actual independent SChain article")
+    first = ingest(app, source)
+    other = OTHER.read_bytes()
+    with pytest.raises(IdentityChoiceRequired):
+        app.state.context.ingest_knowledge_markdown(source.name, other.decode("utf-8-sig"),
+                                                   original_source=(source.name, other))
+    second = app.state.context.ingest_knowledge_markdown(source.name, other.decode("utf-8-sig"),
+                            original_source=(source.name, other), independent=True)
+    assert second["document_id"] != first["document_id"]
+    assert second["version_number"] == 1
+    assert client.get("/api/files").json()["total"] == 2
+
+
+def test_legacy_duplicate_versions_are_marked_not_deleted(identity):
+    app, client, (source, _) = identity
+    first = ingest(app, source)
+    catalog = app.state.context.catalog
+    raw = source.read_bytes().decode("utf-8-sig")
+    # Reproduce the old defect through its actual forced-version storage path.
+    for _ in range(2):
+        record = catalog.get(first["document_id"])
+        catalog.update(record.doc_id, raw, metadata=record.metadata, force_version=True, preserve_source=True)
+    reused = upload(client, source).json()
+    assert reused["version_number"] == 3 and reused["reused_existing_version"]
+    group = client.get("/api/files").json()["items"][0]
+    assert len(group["versions"]) == 3 and group["distinct_content_count"] == 1
+    assert [item["duplicate_of_version_number"] for item in group["versions"]] == [1, 1, None]
+    assert len(catalog.list_versions(record.doc_id)) == 3
+
+
+def test_concurrent_renamed_duplicates_create_only_one_version(identity):
+    app, _, (source, _) = identity
+    raw = source.read_bytes()
+    def submit(number):
+        name = f"并发上传-{number}.md"
+        return app.state.context.ingest_knowledge_markdown(name, raw.decode("utf-8-sig"), original_source=(name, raw))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(submit, range(3)))
+    assert len({item["version_id"] for item in results}) == 1
+    assert len(app.state.context.catalog.list(lifecycle="active")) == 1
+    assert sum(item["created_new_version"] for item in results) == 1
+
+
+def test_json_metadata_changes_are_not_swallowed_as_duplicates(identity):
+    _, _, (source, revised) = identity
+    payload = json.loads(source.read_text(encoding="utf-8-sig"))
+    before = json.dumps(payload, ensure_ascii=False)
+    payload["date"] = "26-12-22"
+    assert content_fingerprint(before) != content_fingerprint(json.dumps(payload, ensure_ascii=False))
+    assert content_fingerprint(source.read_text(encoding="utf-8-sig")) != content_fingerprint(revised.read_text(encoding="utf-8-sig"))
+
+
+def test_real_json_reformat_reuses_but_date_metadata_change_requires_choice(identity):
+    app, _, (source, _) = identity
+    first = ingest(app, source)
+    payload = json.loads(source.read_text(encoding="utf-8-sig"))
+    formatted = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True).replace("\n", "\r\n")
+    repeated = app.state.context.ingest_knowledge_markdown("不同排版.md", formatted,
+                                                          original_source=("不同排版.md", formatted.encode()))
+    assert repeated["version_id"] == first["version_id"] and repeated["reused_existing_version"]
+    payload["date"] = "26-12-22"
+    changed = json.dumps(payload, ensure_ascii=False)
+    with pytest.raises(IdentityChoiceRequired):
+        app.state.context.ingest_knowledge_markdown("仅元数据日期修改.md", changed)
+    assert app.state.context.catalog.get(first["document_id"]).version == 1
+
+
+def test_deleted_document_is_not_reused_and_upload_provenance_can_expire(identity):
+    from datetime import datetime, timedelta, timezone
+    app, _, (source, _) = identity
+    first = ingest(app, source)
+    catalog = app.state.context.catalog
+    catalog.soft_delete(first["document_id"])
+    replacement = ingest(app, source)
+    assert replacement["document_id"] != first["document_id"] and replacement["version_number"] == 1
+    assert catalog.purge_deleted(now=datetime.now(timezone.utc) + timedelta(days=40)) == 1
+    assert len(catalog.list()) == 1
+    assert catalog.read(replacement["document_id"]) == source.read_text(encoding="utf-8-sig")
+
+
+@pytest.mark.skipif(os.environ.get("DOCFLOW_IDENTITY_LIVE") != "1", reason="Opt-in real extraction and health services")
+def test_real_api_revision_extraction_and_health(identity):
+    app, client, (source, revised) = identity
+    first = wait_upload(client, upload(client, source, asynchronous=True))
+    assert first["processing"]["extraction"]["status"] == "succeeded", first
+    choice = upload(client, revised, asynchronous=True)
+    assert choice.status_code == 409, choice.text
+    candidate = choice.json()["detail"]["candidates"][0]
+    second = wait_upload(client, upload(client, revised, asynchronous=True,
+                         version_of_document_id=candidate["document_id"], expected_version_id=candidate["version_id"]))
+    assert second["processing"]["extraction"]["status"] == "succeeded", second
+    assert second["document_id"] == first["document_id"] and second["version_number"] == 2
+    result = process_changed_documents(app.state.context.catalog, app.state.context.store,
+                OpenAICompatibleClient.from_environment(ROOT / ".env"),
+                document_ids={first["document_id"]}, fast_markdown=True, reconcile_relations=False)
+    record = app.state.context.catalog.get(first["document_id"])
+    assert record.metadata["maintenance_status"] == "pending_review", result
+    assert record.metadata["maintenance_gate"] != "ready"
+    assert app.state.context.visible_conflict_reviews()
+    before = record.metadata
+    for _ in range(3):
+        repeated = wait_upload(client, upload(client, revised, asynchronous=True))
+        assert repeated["version_id"] == second["version_id"] and not repeated["created_new_version"]
+    assert app.state.context.catalog.get(record.doc_id).metadata == before
+    assert len(app.state.context.catalog.list_versions(record.doc_id)) == 2
+    # Deletion/recovery must not revive the first revision's historical facts.
+    claims = app.state.context.store.list_claims(doc_id=record.doc_id)
+    historical = {item.claim_id for item in claims if item.version_id == first["version_id"] and item.lifecycle_status == "historical"}
+    assert historical, "The real extractor must provide historical facts for this recovery check"
+    path = f"/api/library/knowledge_base/{record.doc_id}"
+    params = {"expected_version_id": second["version_id"]}
+    assert client.delete(path, params=params).status_code == 200
+    assert client.post(path + "/restore", params=params).status_code == 200
+    restored_claims = app.state.context.store.list_claims(doc_id=record.doc_id)
+    assert all(item.lifecycle_status == "historical" for item in restored_claims if item.claim_id in historical)
+    assert len(app.state.context.catalog.list_versions(record.doc_id)) == 2
+    assert app.state.context.catalog.get(record.doc_id).metadata["maintenance_gate"] == "blocked"

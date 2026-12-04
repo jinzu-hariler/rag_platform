@@ -91,6 +91,10 @@ def test_real_pdf_ingest_edit_restart_download_rollback(tmp_path, monkeypatch):
                                      progress_callback=lambda event: print(event, flush=True))
     assert result["processing"]["extraction"]["status"] == "succeeded", result["processing"]
     document, version = result["document_id"], result["version_id"]
+    for filename in (PDF.name, "相同媒体原件改名.pdf"):
+        duplicate = processor.process_bytes(content, filename, target="media", version_of_document_id=document)
+        assert duplicate["version_id"] == version and duplicate["reused_existing_version"]
+        assert len(processor.store.list_versions(document)) == 1
     assert processor.read_original(hashlib.sha256(content).hexdigest()) == content
 
     def verify_package(version_id):
@@ -112,5 +116,49 @@ def test_real_pdf_ingest_edit_restart_download_rollback(tmp_path, monkeypatch):
     job = processor.store.get_version(document, version)["job_id"]
     assert client.get(f"/api/docflow/jobs/{job}/archive").content == original_package
     assert len(client.get("/api/files").json()["items"][0]["versions"]) == 3
+    for version_id in (version, edited["version_id"], rollback["version_id"]):
+        base = f"/api/library/media/{document}/{version_id}"
+        detail = client.get(base)
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["assets"][0]["sha256"] == hashlib.sha256(content).hexdigest()
+        assert detail.json()["assets"][2]["storage"] == "database"
+        original = client.get(f"{base}/original?inline=true")
+        assert original.content == content
+        assert original.headers["content-type"] == "application/pdf"
+        assert original.headers["content-disposition"].startswith("inline;")
+        assert client.get(detail.json()["assets"][2]["download_url"]).content == verify_package(version_id)
+    assert client.get(f"/api/library/media/{document}/missing").status_code == 404
+    # Whole-file deletion, not just deletion of the displayed/current asset.
+    path = f"/api/library/media/{document}"
+    params = {"expected_version_id": rollback["version_id"]}
+    assert client.delete(path, params={"expected_version_id": version}).status_code == 409
+    deleted = client.delete(path, params=params)
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["affected_versions"] == 3 and deleted.json()["cloud_deleted"] is False
+    assert client.get("/api/files?kind=media").json()["total"] == 0, "Do not silently turn an old upload into the current document"
+    assert len(client.get("/api/files?kind=media&deleted=true").json()["items"][0]["versions"]) == 3
+    assert not processor.store.find_successful_document_by_hash(hashlib.sha256(content).hexdigest())
+    assert client.get(f"/api/library/media/{document}/{version}").status_code == 404
+    state = processor.store.record_state(document, rollback["version_id"])
+    assert client.delete(path, params=params).json()["affected_versions"] == 0
+    assert processor.store.record_state(document, rollback["version_id"]) == state
+    assert client.post(path + "/restore", params={"expected_version_id": version}).status_code == 409
+    restarted = TestClient(create_app(tmp_path / "no-documents", db, ROOT / ".env"))
+    restored = restarted.post(path + "/restore", params=params)
+    assert restored.status_code == 200, restored.text
+    assert processor.store.media_publication(document) is None
+    assert client.get("/api/files?deleted=true").json()["total"] == 0
+    group = client.get("/api/files?kind=media").json()["items"][0]
+    assert len(group["versions"]) == 3 and group["current"]["version_id"] == rollback["version_id"]
+    assert all(item["record_state"] == "pending_review" for item in group["versions"])
+    for version_id in (version, edited["version_id"], rollback["version_id"]):
+        assert client.get(f"/api/library/media/{document}/{version_id}/original").content == content
+        assert client.get(f"/api/files/media/{document}/{version_id}/download").content == verify_package(version_id)
+    # Expired trash cannot be restored even before the lifecycle worker handles it.
+    from datetime import datetime, timedelta, timezone
+    assert client.delete(path, params=params).status_code == 200
+    processor.store.set_record_state(document, rollback["version_id"], "deleted", reason=state["reason"],
+                                     purge_after=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat())
+    assert client.post(path + "/restore", params=params).status_code == 409
     assert not output.exists()
     assert {p.name for p in tmp_path.iterdir()} <= {"platform.sqlite3", "platform.sqlite3-wal", "platform.sqlite3-shm"}

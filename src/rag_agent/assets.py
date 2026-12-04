@@ -44,6 +44,15 @@ class AssetStore:
             raise ValueError(f"Database asset checksum mismatch: {digest}")
         return content
 
+    def info(self, reference: str) -> dict | None:
+        """Read asset metadata without loading the binary into a file listing."""
+        digest = self.digest(reference)
+        with self.database.connect() as connection:
+            row = connection.execute(
+                "SELECT sha256, size_bytes FROM file_assets WHERE sha256 = ?", (digest,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
     def delete(self, reference: str) -> None:
         with self.database.connect() as connection:
             connection.execute("DELETE FROM file_assets WHERE sha256 = ?", (self.digest(reference),))

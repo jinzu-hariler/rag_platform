@@ -4,15 +4,25 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import TosStorage from './components/TosStorage.vue'
 import KnowledgeCloud from './components/KnowledgeCloud.vue'
 import FileManager from './components/FileManager.vue'
+import FileLibrary from './components/FileLibrary.vue'
 import SmallBucketImport from './components/SmallBucketImport.vue'
 import KnowledgeSyncRecords from './components/KnowledgeSyncRecords.vue'
+import KnowledgeIdentityDialog from './components/KnowledgeIdentityDialog.vue'
 
 const tosStorage = ref(null)
 const knowledgeCloud = ref(null)
 const fileManager = ref(null)
+const fileLibrary = ref(null)
+const knowledgeIdentity = ref(null)
+const libraryUploadTarget = ref(null)
+const docflowVersionOptions = computed(() => {
+  const items = [...docflowDocuments.value]
+  if (libraryUploadTarget.value && !items.some(item => item.document_id === libraryUploadTarget.value.document_id)) items.push(libraryUploadTarget.value)
+  return items
+})
 const smallBucketImport = ref(null)
 
-const allowedViews = ['dashboard', 'docflow', 'claims', 'reviews', 'deletions', 'knowledgeSync', 'tos']
+const allowedViews = ['dashboard', 'docflow', 'library', 'claims', 'reviews', 'deletions', 'knowledgeSync', 'tos']
 function readView() { const value = new URLSearchParams(location.search).get('view'); return allowedViews.includes(value) ? value : 'docflow' }
 const activeView = ref(readView())
 function restoreView() { activeView.value = readView(); if (activeView.value === 'knowledgeSync') loadKnowledgeSync().catch(err => { error.value = err.message }) }
@@ -95,6 +105,7 @@ let wasScanRunning = false
 const navItems = [
   { key: 'dashboard', label: '总览', icon: 'Odometer', hint: '维护健康度' },
   { key: 'docflow', label: '文枢分流', icon: 'UploadFilled', hint: '路由与媒体资料包' },
+  { key: 'library', label: '文件库', icon: 'Document', hint: '原文浏览与版本管理' },
   { key: 'claims', label: '录入记录', icon: 'DataAnalysis', hint: '知识库文章与媒体版本' },
   { key: 'reviews', label: '人工审批', icon: 'Warning', hint: '待处理队列' },
   { key: 'deletions', label: '待删除文件', icon: 'Delete', hint: '待删除与恢复保留' },
@@ -184,7 +195,7 @@ async function pollScan() {
     const state = await api('/api/scan/status')
     dashboard.value = { ...dashboard.value, scan: state }
     const running = Boolean(dashboard.value.scan?.running)
-    if (wasScanRunning && !running) await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadReviews(), loadKnowledgeSync(), fileManager.value?.reload()])
+    if (wasScanRunning && !running) await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadReviews(), loadKnowledgeSync(), fileManager.value?.reload(), fileLibrary.value?.reload()])
     wasScanRunning = running
   } catch (err) { error.value = err.message }
   finally { scanPollBusy.value = false }
@@ -192,7 +203,7 @@ async function pollScan() {
 async function refreshAll() {
   loading.value = true
   error.value = ''
-  try { await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadReviews(), loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords(), loadKnowledgeSync(), fileManager.value?.reload()]) }
+  try { await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadReviews(), loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords(), loadKnowledgeSync(), fileManager.value?.reload(), fileLibrary.value?.reload()]) }
   catch (err) { error.value = err.message }
   finally { loading.value = false }
 }
@@ -209,6 +220,8 @@ async function refreshCurrentView() {
   try {
     if (activeView.value === 'claims') {
       await fileManager.value?.reload()
+    } else if (activeView.value === 'library') {
+      await fileLibrary.value?.reload()
     } else if (activeView.value === 'docflow') {
       await Promise.all([loadDocflowRecords(), loadDocflowDocuments(), loadDocuments(), loadPendingDeleteRecords()])
     } else if (activeView.value === 'reviews') {
@@ -225,13 +238,26 @@ async function refreshCurrentView() {
   } catch (err) { error.value = err.message }
   finally { loading.value = false }
 }
+function startLibraryUpload(group = null) {
+  libraryUploadTarget.value = group ? { document_id: group.document_id, filename: group.title, version_number: group.current.version_number } : null
+  docflowVersionTarget.value = group?.document_id || ''
+  docflowTarget.value = group?.kind || 'auto'
+  docflowFile.value = null
+  docflowResult.value = null
+  if (docflowPreviewUrl.value) URL.revokeObjectURL(docflowPreviewUrl.value)
+  docflowPreviewUrl.value = ''
+  switchView('docflow')
+  if (group) ElMessage.info('已选中此文档：相同内容复用原版本，内容有变化才追加版本；允许更换文件名')
+}
 function selectDocflowFile(event) {
   const file = event.target.files?.[0] || null
   docflowFile.value = file
   docflowResult.value = null
   const extension = String(file?.name || '').split('.').pop().toLowerCase()
-  if (['md', 'txt', 'docx'].includes(extension)) docflowTarget.value = 'knowledge_base'
-  else if (['pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp'].includes(extension)) docflowTarget.value = 'media'
+  if (!docflowVersionTarget.value) {
+    if (['md', 'txt', 'docx'].includes(extension)) docflowTarget.value = 'knowledge_base'
+    else if (['pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp'].includes(extension)) docflowTarget.value = 'media'
+  }
   if (docflowPreviewUrl.value) URL.revokeObjectURL(docflowPreviewUrl.value)
   docflowPreviewUrl.value = file && file.type.startsWith('image/') ? URL.createObjectURL(file) : ''
 }
@@ -241,12 +267,15 @@ async function submitDocflow() {
   docflowResult.value = null
   docflowProgress.value = { stage: 'queued', label: '已进入处理队列', percent: 1 }
   let versionTarget = docflowVersionTarget.value
+  let independent = false, expectedVersionId = ''
   const buildForm = () => {
     const form = new FormData()
     form.append('file', docflowFile.value)
     form.append('target', docflowTarget.value)
     if (docflowMediaId.value.trim()) form.append('media_id', docflowMediaId.value.trim())
     if (versionTarget) form.append('version_of_document_id', versionTarget)
+    if (independent) form.append('knowledge_as_independent', 'true')
+    if (expectedVersionId) form.append('expected_version_id', expectedVersionId)
     return form
   }
   const upload = (form, url = '/api/docflow/jobs/async') => new Promise((resolve, reject) => {
@@ -275,9 +304,20 @@ async function submitDocflow() {
     try {
       payload = await upload(buildForm())
     } catch (err) {
-      const existingDocumentId = err.status === 409 ? err.payload?.document_id : null
-      if (!existingDocumentId) throw err
-      if (err.payload.code === 'cloud_assets_missing') {
+      if (err.status === 409 && err.payload?.code === 'knowledge_identity_choice') {
+        const choice = await knowledgeIdentity.value.choose(err.payload)
+        if (!choice) throw 'cancel'
+        versionTarget = choice.document_id || ''
+        expectedVersionId = choice.expected_version_id || ''
+        independent = !!choice.independent
+        docflowVersionTarget.value = versionTarget
+        if (versionTarget) {
+          const candidate = err.payload.candidates.find(item => item.document_id === versionTarget)
+          libraryUploadTarget.value = { document_id: versionTarget, filename: candidate.filename, version_number: candidate.version_number }
+        }
+        payload = await upload(buildForm())
+      } else if (err.status === 409 && err.payload?.code === 'cloud_assets_missing' && err.payload.document_id) {
+        const existingDocumentId = err.payload.document_id
         await ElMessageBox.confirm(err.message, '云端资产缺失，是否补传？',
           { type: 'warning', confirmButtonText: '补传云端（不新增版本）', cancelButtonText: '取消' })
         const form = new FormData()
@@ -285,16 +325,7 @@ async function submitDocflow() {
         docflowProgress.value = { stage: 'restoring', label: '正在补传原版本云端资产', percent: 50 }
         const result = await upload(form, `/api/docflow/documents/${encodeURIComponent(existingDocumentId)}/versions/${encodeURIComponent(err.payload.version_id)}/restore-cloud`)
         payload = { status: 'completed', result }
-      } else {
-        await ElMessageBox.confirm(
-          `${err.message}\n\n确认后追加一个不可变版本，保留原历史记录。仅需恢复知识库云端内容时，请到「知识库同步」点击「立即同步」。`,
-          '本地已有录入记录，是否重新解析？',
-          { type: 'warning', confirmButtonText: '重新解析为新版本', cancelButtonText: '取消' },
-        )
-        versionTarget = existingDocumentId
-        docflowVersionTarget.value = existingDocumentId
-        payload = await upload(buildForm())
-      }
+      } else throw err
     }
     let job = payload
     while (job.status === 'running') {
@@ -307,11 +338,12 @@ async function submitDocflow() {
     docflowResult.value = normalizeDocflowResult(job.result)
     const waitsForScan = job.result?.scan?.mode === 'awaiting_manual_scan'
     const extractionSucceeded = job.result?.processing?.extraction?.status === 'succeeded'
-    ElMessage.success(job.result?.created_new_version === false ? '云端资产已恢复，文档与版本号保持不变'
+    ElMessage.success(job.result?.reused_existing_version ? `内容重复，复用已有 v${job.result.version_number}，未新增版本`
+      : job.result?.created_new_version === false ? '云端资产已恢复，文档与版本号保持不变'
       : waitsForScan && extractionSucceeded ? '粗提取完成，等待手动扫描' : '文件处理完成')
     await Promise.all([
       loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords(),
-      ...(waitsForScan ? [loadDocuments(), loadReviews(), loadKnowledgeSync()] : []),
+      loadDocuments(), loadReviews(), loadKnowledgeSync(),
     ])
   } catch (err) {
     if (err !== 'cancel' && err !== 'close') ElMessage.error(err.message || '处理失败')
@@ -339,11 +371,13 @@ function normalizeDocflowResult(result) {
   }
 }
 function routeLabel(target) { return ({ media: '媒体服务', knowledge_base: '知识库' })[target] || target }
-function processStatusType(status) { return ['succeeded', 'succeeded_no_fields', 'uploaded'].includes(status) ? 'success' : ['failed', 'llm_failed'].includes(status) ? 'danger' : 'warning' }
+function processStatusType(status) { return ['succeeded', 'succeeded_no_fields', 'uploaded', 'reused', 'unchanged'].includes(status) ? 'success' : ['failed', 'llm_failed'].includes(status) ? 'danger' : 'warning' }
 function webResearchStatusLabel(status) {
   return ['succeeded', 'succeeded_no_fields', 'no_results', 'no_pages'].includes(status) ? '已搜索' : processStatusLabel(status)
 }
 function processStatusLabel(status) {
+  if (status === 'reused') return '复用已有结果'
+  if (status === 'unchanged') return '保持不变'
   return ({ succeeded: '成功', succeeded_no_fields: '已搜索', no_results: '已搜索', no_pages: '已搜索', failed: '失败', llm_failed: 'LLM 处理失败', llm_unavailable: 'LLM 未配置', not_applicable: '不适用', skipped_extraction_failed: '粗提取失败，已跳过', empty: '未提取到文本', uploaded: '已上传', uploading: '后台上传中', skipped: '未配置', unavailable: 'SDK 不可用', normal: '正常', conflict: '冲突待审', duplicate: '重复待处理', superseded: '已被更替', pending_review: '待人工审批', unscanned: '未扫描', queued: '等待扫描', scan_error: '扫描失败', to_delete: '待删除' })[status] || status || '未知'
 }
 function recordStateLabel(state) {
@@ -454,7 +488,7 @@ async function saveDocflowEdit() {
       method: 'PUT', body: JSON.stringify({ content: docflowEditContent.value }),
     })
     docflowEditDialog.value = false
-    await Promise.all([loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords()])
+    await Promise.all([loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords(), fileLibrary.value?.reload()])
     ElMessage.success(docflowEditKind.value === 'processed_markdown' ? '处理后 Markdown 已保存为新版本' : '已保存为新版本')
   } catch (err) { ElMessage.error(err.message || '保存失败') }
   finally { docflowEditSaving.value = false }
@@ -699,7 +733,7 @@ onUnmounted(() => {
     </aside>
 
     <main class="main-stage">
-      <header class="topbar"><div><div class="eyebrow">{{ activeView === 'docflow' ? 'DOCFLOW / ROUTING OPS' : 'SCREEN / KNOWLEDGE OPS' }}</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台{{ dashboard.scan.run_type === 'incremental_scan' ? '增量' : dashboard.scan.run_type === 'document_scan' ? '单篇' : dashboard.scan.run_type === 'batch_scan' ? '批量' : '全量' }}扫描中 {{ dashboard.scan.percent || 0 }}%</el-tag><el-tag v-else-if="dashboard.scan?.status === 'interrupted'" type="danger" size="small" effect="plain" class="scan-badge">上次扫描已中断</el-tag></p></div><div class="top-actions"><el-button v-if="dashboard.scan?.run_id" plain @click="openScanProgress"><el-icon><View /></el-icon>{{ dashboard.scan.running ? '查看扫描进度' : '最近扫描' }}</el-button><el-button circle text :loading="loading" @click="refreshCurrentView" title="刷新当前页面"><el-icon><Refresh /></el-icon></el-button><template v-if="activeView !== 'docflow' && activeView !== 'claims' && activeView !== 'deletions' && activeView !== 'tos'"><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></template></div></header>
+      <header class="topbar"><div><div class="eyebrow">{{ activeView === 'docflow' ? 'DOCFLOW / ROUTING OPS' : 'SCREEN / KNOWLEDGE OPS' }}</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台{{ dashboard.scan.run_type === 'incremental_scan' ? '增量' : dashboard.scan.run_type === 'document_scan' ? '单篇' : dashboard.scan.run_type === 'batch_scan' ? '批量' : '全量' }}扫描中 {{ dashboard.scan.percent || 0 }}%</el-tag><el-tag v-else-if="dashboard.scan?.status === 'interrupted'" type="danger" size="small" effect="plain" class="scan-badge">上次扫描已中断</el-tag></p></div><div class="top-actions"><el-button v-if="dashboard.scan?.run_id" plain @click="openScanProgress"><el-icon><View /></el-icon>{{ dashboard.scan.running ? '查看扫描进度' : '最近扫描' }}</el-button><el-button circle text :loading="loading" @click="refreshCurrentView" title="刷新当前页面"><el-icon><Refresh /></el-icon></el-button><template v-if="!['docflow', 'library', 'claims', 'deletions', 'tos'].includes(activeView)"><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></template></div></header>
       <el-alert v-if="error" :title="error" type="error" show-icon closable @close="error = ''" class="page-alert" />
 
       <section v-if="activeView === 'dashboard'" class="view-content dashboard-view">
@@ -722,7 +756,7 @@ onUnmounted(() => {
           <div class="docflow-controls">
             <label class="docflow-file-picker"><el-icon><UploadFilled /></el-icon><span>{{ docflowFile?.name || '选择文件' }}</span><input type="file" accept=".png,.jpg,.jpeg,.webp,.bmp,.pdf,.docx,.xlsx,.pptx,.txt,.md,.html" @change="selectDocflowFile"></label>
             <el-select v-model="docflowTarget" aria-label="上传入口" class="docflow-target"><el-option label="自动识别" value="auto" /><el-option label="媒体资料" value="media" /><el-option label="知识库资料" value="knowledge_base" /><el-option label="媒体 + 知识库" value="both" /></el-select>
-            <el-select v-model="docflowVersionTarget" aria-label="文档版本" class="docflow-version-target" filterable placeholder="新建文档"><el-option label="新建逻辑文档" value="" /><el-option v-for="item in docflowDocuments" :key="item.document_id" :label="`${item.filename} · v${item.version_number} · ${item.document_id.slice(0, 12)}`" :value="item.document_id" /></el-select>
+            <el-select v-model="docflowVersionTarget" aria-label="文档版本" class="docflow-version-target" filterable placeholder="新建文档"><el-option label="新建逻辑文档" value="" /><el-option v-for="item in docflowVersionOptions" :key="item.document_id" :label="`${item.filename} · v${item.version_number} · ${item.document_id.slice(0, 12)}`" :value="item.document_id" /></el-select>
             <el-input v-model="docflowMediaId" aria-label="媒体 ID" placeholder="媒体 ID（可选）" class="docflow-media-id" />
             <el-button type="primary" :loading="docflowRunning" :disabled="!docflowFile" @click="submitDocflow"><el-icon><Finished /></el-icon>处理文件</el-button>
           </div>
@@ -735,6 +769,7 @@ onUnmounted(() => {
         </section>
 
         <template v-if="docflowResult">
+          <el-alert v-if="docflowResult.reused_existing_version" :title="`内容重复，已复用 v${docflowResult.version_number}，没有新增版本`" :description="docflowResult.is_current === false ? '匹配到历史版本；最新版本和已发布版本均未改变。如需恢复历史内容，请明确执行恢复操作。' : '原健康结论与发布记录保持不变，没有重复解析或上传云端。'" type="success" show-icon :closable="false" />
           <section class="docflow-result-head">
             <div><div class="docflow-kicker">处理结果</div><h2>{{ docflowResult.filename }}</h2><p>文档 ID <code>{{ docflowResult.document_id }}</code><span v-if="docflowResult.version_id"> · 版本 ID <code>{{ docflowResult.version_id }}</code></span></p></div>
             <div class="toolbar-actions"><el-button plain @click="showDocflowVersions(docflowResult)">版本历史</el-button><el-button v-if="docflowResult.archive_url" type="primary" @click="downloadDocflowArchive"><el-icon><Download /></el-icon>下载媒体包</el-button></div>
@@ -765,6 +800,7 @@ onUnmounted(() => {
 
 
       <FileManager v-else-if="activeView === 'claims'" ref="fileManager" @edit="editDocflowRecord" @scan="scanDocument" @remove="removeFile" @changed="refreshAll" />
+      <FileLibrary v-else-if="activeView === 'library'" ref="fileLibrary" @edit="editDocflowRecord" @new-version="startLibraryUpload" @changed="refreshAll" @import="startLibraryUpload()" />
 
       <section v-else-if="activeView === 'reviews'" class="view-content review-view">
         <div class="toolbar">
@@ -854,6 +890,7 @@ onUnmounted(() => {
         </div>
       </template>
     </el-drawer>
+    <KnowledgeIdentityDialog ref="knowledgeIdentity" />
     <el-dialog v-model="scanProgressVisible" title="维护扫描进度" width="520px" :close-on-click-modal="true" :close-on-press-escape="true" :show-close="true">
       <div class="scan-dialog-copy">{{ dashboard.scan?.phase_label || (dashboard.scan?.running ? '正在准备扫描' : '扫描已结束') }}</div>
       <el-progress :percentage="dashboard.scan?.percent || 0" :status="dashboard.scan?.status === 'failed' ? 'exception' : dashboard.scan?.running ? undefined : 'success'" :stroke-width="12" />

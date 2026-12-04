@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 from pathlib import Path
 
@@ -31,12 +30,3 @@ def knowledge_text(filename: str, content: bytes) -> str:
     if not text:
         raise ValueError("DOCX 没有可读取的文本；扫描图片型 Word 需要先做 OCR")
     return text
-
-
-def retain_source(assets, filename: str, content: bytes) -> dict[str, str]:
-    digest = hashlib.sha256(content).hexdigest()
-    name = Path(filename.replace("\\", "/")).name
-    if not name or name in {".", ".."}:
-        raise ValueError("知识库源文件名无效")
-    assets.put(content)
-    return {"knowledge_source_filename": name, "knowledge_source_sha256": digest}

@@ -1,6 +1,7 @@
 """Unified file records and durable version downloads over the existing ledgers."""
 from __future__ import annotations
 
+import os
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +12,7 @@ from fastapi.responses import Response
 from rag_agent.catalog import DocumentNotFoundError
 
 from web.tos_storage import download_object, same_origin
+from web.docflow_store import LIBRARY_DELETE_REASON
 
 router = APIRouter(prefix="/api/files", tags=["文件管理"], dependencies=[Depends(same_origin)])
 
@@ -25,10 +27,10 @@ def instant(value: str | None) -> float:
         raise HTTPException(400, "日期必须为 ISO 8601 格式") from None
 
 
-def media_records(store):
+def media_records(store, *, include_terminal=False):
     offset = 0
     while True:
-        items, total = store.list_jobs(limit=200, offset=offset, route_target="media")
+        items, total = store.list_jobs(limit=200, offset=offset, route_target="media", include_terminal=include_terminal)
         yield from items
         offset += len(items)
         if offset >= total or not items:
@@ -47,7 +49,7 @@ def published_knowledge(store):
 
 @router.get("")
 def records(request: Request, search: str = "", kind: str = "", health: str = "",
-            created_from: str = "", created_to: str = "",
+            created_from: str = "", created_to: str = "", deleted: bool = False,
             page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100)):
     context = request.app.state.context
     store = request.app.state.docflow.store
@@ -60,7 +62,7 @@ def records(request: Request, search: str = "", kind: str = "", health: str = ""
     published = published_knowledge(store)
     groups = {}
     if kind in ("", "media"):
-        for item in media_records(store):
+        for item in media_records(store, include_terminal=deleted):
             identity = f"media:{item['document_id']}"
             item["record_source"] = "media"
             group = groups.setdefault(identity, {
@@ -68,25 +70,38 @@ def records(request: Request, search: str = "", kind: str = "", health: str = ""
             })
             group["versions"].append(item)
         for group in groups.values():
-            versions = sorted(group["versions"], key=lambda x: (x.get("version_number") or 0, instant(x.get("created_at")), x["version_id"]), reverse=True)
-            current = versions[0]
-            for version in versions:
-                version["is_current"] = version is current
+            # Multiple processing jobs can belong to the same immutable version.
+            unique = {version["version_id"]: version for version in reversed(group["versions"])}
+            versions = sorted(unique.values(), key=lambda x: (x.get("version_number") or 0, instant(x.get("created_at")), x["version_id"]), reverse=True)
+            current = next((version for version in versions if version.get("is_current")), None)
+            if current is None:
+                continue
+            if deleted and not (current.get("record_state") in {"deleted", "pending_delete"}
+                                and str(current.get("record_state_reason") or "").startswith(LIBRARY_DELETE_REASON)):
+                continue
             health_state = current.get("record_state", "active")
             if current.get("extraction_status") in {"failed", "llm_failed", "empty", "llm_unavailable"}:
                 health_state = "extraction_failed"
             group.update(title=current["filename"], versions=versions, current=current,
                          created_at=versions[0].get("created_at"), health=health_state,
-                         published_version_id=store.media_publication(group["document_id"]))
+                         published_version_id=store.media_publication(group["document_id"]),
+                         deleted=deleted, retention_days=15)
     if kind in ("", "knowledge_base"):
-        for record in context.catalog.list(lifecycle="active"):
+        for record in context.catalog.list(lifecycle="deleted" if deleted else "active"):
             versions = []
             document = asdict(record)
+            first_content = {}
+            for version in reversed(context.catalog.list_versions(record.doc_id)):
+                first_content.setdefault(version["content_hash"], version)
             for version in context.catalog.list_versions(record.doc_id):
                 metadata = record.metadata if version["version"] == record.version else version.get("metadata", {})
+                original = first_content[version["content_hash"]]
+                repeated = original["version_id"] != version["version_id"] and not metadata.get("restored_from_version_id")
                 versions.append({
                     **version, "document_id": record.doc_id, "version_number": version["version"],
-                    "filename": record.name, "record_source": "knowledge_base", "knowledge_document": document,
+                    "filename": metadata.get("knowledge_filename") or record.name,
+                    "duplicate_of_version_number": original["version"] if repeated else None,
+                    "record_source": "knowledge_base", "knowledge_document": document,
                     "is_current": version["version"] == record.version,
                     "extraction_status": metadata.get("maintenance_status", "unscanned"),
                     "record_state": metadata.get("maintenance_status", "unscanned"),
@@ -97,12 +112,16 @@ def records(request: Request, search: str = "", kind: str = "", health: str = ""
                 continue
             groups[f"knowledge_base:{record.doc_id}"] = {
                 "id": f"knowledge_base:{record.doc_id}", "document_id": record.doc_id,
-                "title": record.name, "kind": "knowledge_base", "versions": versions, "current": versions[0],
+                "title": record.metadata.get("knowledge_filename") or record.name,
+                "kind": "knowledge_base", "versions": versions, "current": versions[0],
+                "distinct_content_count": len(first_content),
                 "created_at": versions[0].get("created_at"),
                 "health": record.metadata.get("maintenance_status", "unscanned"),
                 "published_version_id": published.get(record.doc_id, {}).get("version_id"),
+                "deleted": deleted, "deleted_at": record.deleted_at,
+                "retention_days": int(os.environ.get("SCREEN_SOFT_DELETE_TTL_DAYS", "30")),
             }
-    items = [g for g in groups.values() if search.casefold() in (g["title"] + g["document_id"]).casefold()
+    items = [g for g in groups.values() if g.get("current") and search.casefold() in (g["title"] + g["document_id"]).casefold()
              and (not health or g["health"] == health or health == "normal" and g["health"] in {"active", "processed"})
              and (start is None or instant(g.get("created_at")) >= start)
              and (end is None or instant(g.get("created_at")) < end)]

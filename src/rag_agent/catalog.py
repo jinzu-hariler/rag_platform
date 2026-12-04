@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import threading
+import uuid
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -107,6 +108,15 @@ class LocalDocumentCatalog:
                 );
                 CREATE INDEX IF NOT EXISTS idx_document_versions_doc
                     ON document_versions(doc_id, version DESC);
+                CREATE TABLE IF NOT EXISTS document_uploads (
+                    upload_id TEXT PRIMARY KEY,
+                    doc_id TEXT NOT NULL REFERENCES documents(doc_id),
+                    version_id TEXT NOT NULL REFERENCES document_versions(version_id),
+                    filename TEXT NOT NULL,
+                    source_sha256 TEXT NOT NULL,
+                    disposition TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS claims (
                     claim_id TEXT PRIMARY KEY,
                     doc_id TEXT NOT NULL REFERENCES documents(doc_id),
@@ -317,11 +327,13 @@ class LocalDocumentCatalog:
         metadata: Mapping[str, Any] | None = None,
         force_version: bool = False,
         now: str | None = None,
+        doc_id: str | None = None,
+        expected_version: int | None = None,
     ) -> tuple[DocumentRecord, bool]:
         path = Path(relative_path)
         content_bytes = content.encode("utf-8")
         digest = hashlib.sha256(content_bytes).hexdigest()
-        doc_id = stable_doc_id(relative_path)
+        doc_id = doc_id or stable_doc_id(relative_path)
         timestamp = now or utc_now()
         metadata_dict = dict(metadata or {})
         metadata_json = json.dumps(metadata_dict, ensure_ascii=False, sort_keys=True)
@@ -329,6 +341,8 @@ class LocalDocumentCatalog:
             row = connection.execute(
                 "SELECT * FROM documents WHERE doc_id = ?", (doc_id,)
             ).fetchone()
+            if expected_version is not None and (row is None or row["version"] != expected_version or row["lifecycle"] != "active"):
+                raise ConcurrentModificationError("文档版本或状态已变化，请刷新后重新确认")
             if row is None:
                 metadata_dict["maintenance_needs_scan"] = True
                 metadata_json = json.dumps(metadata_dict, ensure_ascii=False, sort_keys=True)
@@ -351,6 +365,7 @@ class LocalDocumentCatalog:
                 if created:
                     changed_metadata = json.loads(metadata_json or "{}")
                     changed_metadata["maintenance_needs_scan"] = True
+                    changed_metadata["parent_version_id"] = f"{doc_id}:v{row['version']}"
                     metadata_json = json.dumps(changed_metadata, ensure_ascii=False, sort_keys=True)
                 connection.execute(
                     """UPDATE documents SET name = ?, content_hash = ?, size_bytes = ?,
@@ -396,15 +411,31 @@ class LocalDocumentCatalog:
         record = self.get(doc_id)
         return f"{record.doc_id}:v{record.version}"
 
-    def create(self, relative_path: str | Path, content: str, *, metadata: Mapping[str, Any] | None = None) -> DocumentRecord:
+    def create(self, relative_path: str | Path, content: str, *, metadata: Mapping[str, Any] | None = None,
+               independent: bool = False) -> DocumentRecord:
         normalized = self._relative_path(relative_path)
         initial_metadata = dict(metadata or {})
         initial_metadata.setdefault("maintenance_needs_scan", True)
         with _WRITE_LOCK:
-            if self._find_row(stable_doc_id(normalized)) is not None:
-                raise FileExistsError(normalized)
-            record, _ = self._save_content(normalized, content, metadata=initial_metadata)
+            doc_id = "doc_" + uuid.uuid4().hex if independent else stable_doc_id(normalized)
+            with self._connect() as connection:
+                exists = connection.execute("SELECT 1 FROM documents WHERE relative_path = ?", (normalized,)).fetchone()
+            if exists:
+                if not independent:
+                    raise FileExistsError(normalized)
+                path = Path(normalized)
+                normalized = str(path.with_name(f"{path.stem} [{doc_id[4:12]}]{path.suffix}")).replace("\\", "/")
+            record, _ = self._save_content(normalized, content, metadata=initial_metadata, doc_id=doc_id)
         return record
+
+    def record_upload(self, doc_id: str, version_id: str, filename: str, source_sha256: str, disposition: str) -> None:
+        """Keep repeated upload provenance without manufacturing a content version."""
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO document_uploads(upload_id, doc_id, version_id, filename,
+                   source_sha256, disposition, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (uuid.uuid4().hex, doc_id, version_id, filename, source_sha256, disposition, utc_now()),
+            )
 
     def update(
         self,
@@ -413,24 +444,30 @@ class LocalDocumentCatalog:
         *,
         metadata: Mapping[str, Any] | None = None,
         force_version: bool = False,
+        preserve_source: bool = False,
+        expected_version: int | None = None,
     ) -> DocumentRecord:
         record = self.get(doc_id)
         updated, _ = self._save_content(
             record.relative_path, content, metadata=metadata, force_version=force_version,
+            doc_id=doc_id, expected_version=expected_version,
         )
         if updated.version != record.version:
             # 保存动作已经写入目录台账，但维护 Agent 还没有重新处理新版本。
             # 用明确的未扫描状态让下一次增量扫描继续处理它。
             pending_metadata = dict(updated.metadata)
+            if not preserve_source:
+                pending_metadata.pop("restored_from_version_id", None)
             if pending_metadata.get("ingest_source") == "docflow_knowledge_base":
                 for key in (
                     "knowledge_raw_tos_uri",
                     "knowledge_raw_tos_sha256",
                     "knowledge_raw_tos_version_id",
-                    "knowledge_source_filename",
-                    "knowledge_source_sha256",
                 ):
                     pending_metadata.pop(key, None)
+                if not preserve_source:
+                    pending_metadata.pop("knowledge_source_filename", None)
+                    pending_metadata.pop("knowledge_source_sha256", None)
                 pending_metadata["knowledge_raw_tos_status"] = "pending_extraction"
             pending_metadata.update({
                 "maintenance_labels": ["unscanned"],
@@ -468,18 +505,21 @@ class LocalDocumentCatalog:
             row = connection.execute(
                 "SELECT * FROM documents WHERE doc_id = ?", (doc_id,)
             ).fetchone()
-            if expected_version is not None:
-                connection.execute(
-                    "UPDATE document_versions SET metadata_json = ? WHERE version_id = ?",
-                    (encoded, f"{doc_id}:v{expected_version}"),
-                )
+            connection.execute(
+                "UPDATE document_versions SET metadata_json = ? WHERE version_id = ?",
+                (encoded, f"{doc_id}:v{row['version']}"),
+            )
         assert row is not None
         return self._record(row)
 
-    def delete(self, doc_id: str, *, remove_file: bool = True) -> DocumentRecord:
-        record = self.get(doc_id)
+    def delete(self, doc_id: str, *, remove_file: bool = True, expected_version_id: str | None = None) -> DocumentRecord:
         timestamp = utc_now()
         with _WRITE_LOCK, self._connect() as connection:
+            record = self.get(doc_id)
+            if expected_version_id and expected_version_id != f"{doc_id}:v{record.version}":
+                raise ConcurrentModificationError("文件版本已变化，请刷新后重新确认删除")
+            if record.lifecycle == "deleted":
+                return record
             connection.execute(
                 """UPDATE documents SET lifecycle = 'deleted', updated_at = ?,
                 deleted_at = ?, last_seen_at = NULL WHERE doc_id = ?""",
@@ -496,29 +536,37 @@ class LocalDocumentCatalog:
         assert row is not None
         return self._record(row)
 
-    def soft_delete(self, doc_id: str) -> DocumentRecord:
+    def soft_delete(self, doc_id: str, *, expected_version_id: str | None = None) -> DocumentRecord:
         """Mark a document deleted while retaining its source and versions."""
 
-        return self.delete(doc_id, remove_file=False)
+        return self.delete(doc_id, remove_file=False, expected_version_id=expected_version_id)
 
-    def restore(self, doc_id: str) -> DocumentRecord:
+    def restore(self, doc_id: str, *, expected_version_id: str | None = None, recheck: bool = False) -> DocumentRecord:
         """Restore a soft-deleted document without creating a new version."""
-
-        record = self.get(doc_id)
-        if record.lifecycle != "deleted":
-            return record
-        self.read(doc_id)
         timestamp = utc_now()
         with _WRITE_LOCK, self._connect() as connection:
+            record = self.get(doc_id)
+            if expected_version_id and (expected_version_id != f"{doc_id}:v{record.version}" or record.lifecycle != "deleted"):
+                raise ConcurrentModificationError("文件不在回收站或版本已变化，请刷新后重试")
+            if record.lifecycle != "deleted":
+                return record
+            self.read(doc_id)
+            metadata = dict(record.metadata)
+            if recheck:
+                metadata.update(maintenance_needs_scan=True, maintenance_gate="blocked", maintenance_status="unscanned")
+            encoded = json.dumps(metadata, ensure_ascii=False, sort_keys=True)
             connection.execute(
                 """UPDATE documents SET lifecycle = 'active', updated_at = ?,
-                   last_seen_at = ?, deleted_at = NULL WHERE doc_id = ?""",
-                (timestamp, timestamp, doc_id),
+                   last_seen_at = ?, deleted_at = NULL, metadata_json = ? WHERE doc_id = ?""",
+                (timestamp, timestamp, encoded, doc_id),
             )
+            if recheck:
+                connection.execute("UPDATE document_versions SET metadata_json = ? WHERE version_id = ?",
+                                   (encoded, f"{doc_id}:v{record.version}"))
             connection.execute(
                 """UPDATE claims SET lifecycle_status = 'active'
-                   WHERE doc_id = ? AND lifecycle_status = 'historical'""",
-                (doc_id,),
+                   WHERE doc_id = ? AND version_id = ? AND lifecycle_status = 'historical'""",
+                (doc_id, f"{doc_id}:v{record.version}"),
             )
             row = connection.execute("SELECT * FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
         assert row is not None
@@ -551,16 +599,22 @@ class LocalDocumentCatalog:
         version_id = f"{doc_id}:v{version}"
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT content FROM document_versions WHERE version_id = ? AND doc_id = ?",
+                "SELECT content, metadata_json FROM document_versions WHERE version_id = ? AND doc_id = ?",
                 (version_id, doc_id),
             ).fetchone()
         if row is None:
             raise KeyError(f"document version not found: {version_id}")
-        metadata = {**record.metadata, "restored_from_version_id": version_id}
+        metadata = {**record.metadata, "restored_from_version_id": version_id,
+                    "parent_version_id": f"{record.doc_id}:v{record.version}"}
+        source_metadata = json.loads(row["metadata_json"] or "{}")
+        for key in ("knowledge_source_filename", "knowledge_source_sha256", "knowledge_filename"):
+            metadata.pop(key, None)
+            if key in source_metadata:
+                metadata[key] = source_metadata[key]
         if metadata.get("ingest_source") == "docflow_knowledge_base":
             metadata.update(maintenance_needs_scan=True, maintenance_gate="blocked",
                             maintenance_status="unscanned", maintenance_labels=["unscanned"])
-        return self.update(doc_id, row["content"], metadata=metadata, force_version=True)
+        return self.update(doc_id, row["content"], metadata=metadata, force_version=True, preserve_source=True)
 
     def purge_deleted(self, ttl_days: int = 30, *, now: datetime | None = None) -> int:
         """Physically remove soft-deleted records older than the configured TTL."""
@@ -591,6 +645,7 @@ class LocalDocumentCatalog:
                     (doc_id,),
                 )
                 connection.execute("DELETE FROM claims WHERE doc_id = ?", (doc_id,))
+                connection.execute("DELETE FROM document_uploads WHERE doc_id = ?", (doc_id,))
                 connection.execute("DELETE FROM document_versions WHERE doc_id = ?", (doc_id,))
                 connection.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
             return len(rows)

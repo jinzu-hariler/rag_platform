@@ -9,7 +9,7 @@ import re
 import sqlite3
 import unicodedata
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -73,6 +73,7 @@ TEXT_FIELDS = set(PLACEMENT_FIELDS) - {
 NUMERIC_FIELDS = {"rate_card", "min_spend", "unit_price(net_price)", "discount_rate", "tax_rate"}
 FLAG_FIELDS = {"hyperlink", "exclusivity"}
 INTERNAL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$")
+LIBRARY_DELETE_REASON = "用户从文件库删除整份文件"
 
 
 class DocFlowStoreError(RuntimeError):
@@ -1311,6 +1312,55 @@ class DocFlowStore:
                 (now, now),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def change_library_deletion(self, document_id: str, expected_version_id: str, *, restore: bool = False) -> int:
+        """Change the whole file atomically; immutable assets and heads are retained."""
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        now = datetime.now(timezone.utc)
+        with self._connect() as connection:
+            # Lock the head before reading versions, also rejecting stale confirmations.
+            changed = connection.execute(
+                f"""UPDATE docflow_document_heads SET updated_at=updated_at
+                    WHERE document_id={placeholder} AND current_version_id={placeholder}""",
+                (document_id, expected_version_id),
+            )
+            if not changed.rowcount:
+                raise DocFlowStoreError("文件不存在或版本已变化，请刷新后重试")
+            rows = connection.execute(
+                f"""SELECT v.version_id, COALESCE(s.status, 'active') AS status, s.reason, s.purge_after
+                    FROM docflow_versions v LEFT JOIN docflow_record_states s
+                    ON s.document_id=v.document_id AND s.version_id=v.version_id
+                    WHERE v.document_id={placeholder}""", (document_id,),
+            ).fetchall()
+            current = next(row for row in rows if row["version_id"] == expected_version_id)
+            def deleted_here(row):
+                return row["status"] in {"deleted", "pending_delete"} and str(row["reason"] or "").startswith(LIBRARY_DELETE_REASON)
+            if restore and not deleted_here(current):
+                raise DocFlowStoreError("文件不在文件库回收站中，或已超过保留期")
+            if restore and current["purge_after"] and datetime.fromisoformat(current["purge_after"]) <= now:
+                raise DocFlowStoreError("文件已超过回收站保留期，不能恢复")
+            if not restore and current["status"] in {"deleted", "pending_delete", "purged"}:
+                if deleted_here(current):
+                    return 0  # Retried deletion must not extend the retention period.
+                raise DocFlowStoreError("文件已进入其他清理流程，请刷新后核对状态")
+            selected = [row for row in rows if deleted_here(row)] if restore else [
+                row for row in rows if row["status"] not in {"deleted", "pending_delete", "purged"}]
+            for row in selected:
+                connection.execute(
+                    f"""INSERT INTO docflow_record_states
+                        (document_id, version_id, status, reason, updated_at, delete_after, purge_after)
+                        VALUES ({', '.join([placeholder] * 7)})
+                        ON CONFLICT(document_id, version_id) DO UPDATE SET status=excluded.status,
+                        reason=excluded.reason, updated_at=excluded.updated_at,
+                        delete_after=excluded.delete_after, purge_after=excluded.purge_after""",
+                    (document_id, row["version_id"], "pending_review" if restore else "deleted",
+                     "从文件库恢复；需重新审核，不自动恢复发布" if restore else f"{LIBRARY_DELETE_REASON}；原件与版本包保留 15 天",
+                     now.isoformat(timespec="seconds"), None,
+                     None if restore else (now + timedelta(days=15)).isoformat(timespec="seconds")),
+                )
+            if not restore:
+                connection.execute(f"DELETE FROM docflow_media_publications WHERE document_id={placeholder}", (document_id,))
+        return len(selected)
 
     @staticmethod
     def _placement_match(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any] | None:

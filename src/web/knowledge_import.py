@@ -7,6 +7,7 @@ from pathlib import PurePosixPath
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
+from rag_agent.document_identity import IdentityChoiceRequired
 
 from web.knowledge_sync import KnowledgeSyncConfig
 from web.tos_storage import file_info, same_origin, storage
@@ -93,7 +94,10 @@ def adopt(request: Request, selection: ObjectSelection):
         if not existing:
             path = PurePosixPath(selected["key"])
             filename = f"{path.stem}-{source_id[:8]}.md"
-            result = context.ingest_knowledge_markdown(filename, selected["content"])
+            try:
+                result = context.ingest_knowledge_markdown(filename, selected["content"])
+            except IdentityChoiceRequired as exc:
+                raise HTTPException(409, "该对象与已有文档可能存在修订关系，请下载后从文件录入入口核对差异并确认归属") from exc
             existing = context.catalog.get(result["document_id"])
             context.catalog.update_metadata(existing.doc_id, {**existing.metadata,
                 "tos_import_identity": source_id, "tos_import_source": {k: v for k, v in selected.items() if k != "content"}},

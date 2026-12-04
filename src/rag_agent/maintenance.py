@@ -2440,7 +2440,13 @@ class MaintenancePipeline:
                     continue
             ranked.append((score, candidate_doc_id, candidate_version_id))
 
-        if record.version > 1 and not exact_duplicate:
+        parent_id = record.metadata.get("parent_version_id")
+        if parent_id and not exact_duplicate:
+            parent = next((item for item in self.catalog.list_versions(record.doc_id) if item["version_id"] == parent_id), None)
+            if parent and parent["content_hash"] != record.content_hash:
+                body_matches[(record.doc_id, parent_id)] = compare_bodies(text, self.catalog.read_version(parent_id))
+                ranked.append((3.0, record.doc_id, parent_id))
+        if record.version > 1 and not exact_duplicate and not parent_id:
             for previous in self.catalog.list_versions(record.doc_id):
                 if previous["version_id"] == version_id:
                     continue

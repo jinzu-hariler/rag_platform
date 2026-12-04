@@ -17,13 +17,15 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from web.file_management import router as file_router, archive_response
+from web.file_library import router as library_router
 from web.knowledge_import import router as knowledge_import_router
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from rag_agent.catalog import DocumentNotFoundError, LocalDocumentCatalog
+from rag_agent.catalog import ConcurrentModificationError, DocumentNotFoundError, LocalDocumentCatalog
+from rag_agent.document_identity import IdentityChoiceRequired, plan_upload, save_upload
 from rag_agent.llm import ModelConfigurationError, OpenAICompatibleClient, load_env_file
 from rag_agent.maintenance import MaintenancePipeline, MaintenanceStore
 from rag_agent.knowledge_health import needs_health_scan
@@ -45,7 +47,7 @@ from web.tos_storage import router as tos_router, same_origin
 from web.upload_recovery import restore_cloud_assets
 from web.knowledge_cloud import router as knowledge_cloud_router
 from web.knowledge_status import publication_status
-from web.knowledge_input import knowledge_filename, knowledge_text, retain_source
+from web.knowledge_input import knowledge_filename, knowledge_text
 from rag_agent.runtime import default_database, runtime_directory
 
 
@@ -68,23 +70,13 @@ _DOCFLOW_UPLOADS_INFLIGHT: set[str] = set()
 
 
 def _reserve_docflow_upload(
-    processor: DocFlowProcessor,
     content: bytes,
-    *,
-    allow_document_id: str | None = None,
 ) -> str:
     content_hash = hashlib.sha256(content).hexdigest()
     with _DOCFLOW_UPLOADS_LOCK:
         if content_hash in _DOCFLOW_UPLOADS_INFLIGHT:
             raise DocFlowDuplicateError("该文件正在处理中，请勿重复提交。")
         _DOCFLOW_UPLOADS_INFLIGHT.add(content_hash)
-    try:
-        # Remote verification can take seconds; do not hold the global upload
-        # lock while waiting for TOS and block unrelated files.
-        processor.check_duplicate_content(content, allow_document_id=allow_document_id)
-    except BaseException:
-        _release_docflow_upload(content_hash)
-        raise
     return content_hash
 
 
@@ -554,6 +546,10 @@ class ScreenContext:
         active_records = {
             item.doc_id: item for item in self.catalog.list(lifecycle="active")
         }
+        for record in active_records.values():
+            parent = record.metadata.get("parent_version_id")
+            if parent and any(version["version_id"] == parent for version in self.catalog.list_versions(record.doc_id)):
+                candidates.add((record.doc_id, parent))
         for detail in self.store.pending_review_details(limit=100000):
             for side in ("new", "old"):
                 doc_id = detail.get(f"{side}_doc_id")
@@ -935,11 +931,12 @@ class ScreenContext:
                 raise ValueError("只有活跃文档可以扫描")
         return self._queue_scan(full_scan=False, document_ids=doc_ids)
 
-    def ingest_knowledge_upload(self, filename: str, content: bytes) -> dict[str, Any]:
+    def ingest_knowledge_upload(self, filename: str, content: bytes, **identity) -> dict[str, Any]:
         text = knowledge_text(filename, content)
         return self.ingest_knowledge_markdown(
             knowledge_filename(filename), text, process_now=True,
             original_source=(filename, content),
+            **identity,
         )
 
     def ingest_knowledge_markdown(
@@ -949,33 +946,33 @@ class ScreenContext:
         *,
         process_now: bool = False,
         original_source: tuple[str, bytes] | None = None,
+        version_of_document_id: str | None = None,
+        independent: bool = False,
+        expected_version_id: str | None = None,
     ) -> dict[str, Any]:
         """Store KB Markdown and optionally return a one-pass preview."""
         safe_name = Path(filename.replace("\\", "/")).name.strip()
         if Path(safe_name).suffix.casefold() not in {".md", ".txt"}:
             raise ValueError("知识库直入仅支持 Markdown 或 TXT 文件")
-        relative_path = _normalize_document_path(safe_name)
-        existing = next((item for item in self.catalog.list() if item.relative_path == relative_path), None)
-        metadata = {
-            **(existing.metadata if existing else {}),
-            "ingest_source": "docflow_knowledge_base",
-            "maintenance_needs_scan": True,
-            "maintenance_labels": ["unscanned"],
-            "maintenance_status": "unscanned",
-            "maintenance_gate": "blocked",
-            "pending_review_count": 0,
-        }
-        for key in ("maintenance_manual_label", "maintenance_manual_label_version", "maintenance_run_id",
-                    "article_duplicate_version", "maintenance_version", "maintenance_scanned_at",
-                    "maintenance_error"):
-            metadata.pop(key, None)
-        metadata.pop("knowledge_raw_tos_uri", None)
-        metadata.pop("knowledge_raw_tos_status", None)
-        metadata.pop("knowledge_raw_tos_version_id", None)
-        metadata.pop("knowledge_source_filename", None)
-        metadata.pop("knowledge_source_sha256", None)
-        if original_source:
-            metadata.update(retain_source(self.catalog.assets, *original_source))
+        _normalize_document_path(safe_name)
+        saved = save_upload(self.catalog, safe_name, content, original_source=original_source,
+                            version_of_document_id=version_of_document_id, independent=independent,
+                            expected_version_id=expected_version_id)
+        record = saved["record"]
+        metadata = dict(record.metadata)
+        if saved["reuse"]:
+            version = saved["reuse"]
+            return {
+                "document_id": record.doc_id, "version_id": version["version_id"], "version_number": version["version"],
+                "current_version_id": f"{record.doc_id}:v{record.version}", "is_current": version["version"] == record.version,
+                "filename": safe_name, "created_new_version": False, "reused_existing_version": True,
+                "record_source": "knowledge_base", "knowledge_document": _document_json(record),
+                "reuse_reason": saved["reason"], "route": {"targets": ["knowledge_base"]},
+                "processing": {"extraction": {"status": "reused", "method": "existing_version"},
+                               "web_research": {"status": "not_applicable"},
+                               "tos_upload": {"status": "unchanged", "reason": "复用已有版本，不重复上传云端"}},
+                "extracted_fields": [], "scan": {"mode": "reused_existing_version", "queued": 0},
+            }
         if process_now:
             try:
                 client = _ScanAgent(self.env_file)
@@ -990,10 +987,6 @@ class ScreenContext:
                 client = None
                 model = None
                 extraction_error = friendly_docflow_error(exc)
-        if existing:
-            record = self.catalog.update(existing.doc_id, content, metadata=metadata, force_version=True)
-        else:
-            record = self.catalog.create(relative_path, content, metadata=metadata)
         claim_index: dict[str, Any] | None = None
         if process_now and not extraction_error:
             try:
@@ -1079,7 +1072,9 @@ class ScreenContext:
             "document_id": record.doc_id,
             "version_id": f"{record.doc_id}:v{record.version}",
             "version_number": record.version,
-            "filename": record.name,
+            "created_new_version": True,
+            "filename": safe_name,
+            "record_source": "knowledge_base", "knowledge_document": _document_json(record),
             "relative_path": record.relative_path,
             "route": {"targets": ["knowledge_base"], "confidence": "user_selected", "llm_used": False},
             "processing": {
@@ -1254,6 +1249,7 @@ def create_app(
     app.include_router(tos_router)
     app.include_router(knowledge_cloud_router)
     app.include_router(file_router)
+    app.include_router(library_router)
     app.include_router(knowledge_import_router)
     app.state.context = context
     app.state.docflow = DocFlowProcessor(store=DocFlowStore(str(context.catalog.database.location)))
@@ -1262,6 +1258,14 @@ def create_app(
     app.state.docflow_lifecycle_worker_started = False
     app.state.docflow_kb_sync_lock = threading.Lock()
     app.state.docflow_kb_sync_worker_started = False
+
+    @app.exception_handler(IdentityChoiceRequired)
+    def identity_choice_error(_request, exc):
+        return JSONResponse(status_code=409, content={"detail": exc.detail})
+
+    @app.exception_handler(ConcurrentModificationError)
+    def identity_changed_error(_request, exc):
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -1317,25 +1321,25 @@ def create_app(
         finally:
             app.state.docflow_kb_sync_lock.release()
 
-    def _validate_knowledge_overwrite(filename: str, version_of_document_id: str | None) -> None:
-        safe_name = knowledge_filename(filename)
-        relative_path = _normalize_document_path(safe_name)
-        existing = next((item for item in ctx().catalog.list(lifecycle="active") if item.relative_path == relative_path), None)
-        if existing and not version_of_document_id:
-            raise HTTPException(status_code=409, detail={
-                "message": f"本地已有同名知识文档：{existing.name}。重新解析会追加新版本，保留历史记录。",
-                "document_id": existing.doc_id,
-                "version": existing.version,
-            })
-        if version_of_document_id:
-            try:
-                requested = ctx().catalog.get(version_of_document_id)
-            except DocumentNotFoundError as exc:
-                raise HTTPException(status_code=404, detail="待覆盖的知识库文档不存在") from exc
-            if requested.relative_path != relative_path or (existing and existing.doc_id != requested.doc_id):
-                raise HTTPException(status_code=409, detail="覆盖文档与上传文件名不匹配，请刷新后重试")
-            if not existing or existing.doc_id != requested.doc_id:
-                raise HTTPException(status_code=409, detail="待覆盖文档已被删除或更名")
+    def _knowledge_preflight(filename, content, identity):
+        try:
+            plan = plan_upload(ctx().catalog, knowledge_filename(filename), knowledge_text(filename, content),
+                               source_sha256=hashlib.sha256(content).hexdigest(), **identity)
+        except DocumentNotFoundError as exc:
+            raise HTTPException(404, "目标知识文档不存在或已删除") from exc
+        if plan["record"] and not plan["reuse"]:
+            record = plan["record"]
+            identity["expected_version_id"] = f"{record.doc_id}:v{record.version}"
+        return plan
+
+    def _media_duplicate_preflight(content):
+        # Preserve the existing same-version cloud repair choice, but an intact
+        # duplicate is now reused instead of offering forced reprocessing.
+        try:
+            app.state.docflow.check_duplicate_content(content)
+        except DocFlowDuplicateError as exc:
+            if exc.code != "duplicate_content":
+                raise
 
     def ctx() -> ScreenContext:
         return app.state.context
@@ -1373,6 +1377,8 @@ def create_app(
         target: str = Form(default="auto"),
         media_id: str | None = Form(default=None),
         version_of_document_id: str | None = Form(default=None),
+        knowledge_as_independent: bool = Form(default=False),
+        expected_version_id: str | None = Form(default=None),
     ) -> dict[str, Any]:
         content_hash = None
         try:
@@ -1381,16 +1387,19 @@ def create_app(
                 raise DocFlowError("上传文件不能为空")
             if len(content) > MAX_UPLOAD_BYTES:
                 raise DocFlowError("单个文件不能超过 20 MB")
-            content_hash = _reserve_docflow_upload(
-                app.state.docflow, content, allow_document_id=version_of_document_id,
-            )
+            content_hash = _reserve_docflow_upload(content)
             filename = file.filename or "upload.bin"
             selected_route = app.state.docflow._route(
                 filename, content.decode("utf-8-sig", "replace"), target,
             )
+            identity = {"version_of_document_id": version_of_document_id, "independent": knowledge_as_independent,
+                        "expected_version_id": expected_version_id}
+            if "knowledge_base" in selected_route.get("targets", []):
+                _knowledge_preflight(filename, content, identity)
+            if "media" in selected_route.get("targets", []):
+                _media_duplicate_preflight(content)
             if selected_route.get("targets") == ["knowledge_base"]:
-                _validate_knowledge_overwrite(filename, version_of_document_id)
-                return ctx().ingest_knowledge_upload(filename, content)
+                return ctx().ingest_knowledge_upload(filename, content, **identity)
             result = app.state.docflow.process_bytes(
                 content,
                 filename,
@@ -1399,9 +1408,10 @@ def create_app(
                 version_of_document_id=version_of_document_id,
             )
             if "knowledge_base" in selected_route.get("targets", []):
-                _validate_knowledge_overwrite(filename, version_of_document_id)
-                result["knowledge_base"] = ctx().ingest_knowledge_upload(filename, content)
+                result["knowledge_base"] = ctx().ingest_knowledge_upload(filename, content, **identity)
             return result
+        except (IdentityChoiceRequired, ConcurrentModificationError):
+            raise
         except DocFlowDuplicateError as exc:
             raise HTTPException(status_code=409, detail=exc.detail()) from exc
         except (DocFlowError, OSError, ValueError) as exc:
@@ -1415,6 +1425,8 @@ def create_app(
         target: str = Form(default="auto"),
         media_id: str | None = Form(default=None),
         version_of_document_id: str | None = Form(default=None),
+        knowledge_as_independent: bool = Form(default=False),
+        expected_version_id: str | None = Form(default=None),
     ) -> dict[str, Any]:
         content_hash = None
         reservation_transferred = False
@@ -1424,16 +1436,20 @@ def create_app(
                 raise DocFlowError("上传文件不能为空")
             if len(content) > MAX_UPLOAD_BYTES:
                 raise DocFlowError("单个文件不能超过 20 MB")
-            content_hash = _reserve_docflow_upload(
-                app.state.docflow, content, allow_document_id=version_of_document_id,
-            )
+            content_hash = _reserve_docflow_upload(content)
             job_id = uuid.uuid4().hex
             filename = file.filename or "upload.bin"
             selected_route = app.state.docflow._route(
                 filename, content.decode("utf-8-sig", "replace"), target,
             )
+            identity = {"version_of_document_id": version_of_document_id, "independent": knowledge_as_independent,
+                        "expected_version_id": expected_version_id}
             if "knowledge_base" in selected_route.get("targets", []):
-                _validate_knowledge_overwrite(filename, version_of_document_id)
+                plan = _knowledge_preflight(filename, content, identity)
+                if plan["reuse"] and selected_route.get("targets") == ["knowledge_base"]:
+                    return {"status": "completed", "result": ctx().ingest_knowledge_upload(filename, content, **identity)}
+            if "media" in selected_route.get("targets", []):
+                _media_duplicate_preflight(content)
             queued = runs.create(
                 job_id, filename=filename, source_asset=ctx().catalog.assets.put(content),
                 progress={"stage": "queued", "label": "已进入处理队列", "percent": 1},
@@ -1446,7 +1462,7 @@ def create_app(
                             job_id,
                             progress={"stage": "extracting", "label": "DeepSeek 正在抽取字段与声明", "percent": 20},
                         )
-                        result = ctx().ingest_knowledge_upload(filename, content)
+                        result = ctx().ingest_knowledge_upload(filename, content, **identity)
                         runs.update(job_id, status="completed", progress={"stage": "completed", "label": "粗提取完成，等待手动扫描", "percent": 100}, result=result)
                         return
                     result = app.state.docflow.process_bytes(
@@ -1458,7 +1474,7 @@ def create_app(
                         progress_callback=lambda progress: runs.update(job_id, progress=progress),
                     )
                     if "knowledge_base" in selected_route.get("targets", []):
-                        result["knowledge_base"] = ctx().ingest_knowledge_upload(filename, content)
+                        result["knowledge_base"] = ctx().ingest_knowledge_upload(filename, content, **identity)
                     runs.update(job_id, status="completed", progress={"stage": "completed", "label": "处理完成", "percent": 100}, result=result)
                 except Exception as exc:
                     runs.update(job_id, status="failed", progress={"stage": "failed", "label": "处理失败", "percent": 100}, error=friendly_docflow_error(exc))
@@ -1468,6 +1484,8 @@ def create_app(
             threading.Thread(target=worker, name=f"docflow-{job_id[:8]}", daemon=True).start()
             reservation_transferred = True
             return {"job_id": job_id, "status": "running", "progress": queued["progress"]}
+        except (IdentityChoiceRequired, ConcurrentModificationError):
+            raise
         except DocFlowDuplicateError as exc:
             raise HTTPException(status_code=409, detail=exc.detail()) from exc
         except (DocFlowError, OSError, ValueError) as exc:
@@ -1483,7 +1501,7 @@ def create_app(
             content = file.file.read(MAX_UPLOAD_BYTES + 1)
             if not content or len(content) > MAX_UPLOAD_BYTES:
                 raise HTTPException(400, "上传文件不能为空或超过 20 MB")
-            reservation = _reserve_docflow_upload(app.state.docflow, content, allow_document_id=document_id)
+            reservation = _reserve_docflow_upload(content)
             return restore_cloud_assets(app.state.docflow, document_id, version_id, content)
         except DocFlowDuplicateError as exc:
             raise HTTPException(409, detail=exc.detail()) from exc
