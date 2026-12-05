@@ -407,6 +407,12 @@ class LocalDocumentCatalog:
             raise KeyError(f"document version not found: {version_id}")
         return row["content"]
 
+    def resolve_version(self, doc_id: str, version_id: str) -> tuple[str, str]:
+        """Preserve old download links after an explicitly audited chain repair."""
+        record = self.get(doc_id)
+        moved = record.metadata.get("version_relocations", {}).get(version_id)
+        return (moved["document_id"], moved["version_id"]) if moved else (doc_id, version_id)
+
     def current_version_id(self, doc_id: str) -> str:
         record = self.get(doc_id)
         return f"{record.doc_id}:v{record.version}"

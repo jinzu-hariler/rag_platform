@@ -68,8 +68,6 @@ def plan_upload(catalog, filename: str, text: str, *, source_sha256: str = "",
             if same_text and (not source_sha256 or same_source or Path(filename).suffix.lower() in {".md", ".txt"}):
                 return {"record": record, "reuse": version,
                         "reason": "原件完全一致" if same_source else "正文内容一致（忽略编码、换行及 JSON 排版）"}
-    if target:
-        return {"record": target, "reuse": None, "reason": "用户确认追加版本"}
     if independent:
         return {"record": None, "reuse": None, "reason": "用户确认作为独立文档"}
     title, urls = _article_identity(text)
@@ -81,7 +79,13 @@ def plan_upload(catalog, filename: str, text: str, *, source_sha256: str = "",
         same_name = Path(filename).name == (record.metadata.get("knowledge_source_filename") or record.name)
         same_title = bool(title and title == old_title)
         same_source = bool(urls & old_urls)
-        if not (same_name or match["score"] >= .8 or match["score"] >= .6 and (same_title or same_source)):
+        selected = target and record.doc_id == target.doc_id
+        related = match["score"] >= .8 or match["score"] >= .6 and (same_title or same_source)
+        if selected and expected_version_id:
+            if not related:
+                raise ValueError("所选目标与本次文件缺少修订关系证据，请选择新建逻辑文档；不能仅凭文档 ID 归并版本")
+            return {"record": target, "reuse": None, "reason": "用户确认追加版本"}
+        if not (selected or same_name or related):
             continue
         reasons = []
         if same_title:
@@ -99,6 +103,7 @@ def plan_upload(catalog, filename: str, text: str, *, source_sha256: str = "",
         candidates.append({"document_id": record.doc_id, "version_id": f"{record.doc_id}:v{record.version}",
                            "version_number": record.version, "filename": record.metadata.get("knowledge_source_filename") or record.name,
                            "score": match["score"], "reasons": reasons, "diff": diff,
+                           "can_append": related,
                            "numeric_difference": match.get("numeric_difference", [])})
     if candidates:
         candidates.sort(key=lambda item: (-item["score"], item["document_id"]))
@@ -120,16 +125,16 @@ def save_upload(catalog, filename: str, text: str, *, original_source=None,
         if reuse:
             record, version_id = existing, reuse["version_id"]
         else:
-            metadata = {**(existing.metadata if existing else {}),
+            # Content-derived fields and approval belong to a specific version.
+            # Never let an older title/source URL leak into the new extraction.
+            retained = {key: value for key, value in (existing.metadata if existing else {}).items()
+                        if not key.startswith(("knowledge_", "maintenance_", "article_", "identity_"))}
+            metadata = {**retained,
                         "ingest_source": "docflow_knowledge_base", "maintenance_needs_scan": True,
                         "maintenance_labels": ["unscanned"], "maintenance_status": "unscanned",
                         "maintenance_gate": "blocked", "pending_review_count": 0,
                         "identity_decision": plan["reason"], "knowledge_filename": filename}
-            for key in ("maintenance_manual_label", "maintenance_manual_label_version", "maintenance_run_id",
-                        "article_duplicate_version", "maintenance_version", "maintenance_scanned_at",
-                        "maintenance_error", "restored_from_version_id", "knowledge_raw_tos_uri",
-                        "knowledge_raw_tos_status", "knowledge_raw_tos_sha256", "knowledge_raw_tos_version_id",
-                        "knowledge_source_filename", "knowledge_source_sha256", "parent_version_id", "identity_evidence"):
+            for key in ("restored_from_version_id", "parent_version_id"):
                 metadata.pop(key, None)
             if original_source:
                 metadata.update(knowledge_source_filename=source_name, knowledge_source_sha256=digest)

@@ -3,17 +3,20 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Folder, FolderOpened, Document, ArrowRight, Upload, Delete, RefreshLeft } from '@element-plus/icons-vue'
 import LibraryVersionPanel from './LibraryVersionPanel.vue'
+import MediaPackageLibrary from './MediaPackageLibrary.vue'
 
 const emit = defineEmits(['edit', 'new-version', 'changed', 'import'])
-const folders = [{ key: '', label: '全部文件' }, { key: 'media', label: '媒体文档' }, { key: 'knowledge_base', label: '知识库原文' }]
+const folders = [{ key: '', label: '全部文件' }, { key: 'media', label: '媒体文档' }, { key: 'media_packages', label: '媒体包管理' }, { key: 'knowledge_base', label: '知识库原文' }]
 function readQuery() {
   const q = new URLSearchParams(location.search), page = Number(q.get('library_page'))
-  return { kind: folders.some(f => f.key === q.get('library_kind')) ? q.get('library_kind') : '', deleted: q.get('library_deleted') === 'true', search: q.get('library_q') || '', page: Number.isSafeInteger(page) && page > 0 ? page : 1 }
+  return { kind: folders.some(f => f.key === q.get('library_kind')) ? q.get('library_kind') : '', deleted: q.get('library_deleted') === 'true', trash: q.get('library_trash') === 'media_packages' ? 'media_packages' : 'files', search: q.get('library_q') || '', page: Number.isSafeInteger(page) && page > 0 ? page : 1 }
 }
 const filters = reactive(readQuery())
 const result = ref({ items: [], total: 0 }), busy = ref(false), error = ref('')
 const selected = ref(null), versionId = ref(''), opened = ref(false), restoring = ref(false)
 const changing = ref('')
+const packages = ref(null)
+const packagesView = computed(() => filters.deleted ? filters.trash === 'media_packages' : filters.kind === 'media_packages')
 const category = computed(() => filters.deleted ? '回收站' : folders.find(f => f.key === filters.kind)?.label || '全部文件')
 const version = computed(() => selected.value?.versions.find(v => v.version_id === versionId.value))
 let sequence = 0
@@ -25,12 +28,21 @@ async function request(path, options) {
 }
 function remember() {
   const url = new URL(location.href)
-  const values = { library_kind: filters.kind, library_deleted: filters.deleted ? 'true' : '', library_q: filters.search, library_page: filters.page > 1 ? filters.page : '', library_doc: opened.value ? selected.value?.id : '', library_version: opened.value ? versionId.value : '' }
+  const values = { library_kind: filters.kind, library_deleted: filters.deleted ? 'true' : '', library_trash: filters.deleted ? filters.trash : '', library_q: filters.search, library_page: filters.page > 1 ? filters.page : '', library_doc: opened.value ? selected.value?.id : '', library_version: opened.value ? versionId.value : '' }
   for (const [key, value] of Object.entries(values)) { if (value) url.searchParams.set(key, value); else url.searchParams.delete(key) }
   history.replaceState(null, '', url)
 }
 async function reload(reset = false) {
   if (reset) filters.page = 1
+  if (packagesView.value) {
+    sequence++; busy.value = false
+    const query = new URLSearchParams(location.search), target = query.get('library_doc')
+    await packages.value?.reload()
+    if (!filters.deleted && !opened.value && target?.startsWith('media:') && query.get('library_version')) {
+      await openPackage({ document_id: target.slice(6), version_id: query.get('library_version') })
+    } else remember()
+    return
+  }
   const token = ++sequence
   busy.value = true; error.value = ''
   try {
@@ -53,7 +65,21 @@ async function reload(reset = false) {
 }
 function open(group) { if (group.deleted) return; selected.value = group; versionId.value = group.current.version_id; opened.value = true; remember() }
 function chooseVersion(id) { versionId.value = id; remember() }
+async function openPackage(item) {
+  try {
+    const data = await request(`/api/files?${new URLSearchParams({ kind: 'media', search: item.document_id, page_size: 100 })}`)
+    const group = data.items.find(g => g.document_id === item.document_id)
+    if (!group || !group.versions.some(v => v.version_id === item.version_id)) {
+      closeDrawer(); await packages.value?.reload()
+      ElMessage.warning('该版本状态已变化，已更新列表；移除的包请在回收站查看')
+      return
+    }
+    selected.value = group; versionId.value = item.version_id; opened.value = true; remember()
+  } catch (err) { ElMessage.error(err.message) }
+}
 function folder(key, deleted = false) { filters.kind = key; filters.deleted = deleted; selected.value = null; opened.value = false; remember(); reload(true) }
+function chooseTrash(value) { filters.trash = value; selected.value = null; opened.value = false; remember(); reload(true) }
+function packageChanged() { closeDrawer(); emit('changed') }
 function stamp(value) { return value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '未知时间' }
 function published(group) {
   const item = group.versions.find(v => v.version_id === group.published_version_id)
@@ -107,6 +133,9 @@ onUnmounted(() => { sequence++; removeEventListener('popstate', restoreQuery) })
         <div class="library-breadcrumb"><span>文件库</span><el-icon><ArrowRight /></el-icon><b>{{ category }}</b></div>
         <div class="library-tools"><el-button @click="reload()">刷新</el-button><el-button type="primary" @click="emit('import')"><el-icon><Upload /></el-icon>录入文件</el-button></div>
       </header>
+      <el-radio-group v-if="filters.deleted" class="library-trash-tabs" :model-value="filters.trash" @update:model-value="chooseTrash"><el-radio-button value="files">已删除文件</el-radio-button><el-radio-button value="media_packages">媒体包回收站</el-radio-button></el-radio-group>
+      <MediaPackageLibrary v-if="packagesView" :key="filters.deleted ? 'trash' : 'active'" ref="packages" :deleted="filters.deleted" @open="openPackage" @changed="packageChanged" />
+      <template v-else>
       <form class="library-search" @submit.prevent="reload(true)"><el-input v-model="filters.search" clearable aria-label="搜索文件库" placeholder="按文件名称搜索" @clear="reload(true)" /><el-button native-type="submit">搜索</el-button><span>{{ result.total }} 个文件 · 最近录入优先</span></form>
       <el-alert v-if="filters.deleted" class="library-trash-note" title="回收站保留完整文件及版本关系" description="知识原文按配置保留（默认 30 天），媒体文件保留 15 天。恢复不新增版本，须重新检查后发布；TOS 对象和云端索引不等于本页可见状态。" type="info" show-icon :closable="false" />
       <el-alert v-if="error" :title="error" type="error" show-icon :closable="false"><el-button text @click="reload()">重试</el-button></el-alert>
@@ -118,6 +147,7 @@ onUnmounted(() => { sequence++; removeEventListener('popstate', restoreQuery) })
         <el-table-column label="操作" width="170" fixed="right"><template #default="{ row }"><div class="library-row-actions"><el-button v-if="row.deleted" link type="primary" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click.stop="changeDeletion(row, true)"><el-icon><RefreshLeft /></el-icon>恢复文件</el-button><template v-else><el-button link type="primary" @click.stop="open(row)">打开文件</el-button><el-button link type="danger" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click.stop="changeDeletion(row)"><el-icon><Delete /></el-icon>删除</el-button></template></div></template></el-table-column>
       </el-table>
       <footer class="library-footer"><span>时间按浏览器时区显示 · {{ Intl.DateTimeFormat().resolvedOptions().timeZone }}</span><el-pagination v-model:current-page="filters.page" :page-size="15" :total="result.total" layout="prev, pager, next" @current-change="reload()" /></footer>
+      </template>
     </div>
     <el-drawer :model-value="opened" class="library-drawer" size="min(1120px, 96vw)" destroy-on-close @close="closeDrawer">
       <template #header><div class="library-drawer-heading"><small>{{ selected?.kind === 'media' ? '媒体文档' : '知识库原文' }}</small><h2>{{ selected?.title }}</h2></div></template>
@@ -134,6 +164,7 @@ onUnmounted(() => { sequence++; removeEventListener('popstate', restoreQuery) })
 </template>
 
 <style scoped>
+.library-trash-tabs { margin: 0 20px 16px; }
 .file-library { display: grid; grid-template-columns: 205px minmax(0, 1fr); min-height: 570px; background: white; border: 1px solid #e1e7ef; border-radius: 14px; overflow: hidden; }
 .library-folders { background: #f8faff; border-right: 1px solid #e5eaf3; padding: 25px 14px; }.folder-heading { font-size: 11px; font-weight: 700; color: #8692a7; letter-spacing: 2px; margin: 0 12px 20px; }
 .library-folders button { width: 100%; display: flex; align-items: center; gap: 11px; padding: 13px 14px; border: 0; border-radius: 8px; background: none; color: #586b86; text-align: left; cursor: pointer; font: inherit; font-size: 13px; margin-bottom: 6px; }.library-folders button.nested { padding-left: 28px; }.library-folders button.chosen { color: #2e62b9; background: #e9f0fd; font-weight: 600; }.library-folders .el-icon { font-size: 19px; }

@@ -12,7 +12,7 @@ from fastapi.responses import Response
 from rag_agent.catalog import DocumentNotFoundError
 
 from web.tos_storage import download_object, same_origin
-from web.docflow_store import LIBRARY_DELETE_REASON
+from web.docflow_store import LIBRARY_DELETE_REASON, DocFlowStoreError
 
 router = APIRouter(prefix="/api/files", tags=["文件管理"], dependencies=[Depends(same_origin)])
 
@@ -45,6 +45,67 @@ def published_knowledge(store):
             if not previous or (item.get("last_synced_at") or "") > (previous.get("last_synced_at") or ""):
                 published[item["document_id"]] = item
     return published
+
+
+@router.get('/media-packages')
+def media_packages(request: Request, search: str = '', deleted: bool = False, page: int = Query(1, ge=1),
+                   page_size: int = Query(15, ge=1, le=100)):
+    """Retained media archives, independent of transient upload results."""
+    processor = request.app.state.docflow
+    packages = {}
+    rows = list(media_records(processor.store, include_terminal=True))
+    heads = {row['document_id']: row['record_state'] for row in rows if row['is_current']}
+    tombstones = processor.store.deleted_media_packages()
+    terminal = {'pending_delete', 'deleted', 'purged'}
+    for row in rows:
+        key = (row['document_id'], row['version_id'])
+        removed = row['record_state'] in terminal or heads.get(key[0]) in terminal
+        in_trash = removed or key in tombstones
+        if key in packages or row['record_state'] == 'purged' or in_trash != deleted:
+            continue
+        if search.casefold() not in (row['filename'] + row['document_id']).casefold():
+            continue
+        reference = row.get('archive_path') or ''
+        info = processor.assets.info(reference) if reference.startswith('db://assets/') else None
+        uri = row.get('media_package_uri')
+        packages[key] = {
+            'id': ':'.join(key), 'document_id': key[0], 'version_id': key[1],
+            'filename': f"{Path(row['filename']).stem}-v{row['version_number']}.tar.gz",
+            'source_filename': row['filename'], 'version_number': row['version_number'],
+            'is_current': row['is_current'], 'created_at': row['created_at'],
+            'health': row['record_state'], 'health_reason': row.get('record_state_reason'),
+            'deleted': in_trash, 'deleted_at': tombstones.get(key),
+            'removal_reason': ('原文件或版本已移除／进入清理队列' if removed else '该版本媒体包已移入回收站') if in_trash else None,
+            'can_restore': key in tombstones and not removed, 'can_open': not removed,
+            'storage': 'database' if info else 'tos' if uri else 'missing',
+            'size_bytes': info['size_bytes'] if info else None,
+            'sha256': info['sha256'] if info else None,
+            'download_url': f'/api/files/media/{key[0]}/{key[1]}/download' + ('?deleted=true' if deleted else '') if info or uri else None,
+        }
+    items = sorted(packages.values(), key=lambda item: (instant(item['created_at']), item['id']), reverse=True)
+    return {'items': items[(page - 1) * page_size:page * page_size], 'total': len(items), 'page': page}
+
+
+@router.delete('/media-packages/{document_id}/{version_id}')
+def delete_media_package(request: Request, document_id: str, version_id: str):
+    return change_media_package(request, document_id, version_id)
+
+
+@router.post('/media-packages/{document_id}/{version_id}/restore')
+def restore_media_package(request: Request, document_id: str, version_id: str):
+    return change_media_package(request, document_id, version_id, restore=True)
+
+
+def change_media_package(request, document_id, version_id, *, restore=False):
+    store = request.app.state.docflow.store
+    if not store.get_version(document_id, version_id):
+        raise HTTPException(404, '媒体版本不存在')
+    try:
+        store.change_media_package_deletion(document_id, version_id, restore=restore)
+    except DocFlowStoreError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {'status': 'restored' if restore else 'deleted', 'document_id': document_id,
+            'version_id': version_id, 'cloud_deleted': False, 'original_deleted': False}
 
 
 @router.get("")
@@ -130,9 +191,11 @@ def records(request: Request, search: str = "", kind: str = "", health: str = ""
             "page_size": page_size, "database": context.catalog.database.dialect}
 
 
-def archive_response(processor, snapshot):
+def archive_response(processor, snapshot, *, include_deleted=False):
     if not snapshot or snapshot.get("record_state") == "purged":
         raise HTTPException(404, "该版本的归档已清理或不存在")
+    if not include_deleted and (snapshot['document_id'], snapshot['version_id']) in processor.store.deleted_media_packages():
+        raise HTTPException(404, '该媒体包已移入回收站，请在媒体包回收站查看或恢复')
     from urllib.parse import quote
     reference = snapshot.get("archive_path")
     if reference and reference.startswith("db://assets/"):
@@ -157,10 +220,11 @@ def archive_response(processor, snapshot):
 
 
 @router.get("/{kind}/{document_id}/{version_id}/download")
-def version_download(request: Request, kind: str, document_id: str, version_id: str):
+def version_download(request: Request, kind: str, document_id: str, version_id: str, deleted: bool = False):
     context = request.app.state.context
     if kind == "knowledge_base":
         try:
+            document_id, version_id = context.catalog.resolve_version(document_id, version_id)
             record = context.catalog.get(document_id)
         except DocumentNotFoundError:
             raise HTTPException(404, "找不到该文件") from None
@@ -172,13 +236,17 @@ def version_download(request: Request, kind: str, document_id: str, version_id: 
     if kind != "media":
         raise HTTPException(400, "未知文件类型")
     processor = request.app.state.docflow
-    return archive_response(processor, processor.store.get_version(document_id, version_id))
+    return archive_response(processor, processor.store.get_version(document_id, version_id), include_deleted=deleted)
 
 
 @router.get("/{kind}/{document_id}/{version_id}/content")
 def version_content(request: Request, kind: str, document_id: str, version_id: str):
     context = request.app.state.context
     if kind == "knowledge_base":
+        try:
+            document_id, version_id = context.catalog.resolve_version(document_id, version_id)
+        except DocumentNotFoundError:
+            raise HTTPException(404, "找不到该版本") from None
         if not any(v["version_id"] == version_id for v in context.catalog.list_versions(document_id)):
             raise HTTPException(404, "找不到该版本")
         return {"content": context.catalog.read_version(version_id)}

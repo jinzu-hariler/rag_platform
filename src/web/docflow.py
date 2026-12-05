@@ -3125,12 +3125,8 @@ class DocFlowProcessor:
                 preferred_allowed = preferred in {
                     candidate["new_document_id"], candidate["matched_document_id"],
                 }
-                current_new = self.store.current_version(candidate["new_document_id"])
-                current_matched = self.store.current_version(candidate["matched_document_id"])
-                candidate_is_current = (
-                    current_new and current_new.get("version_id") == candidate["new_version_id"]
-                    and current_matched and current_matched.get("version_id") == candidate["matched_version_id"]
-                )
+                from web.media_health import pair_is_current
+                candidate_is_current = pair_is_current(self.store, candidate)
                 needs_review = (
                     bool(decision.get("needs_review"))
                     or candidate["candidate_type"] in {"conflict", "near_duplicate", "supplement", "low_confidence"}
@@ -3187,10 +3183,11 @@ class DocFlowProcessor:
             except Exception as exc:
                 reason = f"健康检测失败：{friendly_docflow_error(exc)}"
                 self.store.set_record_state(
-                    candidate["new_document_id"], candidate["new_version_id"], "active",
+                    candidate["new_document_id"], candidate["new_version_id"], "pending_review",
                     reason=reason,
                 )
-                self.store.finish_health_task(candidate["candidate_id"], "failed", reason=reason)
+                self.store.finish_health_task(candidate["candidate_id"], "pending_review", reason=reason,
+                                              decision={'needs_review': True, 'reason': reason})
         return resolved
 
     def process_health_tasks(self) -> dict[str, int]:
@@ -3226,7 +3223,8 @@ class DocFlowProcessor:
             "failed": sum(status == "failed" for status in states),
         }
 
-    def resolve_health_task(self, candidate_id: str, preferred_document_id: str, *, keep_both: bool = False) -> dict[str, Any]:
+    def resolve_health_task(self, candidate_id: str, preferred_document_id: str, *, keep_both: bool = False,
+                            preferred_version_id: str = '') -> dict[str, Any]:
         if not self.store:
             raise DocFlowError("数据库未配置")
         task = next(
@@ -3243,16 +3241,8 @@ class DocFlowProcessor:
             raise DocFlowError("候选已处理或不存在")
         if not keep_both and preferred_document_id not in {candidate["new_document_id"], candidate["matched_document_id"]}:
             raise DocFlowError("保留文档必须是当前候选中的一篇")
-        stale_versions: list[tuple[str, str]] = []
-        for document_id, version_id in (
-            (candidate["new_document_id"], candidate["new_version_id"]),
-            (candidate["matched_document_id"], candidate["matched_version_id"]),
-        ):
-            current = self.store.current_version(document_id)
-            if not current or current.get("version_id") != version_id:
-                stale_versions.append((document_id, version_id))
-
-        if stale_versions:
+        from web.media_health import pair_is_current
+        if not pair_is_current(self.store, candidate):
             reason = "候选版本已由其他健康任务更新，已跳过旧候选；请以最新候选为准"
             self.store.decide_candidate(candidate_id, "rejected")
             self.store.finish_health_task(
@@ -3265,6 +3255,30 @@ class DocFlowProcessor:
                 "status": "stale",
                 "reason": reason,
             }
+
+        if candidate['new_document_id'] == candidate['matched_document_id']:
+            if preferred_version_id not in {candidate['new_version_id'], candidate['matched_version_id']}:
+                raise DocFlowError('同一文件的版本审核必须明确选择版本，不能只用文档 ID 判断')
+            document_id = candidate['new_document_id']
+            chosen = preferred_version_id
+            if chosen == candidate['matched_version_id']:
+                chosen = self.rollback_version(document_id, chosen, update_latest_archive=False)['version_id']
+                # The reviewer approved this version relationship, not unrelated
+                # conflicts against other files. Recheck the restored body.
+                for recalled in self.store.detect_candidates_for_version(document_id, chosen):
+                    if recalled['matched_document_id'] == document_id:
+                        self.store.decide_candidate(recalled['candidate_id'], 'confirmed')
+                        self.store.finish_health_task(recalled['candidate_id'], 'completed',
+                                                      reason='人工选择恢复旧版本，已确认此父版本关系',
+                                                      decision={'manual': True, 'preferred_version_id': preferred_version_id})
+            reason = '人工确认媒体版本；所有历史版本和媒体包保留，不执行重复文件删除'
+            self.store.decide_candidate(candidate_id, 'confirmed')
+            self.store.finish_health_task(candidate_id, 'completed', reason=reason,
+                                          decision={'manual': True, 'preferred_version_id': preferred_version_id})
+            if not self.store.list_candidates(document_id=document_id, version_id=chosen, status='pending'):
+                self.store.set_record_state(document_id, chosen, 'processed', reason=reason)
+                self.store.publish_media(document_id, chosen)
+            return {'candidate_id': candidate_id, 'status': 'version_confirmed', 'version_id': chosen}
 
         if keep_both:
             reason = "人工核对正文后认定两份均需保留，不合并、不撤回"

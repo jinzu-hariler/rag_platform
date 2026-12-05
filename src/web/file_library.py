@@ -73,6 +73,7 @@ def selected_version(request, kind, document_id, version_id):
     elif kind == "knowledge_base":
         catalog = request.app.state.context.catalog
         try:
+            document_id, version_id = catalog.resolve_version(document_id, version_id)
             record = catalog.get(document_id)
             if record.lifecycle == "active":
                 for version in catalog.list_versions(document_id):
@@ -115,6 +116,8 @@ def file_response(content, filename, *, inline=False, media_type=None):
 @router.get("/{kind}/{document_id}/{version_id}")
 def version_assets(request: Request, kind: str, document_id: str, version_id: str):
     snapshot = selected_version(request, kind, document_id, version_id)
+    if kind == "knowledge_base":
+        document_id, version_id = snapshot["doc_id"], snapshot["version_id"]
     assets = request.app.state.docflow.assets
     store = request.app.state.docflow.store
     filename, digest, raw_uri = source_identity(kind, snapshot)
@@ -143,8 +146,10 @@ def version_assets(request: Request, kind: str, document_id: str, version_id: st
         publication = store.media_publication(document_id)
         reference = snapshot.get("archive_path") or ""
         archive = assets.info(reference) if reference.startswith("db://assets/") else None
-        manifest.append({"role": "package", "label": "媒体交付包", "filename": f"{Path(filename).stem}-v{snapshot['version_number']}.tar.gz",
-                         "zone": "small", "available": bool(archive or snapshot.get("media_package_uri")),
+        package_deleted = (document_id, version_id) in store.deleted_media_packages()
+        manifest.append({"role": "package", "label": "媒体交付包（已移入回收站）" if package_deleted else "媒体交付包", "filename": f"{Path(filename).stem}-v{snapshot['version_number']}.tar.gz",
+                         "zone": "small", "available": not package_deleted and bool(archive or snapshot.get("media_package_uri")),
+                         "unavailable_reason": "已移入媒体包回收站" if package_deleted else None,
                          "size_bytes": archive["size_bytes"] if archive else None,
                          "storage": "database" if archive else "tos" if snapshot.get("media_package_uri") else "missing",
                          "tos_uri": snapshot.get("media_package_uri"), "download_url": download,
@@ -175,7 +180,7 @@ def original_download(request: Request, kind: str, document_id: str, version_id:
     snapshot = selected_version(request, kind, document_id, version_id)
     filename, digest, uri = source_identity(kind, snapshot)
     if not digest and kind == "knowledge_base":
-        content = request.app.state.context.catalog.read_version(version_id).encode("utf-8")
+        content = request.app.state.context.catalog.read_version(snapshot["version_id"]).encode("utf-8")
     else:
         try:
             content = request.app.state.docflow.read_original(digest, uri)

@@ -4,6 +4,7 @@ No substitute parsers or cloud clients. Default checks use genuine stored origin
 without external writes. The opt-in case calls the real extraction service through
 the upload API, then performs the real health scan in the isolated database.
 """
+import hashlib
 import json
 import os
 import time
@@ -26,13 +27,95 @@ OTHER = Path(r"D:\notes_fosho\知识库文档\新文档\original_knowledge\origi
 
 @pytest.fixture
 def identity(tmp_path, monkeypatch):
-    samples = sorted(SAMPLES.glob("*.md"), key=lambda path: len(path.name))
-    if len(samples) != 2:
+    originals = list(SAMPLES.glob("*26-09-22 - 副本.md"))
+    revisions = list(SAMPLES.glob("*测试版本v2.0.md"))
+    samples = originals + revisions
+    if len(originals) != 1 or len(revisions) != 1:
         pytest.skip("Requires the user's two actual conflicting test files")
     app = create_app(tmp_path / "no-source-folder", tmp_path / "platform.sqlite3", ROOT / ".env")
     monkeypatch.setenv("TOS_ACCESS_KEY", "")
     monkeypatch.setenv("TOS_SECRET_KEY", "")
     return app, TestClient(app), samples
+
+
+def test_all_five_real_files_stay_in_two_explicit_families(identity):
+    app, client, _ = identity
+    families = [sorted(SAMPLES.glob("=*.md")), sorted(SAMPLES.glob("知识库流程梳理*.md"))]
+    assert [len(group) for group in families] == [3, 2], "Update the real five-file acceptance set explicitly"
+    documents = []
+    for sources in families:
+        first = ingest(app, sources[0])
+        documents.append(first["document_id"])
+        for source in sources[1:]:
+            response = upload(client, source, asynchronous=True)
+            assert response.status_code == 409, response.text
+            candidates = response.json()["detail"]["candidates"]
+            assert {item["document_id"] for item in candidates} == {first["document_id"]}
+            head = app.state.context.catalog.current_version_id(first["document_id"])
+            ingest(app, source, version_of_document_id=first["document_id"], expected_version_id=head)
+    assert len(set(documents)) == 2
+    assert [len(app.state.context.catalog.list_versions(doc)) for doc in documents] == [3, 2]
+    assert client.get("/api/files").json()["total"] == 2
+    # A stale page supplying an old target must not silently append an unrelated file.
+    other = families[1][0]
+    catalog = app.state.context.catalog
+    catalog.soft_delete(documents[1])
+    response = upload(client, other, asynchronous=True, version_of_document_id=documents[0])
+    assert response.status_code == 409
+    assert not next(item for item in response.json()["detail"]["candidates"] if item["document_id"] == documents[0])["can_append"]
+    response = upload(client, other, asynchronous=True, version_of_document_id=documents[0],
+                      expected_version_id=catalog.current_version_id(documents[0]))
+    assert response.status_code == 400 and "修订关系" in response.text
+    assert len(catalog.list_versions(documents[0])) == 3
+
+
+def test_media_rejects_knowledge_target_before_queuing(identity):
+    app, client, (source, _) = identity
+    knowledge = ingest(app, source)
+    pdf = next(SAMPLES.glob("*Proposal.pdf"))
+    for suffix in ("", "/async"):
+        response = client.post("/api/docflow/jobs" + suffix,
+            files={"file": (pdf.name, pdf.read_bytes(), "application/pdf")},
+            data={"target": "media", "version_of_document_id": knowledge["document_id"]})
+        assert response.status_code == 400 and "不是可用的媒体文档" in response.text
+
+
+def test_repair_real_mixed_history_preserves_bytes_and_old_downloads(identity):
+    from rag_agent.identity_repair import split_mixed_chain
+    app, client, (source, revised) = identity
+    first = ingest(app, source)
+    doc = first["document_id"]
+    catalog = app.state.context.catalog
+    sources = [source, revised, SAMPLES / "知识库流程梳理.md", SAMPLES / "知识库流程梳理 - 副本.md"]
+    for source in sources[1:]:
+        raw = source.read_bytes()
+        catalog.assets.put(raw)
+        record = catalog.get(doc)
+        metadata = {**record.metadata, "knowledge_source_filename": source.name,
+                    "knowledge_filename": source.name, "knowledge_source_sha256": hashlib.sha256(raw).hexdigest()}
+        catalog.update(doc, raw.decode("utf-8-sig"), metadata=metadata, preserve_source=True)
+    before = [(row["version_id"], catalog.read_version(row["version_id"])) for row in catalog.list_versions(doc)]
+    planned = split_mixed_chain(catalog.database.location, doc, 3)
+    assert len(catalog.list_versions(doc)) == 4  # A plan is read-only.
+    repaired = split_mixed_chain(catalog.database.location, doc, 3, apply=True)
+    assert planned == repaired
+    assert client.get("/api/files").json()["total"] == 2
+    assert len(catalog.list_versions(doc)) == 2
+    new_doc = repaired["new_document_id"]
+    assert len(catalog.list_versions(new_doc)) == 2
+    assert catalog.get(new_doc).metadata["parent_version_id"] == f"{new_doc}:v1"
+    assert catalog.get(doc).version == 4  # Stable published suffix IDs are not renumbered.
+    for old_version, body in before:
+        base = f"/api/library/knowledge_base/{doc}/{old_version}"
+        response = client.get(base)
+        assert response.status_code == 200, response.text
+        assert client.get(base + "/text").content == body.encode()
+        expected = sources[int(old_version.rsplit('v', 1)[1]) - 1].read_bytes()
+        assert client.get(base + "/original").content == expected
+    with catalog.database.connect() as db:
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    assert catalog.get(new_doc).metadata["maintenance_gate"] == "blocked"
+    assert catalog.get(doc).metadata["maintenance_gate"] == "blocked"
 
 
 def ingest(app, source, **kwargs):

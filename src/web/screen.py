@@ -132,6 +132,7 @@ class DocFlowCandidateDecision(BaseModel):
 
 class DocFlowHealthDecision(BaseModel):
     preferred_document_id: str = ""
+    preferred_version_id: str = ""
     decision: str = "keep"
 
 
@@ -1327,10 +1328,20 @@ def create_app(
                                source_sha256=hashlib.sha256(content).hexdigest(), **identity)
         except DocumentNotFoundError as exc:
             raise HTTPException(404, "目标知识文档不存在或已删除") from exc
-        if plan["record"] and not plan["reuse"]:
-            record = plan["record"]
-            identity["expected_version_id"] = f"{record.doc_id}:v{record.version}"
         return plan
+
+    def _validate_upload_target(route, document_id, expected_version_id):
+        if not document_id:
+            return
+        targets = route.get("targets", [])
+        if len(targets) != 1:
+            raise HTTPException(400, "媒体和知识库使用独立的版本链；同时导入时请使用新建逻辑文档")
+        if targets == ["media"]:
+            parent = app.state.docflow.store.current_version(document_id)
+            if not parent:
+                raise HTTPException(400, "所选目标不是可用的媒体文档，请选择新建逻辑文档或已有媒体文件")
+            if expected_version_id and parent["version_id"] != expected_version_id:
+                raise ConcurrentModificationError("媒体目标已有更新，请刷新后重新选择")
 
     def _media_duplicate_preflight(content):
         # Preserve the existing same-version cloud repair choice, but an intact
@@ -1392,6 +1403,7 @@ def create_app(
             selected_route = app.state.docflow._route(
                 filename, content.decode("utf-8-sig", "replace"), target,
             )
+            _validate_upload_target(selected_route, version_of_document_id, expected_version_id)
             identity = {"version_of_document_id": version_of_document_id, "independent": knowledge_as_independent,
                         "expected_version_id": expected_version_id}
             if "knowledge_base" in selected_route.get("targets", []):
@@ -1442,6 +1454,7 @@ def create_app(
             selected_route = app.state.docflow._route(
                 filename, content.decode("utf-8-sig", "replace"), target,
             )
+            _validate_upload_target(selected_route, version_of_document_id, expected_version_id)
             identity = {"version_of_document_id": version_of_document_id, "independent": knowledge_as_independent,
                         "expected_version_id": expected_version_id}
             if "knowledge_base" in selected_route.get("targets", []):
@@ -1727,7 +1740,8 @@ def create_app(
                 return app.state.docflow.resolve_health_task(candidate_id, "", keep_both=True)
             if payload.decision != "keep":
                 raise ValueError("请选择保留一方或两份都保留")
-            return app.state.docflow.resolve_health_task(candidate_id, payload.preferred_document_id)
+            return app.state.docflow.resolve_health_task(candidate_id, payload.preferred_document_id,
+                                                         preferred_version_id=payload.preferred_version_id)
         except (DocFlowError, DocFlowStoreError, OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1767,7 +1781,8 @@ def create_app(
         snapshot = processor.store.published_media_for(media_id) if processor.store else None
         if not snapshot:
             raise HTTPException(status_code=409, detail="该媒体尚无通过健康门禁的发布版本，请从录入记录查看具体版本")
-        return archive_response(processor, snapshot)
+        # Recycling an admin archive entry is not a withdrawal of the approved delivery.
+        return archive_response(processor, snapshot, include_deleted=True)
 
     @app.get("/api/dashboard")
     def dashboard() -> dict[str, Any]:
@@ -2108,12 +2123,8 @@ def create_app(
                     continue
                 if task.get("candidate_status") not in (None, "pending"):
                     continue
-                if (
-                    ("new_is_current" in task and not bool(task.get("new_is_current")))
-                    or ("matched_is_current" in task and not bool(task.get("matched_is_current")))
-                ):
-                    continue
-                if str(task.get("reason") or "").startswith("健康检测失败："):
+                from web.media_health import pair_is_current
+                if not pair_is_current(store, task):
                     continue
                 new_snapshot = store.get_version(task["new_document_id"], task["new_version_id"])
                 old_snapshot = store.get_version(task["matched_document_id"], task["matched_version_id"])

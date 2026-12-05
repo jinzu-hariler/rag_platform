@@ -281,6 +281,15 @@ def _schema_sql() -> str:
             FOREIGN KEY(document_id, restored_from_version_id)
                 REFERENCES docflow_versions(document_id, version_id)
         );
+        CREATE TABLE IF NOT EXISTS docflow_media_package_states (
+            document_id TEXT NOT NULL,
+            version_id TEXT NOT NULL,
+            deleted_at TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(document_id, version_id),
+            FOREIGN KEY(document_id, version_id)
+                REFERENCES docflow_versions(document_id, version_id) ON DELETE CASCADE
+        );
         CREATE TABLE IF NOT EXISTS docflow_document_heads (
             document_id TEXT PRIMARY KEY,
             current_version_id TEXT NOT NULL,
@@ -440,7 +449,7 @@ class DocFlowStore:
                 connection.execute(
                     "INSERT INTO docflow_schema_meta(schema_name, schema_version, updated_at) VALUES (%s, %s, %s) "
                     "ON CONFLICT(schema_name) DO UPDATE SET schema_version=EXCLUDED.schema_version, updated_at=EXCLUDED.updated_at",
-                    ("docflow", 7, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                    ("docflow", 8, datetime.now(timezone.utc).isoformat(timespec="seconds")),
                 )
         except Exception as exc:
             raise DocFlowStoreError(f"无法初始化 DocFlow PostgreSQL schema：{type(exc).__name__}") from exc
@@ -460,7 +469,7 @@ class DocFlowStore:
             connection.execute(
                 "INSERT INTO docflow_schema_meta(schema_name, schema_version, updated_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(schema_name) DO UPDATE SET schema_version=excluded.schema_version, updated_at=excluded.updated_at",
-                ("docflow", 7, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                ("docflow", 8, datetime.now(timezone.utc).isoformat(timespec="seconds")),
             )
         self._backfill_legacy_versions()
         self._migrate_kb_sync_objects()
@@ -1362,6 +1371,37 @@ class DocFlowStore:
                 connection.execute(f"DELETE FROM docflow_media_publications WHERE document_id={placeholder}", (document_id,))
         return len(selected)
 
+    def deleted_media_packages(self) -> dict[tuple[str, str], str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT document_id, version_id, deleted_at FROM docflow_media_package_states WHERE deleted_at IS NOT NULL"
+            ).fetchall()
+        return {(row['document_id'], row['version_id']): row['deleted_at'] for row in rows}
+
+    def change_media_package_deletion(self, document_id: str, version_id: str, *, restore: bool = False) -> None:
+        """Recycle just one managed archive; do not change originals, health or publication."""
+        snapshot = self.get_version(document_id, version_id)
+        if not snapshot or 'media' not in snapshot.get('route', {}).get('targets', []):
+            raise DocFlowStoreError('媒体版本不存在')
+        if not (snapshot.get('archive_path') or snapshot.get('media_package_uri')):
+            raise DocFlowStoreError('该版本尚未生成媒体包')
+        head = self.current_version(document_id)
+        current = self.get_version(document_id, head['version_id']) if head else None
+        terminal = {'pending_delete', 'deleted', 'purged'}
+        if not current or current['record_state'] in terminal or snapshot['record_state'] in terminal:
+            raise DocFlowStoreError('原文件或该版本已移除，请先处理文件回收站或清理队列，不能单独恢复媒体包')
+        placeholder = '?' if self.dialect == 'sqlite' else '%s'
+        now = datetime.now(timezone.utc).isoformat(timespec='seconds')
+        with self._connect() as connection:
+            connection.execute(
+                f"""INSERT INTO docflow_media_package_states(document_id, version_id, deleted_at, updated_at)
+                    VALUES ({', '.join([placeholder] * 4)})
+                    ON CONFLICT(document_id, version_id) DO UPDATE SET
+                    deleted_at={'NULL' if restore else 'COALESCE(docflow_media_package_states.deleted_at, excluded.deleted_at)'},
+                    updated_at=excluded.updated_at""",
+                (document_id, version_id, None if restore else now, now),
+            )
+
     @staticmethod
     def _placement_match(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any] | None:
         media_id = str(new.get(DB_COLUMNS["media_id"]) or "")
@@ -1454,8 +1494,9 @@ class DocFlowStore:
         placeholder = "?" if self.dialect == "sqlite" else "%s"
         with self._connect() as connection:
             current = connection.execute(
-                f"""SELECT content_sha256, media_id FROM docflow_documents
-                    WHERE document_id={placeholder} AND version_id={placeholder}""",
+                f"""SELECT d.content_sha256, d.media_id, v.parent_version_id FROM docflow_documents d
+                    JOIN docflow_versions v ON v.document_id=d.document_id AND v.version_id=d.version_id
+                    WHERE d.document_id={placeholder} AND d.version_id={placeholder}""",
                 (document_id, version_id),
             ).fetchone()
             if not current:
@@ -1518,10 +1559,10 @@ class DocFlowStore:
                           ON rs.document_id=p.source_document_id AND rs.version_id=p.source_version_id
                         WHERE p.media_id={placeholder}
                           AND NOT (p.source_document_id={placeholder} AND p.source_version_id={placeholder})
-                          AND p.source_document_id<>{placeholder}
+                          AND (p.source_document_id<>{placeholder} OR p.source_version_id={placeholder})
                           AND rs.status IN ('active', 'processed', 'pending_review')
                         ORDER BY p.created_at DESC LIMIT 500""",
-                    (media_id, document_id, version_id, document_id),
+                    (media_id, document_id, version_id, document_id, current['parent_version_id']),
                 ).fetchall()
                 for old_row in old_rows:
                     old_item = dict(old_row)
@@ -1552,17 +1593,20 @@ class DocFlowStore:
             body_rows = connection.execute(
                 f"""SELECT j.document_id, j.version_id, j.processed_markdown
                     FROM docflow_jobs j
-                    JOIN docflow_document_heads h ON h.document_id=j.document_id AND h.current_version_id=j.version_id
+                    JOIN docflow_document_heads h ON h.document_id=j.document_id
                     JOIN docflow_record_states s ON s.document_id=j.document_id AND s.version_id=j.version_id
-                    WHERE j.document_id<>{placeholder} AND s.status IN ('active','processed','pending_review')""",
-                (document_id,),
+                    WHERE ((j.document_id<>{placeholder} AND h.current_version_id=j.version_id)
+                        OR (j.document_id={placeholder} AND j.version_id={placeholder}))
+                      AND s.status IN ('active','processed','pending_review')""",
+                (document_id, document_id, current['parent_version_id']),
             ).fetchall()
             for body_row in body_rows:
                 key = (body_row["document_id"], body_row["version_id"])
                 if key in exact_keys:
                     continue
                 match = compare_bodies(body, body_row["processed_markdown"] or "")
-                if match["score"] < .35:
+                is_parent = key == (document_id, current['parent_version_id'])
+                if match["score"] < .35 and not is_parent:
                     continue
                 entry = grouped.setdefault(key, {
                     "matched_document_id": key[0], "matched_version_id": key[1],
@@ -1570,6 +1614,9 @@ class DocFlowStore:
                     "reason": match["reason"], "details": {"placements": []},
                 })
                 entry["details"]["fulltext"] = match
+                if is_parent:
+                    entry['details']['parent_version'] = True
+                    entry['reason'] = '同一文件的新旧版本，必须核对正文差异后人工确认'
 
             priority = {
                 "conflict": 5,
@@ -1681,7 +1728,11 @@ class DocFlowStore:
                     )
             if candidate["candidate_type"] == "exact_duplicate":
                 self.decide_candidate(candidate_id, "confirmed")
-        return self.list_candidates(document_id=document_id, version_id=version_id)
+        persisted = self.list_candidates(document_id=document_id, version_id=version_id)
+        if any(c['candidate_type'] != 'exact_duplicate' and c['status'] == 'pending' for c in persisted):
+            self.set_record_state(document_id, version_id, 'pending_review',
+                                  reason='发现相似正文或字段差异，等待健康检查及人工审核；处理完成不代表审核通过')
+        return persisted
 
     def claim_health_tasks(self, *, stale_before: str, limit: int = 10) -> list[dict[str, Any]]:
         placeholder = "?" if self.dialect == "sqlite" else "%s"

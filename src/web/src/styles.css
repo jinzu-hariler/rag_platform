@@ -1,9 +1,17 @@
 :root { font-family: Inter, "PingFang SC", "Microsoft YaHei", sans-serif; color: #1c2938; background: #f3f6f8; font-synthesis: none; }
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 360px; }
+@media (max-width: 860px) {
+  #app .screen-shell { display: flex; flex-direction: column; }
+  #app .side-rail { flex: 0 0 auto; max-height: 42dvh; }
+  #app .main-stage { width: 100%; }
+}
 button, input, textarea { font-family: inherit; }
-.screen-shell { min-height: 100vh; display: flex; background: #f3f6f8; }
-.side-rail { width: 224px; background: linear-gradient(165deg,#15263e,#101d31); color: #e5edf5; padding: 26px 16px 20px; display: flex; flex-direction: column; flex-shrink: 0; }
+.screen-shell { height: 100dvh; overflow: hidden; display: flex; background: #f3f6f8; }
+.side-rail { width: 224px; background: linear-gradient(165deg,#15263e,#101d31); color: #e5edf5; padding: 26px 16px 20px; display: flex; flex-direction: column; flex-shrink: 0; overflow-y: auto; min-height: 0; }
+.side-rail > * { flex-shrink: 0; }
+.side-rail { overflow-x: hidden; }
+.rail-footer > div { min-width: 0; overflow-wrap: anywhere; }
 .brand-lockup { display: flex; align-items: center; gap: 11px; padding: 0 12px 34px; }
 .brand-lockup strong { display: block; letter-spacing: 2px; font-size: 15px; color: #fff; }
 .brand-lockup small { color: #91a5bd; font-size: 11px; margin-top: 3px; display: block; }
@@ -24,7 +32,7 @@ button, input, textarea { font-family: inherit; }
 .rail-footer b { font-size: 11px; color: #c6d3df; }
 .rail-footer small { color: #7188a1; font-size: 10px; margin-top: 4px; }
 .connection-dot { width: 7px; height: 7px; background: #75b88a; border-radius: 50%; margin-top: 4px; box-shadow: 0 0 0 4px rgba(117,184,138,.14); }
-.main-stage { flex: 1; min-width: 0; padding: 32px 42px 56px; }
+.main-stage { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 32px 42px 56px; }
 .topbar { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 30px; }
 .eyebrow { color: #8a9aab; letter-spacing: 1.7px; font-size: 10px; font-weight: 700; }
 .topbar h1 { margin: 7px 0 4px; font-size: 28px; font-weight: 700; letter-spacing: 0; color: #17283d; }

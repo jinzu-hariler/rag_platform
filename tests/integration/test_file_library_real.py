@@ -39,7 +39,7 @@ def test_real_original_history_edit_and_rollback(library, tmp_path):
     # An actual second upload: the same real document with an appended paragraph.
     revised = original + "\n\n文件库版本联调：第二版。\n".encode()
     second = context.ingest_knowledge_markdown(SAMPLE.name, revised.decode("utf-8-sig"),
-                                             original_source=(SAMPLE.name, revised), version_of_document_id=doc)
+                                             original_source=(SAMPLE.name, revised), version_of_document_id=doc, expected_version_id=v1)
     v2 = second["version_id"]
     assert context.catalog.get(doc).metadata["knowledge_source_sha256"] == hashlib.sha256(revised).hexdigest()
     assert client.get(f"{base}/{v1}/original").content == original
@@ -109,7 +109,7 @@ def test_real_file_delete_all_versions_restore_and_restart(library, tmp_path):
     first = context.ingest_knowledge_markdown(SAMPLE.name, raw.decode("utf-8-sig"), original_source=(SAMPLE.name, raw))
     revised = raw + "\n\n删除恢复联调：保留第二版真实原件。\n".encode()
     second = context.ingest_knowledge_markdown(SAMPLE.name, revised.decode("utf-8-sig"),
-                 original_source=(SAMPLE.name, revised), version_of_document_id=first["document_id"])
+                 original_source=(SAMPLE.name, revised), version_of_document_id=first["document_id"], expected_version_id=first["version_id"])
     doc = first["document_id"]
     path = f"/api/library/knowledge_base/{doc}"
     assert client.delete(path, params={"expected_version_id": first["version_id"]}).status_code == 409

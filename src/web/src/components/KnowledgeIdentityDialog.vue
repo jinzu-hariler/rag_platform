@@ -25,7 +25,7 @@ defineExpose({ choose })
         <pre class="identity-diff">{{ candidate.diff || '正文无行级差异，文件元数据存在差异，请核对原件。' }}</pre>
       </template>
     </template>
-    <template #footer><div class="identity-actions"><el-button @click="finish(null)">取消</el-button><el-button @click="finish({ independent: true })">作为独立文档</el-button><el-button type="primary" :disabled="!candidate" @click="finish({ document_id: candidate.document_id, expected_version_id: candidate.version_id })">确认归入此文档的新版本</el-button></div></template>
+    <template #footer><div class="identity-actions"><el-button @click="finish(null)">取消</el-button><el-button @click="finish({ independent: true })">作为独立文档</el-button><el-button type="primary" :disabled="!candidate || candidate.can_append === false" @click="finish({ document_id: candidate.document_id, expected_version_id: candidate.version_id })">确认归入此文档的新版本</el-button></div></template>
   </el-dialog>
 </template>
 
