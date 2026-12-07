@@ -14,11 +14,11 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from rag_agent.document_identity import IdentityChoiceRequired, content_fingerprint
+from rag_agent.document_identity import content_fingerprint
 from rag_agent.knowledge_health import recall_body_reviews
 from rag_agent.llm import OpenAICompatibleClient
 from rag_agent.workflow import process_changed_documents
-from web.screen import create_app
+from web.screen import _ScanAgent, create_app
 
 ROOT = Path(__file__).resolve().parents[2]
 SAMPLES = Path(r"D:\notes_fosho\知识库文档\测试文档")
@@ -47,7 +47,7 @@ def test_all_five_real_files_stay_in_two_explicit_families(identity):
         first = ingest(app, sources[0])
         documents.append(first["document_id"])
         for source in sources[1:]:
-            response = upload(client, source, asynchronous=True)
+            response = upload(client, source, asynchronous=True, version_of_document_id=first["document_id"])
             assert response.status_code == 409, response.text
             candidates = response.json()["detail"]["candidates"]
             assert {item["document_id"] for item in candidates} == {first["document_id"]}
@@ -166,7 +166,7 @@ def test_different_name_conflict_is_revision_candidate_and_confirmed_parent(iden
     app, client, (original, revised) = identity
     first = ingest(app, original)
     doc = first["document_id"]
-    response = upload(client, revised, asynchronous=True)
+    response = upload(client, revised, asynchronous=True, version_of_document_id=doc)
     assert response.status_code == 409, response.text
     candidate = response.json()["detail"]["candidates"][0]
     assert candidate["document_id"] == doc
@@ -204,11 +204,8 @@ def test_same_filename_does_not_force_unrelated_documents_together(identity):
         pytest.skip("Requires actual independent SChain article")
     first = ingest(app, source)
     other = OTHER.read_bytes()
-    with pytest.raises(IdentityChoiceRequired):
-        app.state.context.ingest_knowledge_markdown(source.name, other.decode("utf-8-sig"),
-                                                   original_source=(source.name, other))
     second = app.state.context.ingest_knowledge_markdown(source.name, other.decode("utf-8-sig"),
-                            original_source=(source.name, other), independent=True)
+                            original_source=(source.name, other))
     assert second["document_id"] != first["document_id"]
     assert second["version_number"] == 1
     assert client.get("/api/files").json()["total"] == 2
@@ -253,7 +250,7 @@ def test_json_metadata_changes_are_not_swallowed_as_duplicates(identity):
     assert content_fingerprint(source.read_text(encoding="utf-8-sig")) != content_fingerprint(revised.read_text(encoding="utf-8-sig"))
 
 
-def test_real_json_reformat_reuses_but_date_metadata_change_requires_choice(identity):
+def test_real_json_reformat_reuses_but_date_metadata_change_stays_independent(identity):
     app, _, (source, _) = identity
     first = ingest(app, source)
     payload = json.loads(source.read_text(encoding="utf-8-sig"))
@@ -263,9 +260,47 @@ def test_real_json_reformat_reuses_but_date_metadata_change_requires_choice(iden
     assert repeated["version_id"] == first["version_id"] and repeated["reused_existing_version"]
     payload["date"] = "26-12-22"
     changed = json.dumps(payload, ensure_ascii=False)
-    with pytest.raises(IdentityChoiceRequired):
-        app.state.context.ingest_knowledge_markdown("仅元数据日期修改.md", changed)
+    distinct = app.state.context.ingest_knowledge_markdown("仅元数据日期修改.md", changed)
+    assert distinct["document_id"] != first["document_id"] and distinct["version_number"] == 1
     assert app.state.context.catalog.get(first["document_id"]).version == 1
+
+
+def test_real_similar_upload_without_target_does_not_need_confirmation(identity, monkeypatch):
+    app, client, (source, revised) = identity
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    first = ingest(app, source)
+    response = upload(client, revised, asynchronous=True)
+    assert response.status_code == 202, response.text
+    second = wait_upload(client, response)
+    assert second["document_id"] != first["document_id"] and second["version_number"] == 1
+
+
+@pytest.mark.parametrize("fast_markdown", [True, False], ids=["standard-markdown", "generic"])
+def test_real_parent_date_diff_survives_cross_document_duplicate(identity, fast_markdown):
+    app, _, (source, revised) = identity
+    context = app.state.context
+    catalog = context.catalog
+    # Preserve the actual revised article body, but store the other source with a different wrapper.
+    payload = json.loads(revised.read_text(encoding="utf-8-sig"))
+    payload["category"] += "（独立来源）"
+    copy = context.ingest_knowledge_markdown("独立来源.md", json.dumps(payload, ensure_ascii=False))
+    first = ingest(app, source)
+    second = ingest(app, revised, version_of_document_id=first["document_id"], expected_version_id=first["version_id"])
+    doc = second["document_id"]
+    with catalog.database.connect() as db:
+        db.execute("UPDATE documents SET created_at = ? WHERE doc_id = ?", ("2025-01-01T00:00:00+00:00", copy["document_id"]))
+    if fast_markdown:
+        process_changed_documents(catalog, context.store, _ScanAgent(context.env_file), document_ids={doc},
+                                  fast_markdown=True, reconcile_relations=False)
+        assert catalog.get(doc).metadata["maintenance_gate"] == "pending_review"
+    else:
+        assert recall_body_reviews(catalog, context.store, catalog.get(doc), catalog.read(doc)) == 1
+    assert catalog.get(doc).metadata["article_duplicate_version"] == 2
+    reviews = context.store.pending_review_details(limit=100)
+    assert len(reviews) == 1
+    assert reviews[0]["new_version_id"] == second["version_id"] and reviews[0]["old_version_id"] == first["version_id"]
+    assert "2026 年 12 月 22 日" in reviews[0]["new_quote"]
+    assert "2026 年 9 月 22 日" in reviews[0]["old_quote"]
 
 
 def test_deleted_document_is_not_reused_and_upload_provenance_can_expire(identity):
@@ -286,7 +321,7 @@ def test_real_api_revision_extraction_and_health(identity):
     app, client, (source, revised) = identity
     first = wait_upload(client, upload(client, source, asynchronous=True))
     assert first["processing"]["extraction"]["status"] == "succeeded", first
-    choice = upload(client, revised, asynchronous=True)
+    choice = upload(client, revised, asynchronous=True, version_of_document_id=first["document_id"])
     assert choice.status_code == 409, choice.text
     candidate = choice.json()["detail"]["candidates"][0]
     second = wait_upload(client, upload(client, revised, asynchronous=True,

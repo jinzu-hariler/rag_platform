@@ -8,6 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         poppler-utils \
+        libreoffice-writer \
         tesseract-ocr \
         tesseract-ocr-chi-sim \
         tesseract-ocr-eng \

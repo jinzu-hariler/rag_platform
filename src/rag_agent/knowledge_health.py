@@ -5,7 +5,7 @@ from rag_agent.catalog import utc_now
 from rag_agent.document_match import changed_quotes, compare_bodies, document_body, normalized_body
 
 
-HEALTH_SCAN_REVISION = 1
+HEALTH_SCAN_REVISION = 2
 
 
 def needs_health_scan(record) -> bool:
@@ -47,7 +47,9 @@ def recall_body_reviews(catalog, store, record, text: str) -> int:
             continue
         candidates.append((other, other_version_id, other_text))
     seen_bodies = set()
-    for other, other_version_id, other_text in (candidates if not duplicate else []):
+    for other, other_version_id, other_text in candidates:
+        if duplicate and other.doc_id != record.doc_id:
+            continue
         body = normalized_body(other_text)
         if body in seen_bodies:
             continue

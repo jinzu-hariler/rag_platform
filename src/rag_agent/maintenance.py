@@ -2441,7 +2441,7 @@ class MaintenancePipeline:
             ranked.append((score, candidate_doc_id, candidate_version_id))
 
         parent_id = record.metadata.get("parent_version_id")
-        if parent_id and not exact_duplicate:
+        if parent_id:
             parent = next((item for item in self.catalog.list_versions(record.doc_id) if item["version_id"] == parent_id), None)
             if parent and parent["content_hash"] != record.content_hash:
                 body_matches[(record.doc_id, parent_id)] = compare_bodies(text, self.catalog.read_version(parent_id))
@@ -2462,23 +2462,25 @@ class MaintenancePipeline:
                     break
 
         candidates = []
-        if not exact_duplicate:
-            seen_bodies = set()
-            for _, candidate_doc_id, candidate_id in sorted(
-                ranked, key=lambda item: (-item[0], self.catalog.get(item[1]).created_at, item[1], item[2]),
-            ):
-                candidate_text = document_body(self.catalog.read_version(candidate_id))
-                body = normalized_body(candidate_text)
-                if body in seen_bodies:
-                    continue
-                seen_bodies.add(body)
-                if candidate_doc_id != record.doc_id or _comparison_value(candidate_text) != _comparison_value(text):
-                    candidates.append({
-                        "candidate_id": candidate_id, "doc_id": candidate_doc_id,
-                        "text": candidate_text,
-                    })
-                    if len(candidates) == 3:
-                        break
+        seen_bodies = set()
+        for _, candidate_doc_id, candidate_id in sorted(
+            ranked, key=lambda item: (item[1] != record.doc_id, -item[0], self.catalog.get(item[1]).created_at, item[1], item[2]),
+        ):
+            # A copy in another document can block publishing, but cannot suppress the version diff.
+            if exact_duplicate and candidate_doc_id != record.doc_id:
+                continue
+            candidate_text = document_body(self.catalog.read_version(candidate_id))
+            body = normalized_body(candidate_text)
+            if body in seen_bodies:
+                continue
+            seen_bodies.add(body)
+            if candidate_doc_id != record.doc_id or _comparison_value(candidate_text) != _comparison_value(text):
+                candidates.append({
+                    "candidate_id": candidate_id, "doc_id": candidate_doc_id,
+                    "text": candidate_text,
+                })
+                if len(candidates) == 3:
+                    break
 
         extracted_at = utc_now()
         prepared_conflicts = []

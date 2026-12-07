@@ -106,6 +106,5 @@ def test_real_renamed_word_file_is_not_misrouted():
     raw = source.read_bytes()
     assert raw.startswith(bytes.fromhex("d0cf11e0a1b11ae1"))
     assert DocFlowProcessor._route(None, source.name, "", "auto")["targets"] == ["knowledge_base"]
-    with pytest.raises(ValueError, match="旧版 DOC"):
-        knowledge_text(source.name, raw)
-    print("Real renamed legacy DOC: routed to knowledge, rejected with a specific format-conversion message")
+    assert "红人" in knowledge_text(source.name, raw)
+    print("Real renamed legacy DOC: routed to knowledge and automatically converted")

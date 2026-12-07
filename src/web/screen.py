@@ -932,8 +932,8 @@ class ScreenContext:
                 raise ValueError("只有活跃文档可以扫描")
         return self._queue_scan(full_scan=False, document_ids=doc_ids)
 
-    def ingest_knowledge_upload(self, filename: str, content: bytes, **identity) -> dict[str, Any]:
-        text = knowledge_text(filename, content)
+    def ingest_knowledge_upload(self, filename: str, content: bytes, *, parsed_text: str | None = None, **identity) -> dict[str, Any]:
+        text = knowledge_text(filename, content) if parsed_text is None else parsed_text
         return self.ingest_knowledge_markdown(
             knowledge_filename(filename), text, process_now=True,
             original_source=(filename, content),
@@ -1324,11 +1324,12 @@ def create_app(
 
     def _knowledge_preflight(filename, content, identity):
         try:
-            plan = plan_upload(ctx().catalog, knowledge_filename(filename), knowledge_text(filename, content),
+            text = knowledge_text(filename, content)
+            plan = plan_upload(ctx().catalog, knowledge_filename(filename), text,
                                source_sha256=hashlib.sha256(content).hexdigest(), **identity)
         except DocumentNotFoundError as exc:
             raise HTTPException(404, "目标知识文档不存在或已删除") from exc
-        return plan
+        return plan, text
 
     def _validate_upload_target(route, document_id, expected_version_id):
         if not document_id:
@@ -1406,12 +1407,13 @@ def create_app(
             _validate_upload_target(selected_route, version_of_document_id, expected_version_id)
             identity = {"version_of_document_id": version_of_document_id, "independent": knowledge_as_independent,
                         "expected_version_id": expected_version_id}
+            parsed_text = None
             if "knowledge_base" in selected_route.get("targets", []):
-                _knowledge_preflight(filename, content, identity)
+                _, parsed_text = _knowledge_preflight(filename, content, identity)
             if "media" in selected_route.get("targets", []):
                 _media_duplicate_preflight(content)
             if selected_route.get("targets") == ["knowledge_base"]:
-                return ctx().ingest_knowledge_upload(filename, content, **identity)
+                return ctx().ingest_knowledge_upload(filename, content, parsed_text=parsed_text, **identity)
             result = app.state.docflow.process_bytes(
                 content,
                 filename,
@@ -1420,7 +1422,7 @@ def create_app(
                 version_of_document_id=version_of_document_id,
             )
             if "knowledge_base" in selected_route.get("targets", []):
-                result["knowledge_base"] = ctx().ingest_knowledge_upload(filename, content, **identity)
+                result["knowledge_base"] = ctx().ingest_knowledge_upload(filename, content, parsed_text=parsed_text, **identity)
             return result
         except (IdentityChoiceRequired, ConcurrentModificationError):
             raise
@@ -1457,10 +1459,11 @@ def create_app(
             _validate_upload_target(selected_route, version_of_document_id, expected_version_id)
             identity = {"version_of_document_id": version_of_document_id, "independent": knowledge_as_independent,
                         "expected_version_id": expected_version_id}
+            parsed_text = None
             if "knowledge_base" in selected_route.get("targets", []):
-                plan = _knowledge_preflight(filename, content, identity)
+                plan, parsed_text = _knowledge_preflight(filename, content, identity)
                 if plan["reuse"] and selected_route.get("targets") == ["knowledge_base"]:
-                    return {"status": "completed", "result": ctx().ingest_knowledge_upload(filename, content, **identity)}
+                    return {"status": "completed", "result": ctx().ingest_knowledge_upload(filename, content, parsed_text=parsed_text, **identity)}
             if "media" in selected_route.get("targets", []):
                 _media_duplicate_preflight(content)
             queued = runs.create(
@@ -1475,7 +1478,7 @@ def create_app(
                             job_id,
                             progress={"stage": "extracting", "label": "DeepSeek 正在抽取字段与声明", "percent": 20},
                         )
-                        result = ctx().ingest_knowledge_upload(filename, content, **identity)
+                        result = ctx().ingest_knowledge_upload(filename, content, parsed_text=parsed_text, **identity)
                         runs.update(job_id, status="completed", progress={"stage": "completed", "label": "粗提取完成，等待手动扫描", "percent": 100}, result=result)
                         return
                     result = app.state.docflow.process_bytes(
@@ -1487,7 +1490,7 @@ def create_app(
                         progress_callback=lambda progress: runs.update(job_id, progress=progress),
                     )
                     if "knowledge_base" in selected_route.get("targets", []):
-                        result["knowledge_base"] = ctx().ingest_knowledge_upload(filename, content, **identity)
+                        result["knowledge_base"] = ctx().ingest_knowledge_upload(filename, content, parsed_text=parsed_text, **identity)
                     runs.update(job_id, status="completed", progress={"stage": "completed", "label": "处理完成", "percent": 100}, result=result)
                 except Exception as exc:
                     runs.update(job_id, status="failed", progress={"stage": "failed", "label": "处理失败", "percent": 100}, error=friendly_docflow_error(exc))

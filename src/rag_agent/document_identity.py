@@ -1,4 +1,4 @@
-"""Upload identity: deterministic reuse first, evidence-backed version choices second.
+"""Upload identity: deterministic reuse and explicit version choices.
 
 Similarity only produces candidates. It never silently merges documents or approves
 conflicting content. Original bytes and historical version identities stay intact.
@@ -68,47 +68,44 @@ def plan_upload(catalog, filename: str, text: str, *, source_sha256: str = "",
             if same_text and (not source_sha256 or same_source or Path(filename).suffix.lower() in {".md", ".txt"}):
                 return {"record": record, "reuse": version,
                         "reason": "原件完全一致" if same_source else "正文内容一致（忽略编码、换行及 JSON 排版）"}
-    if independent:
-        return {"record": None, "reuse": None, "reason": "用户确认作为独立文档"}
+    if not target or independent:
+        return {"record": None, "reuse": None,
+                "reason": "用户确认作为独立文档" if independent else "新建逻辑文档"}
+
+    old = catalog.read_version(f"{target.doc_id}:v{target.version}")
+    match = compare_bodies(old, text)
     title, urls = _article_identity(text)
-    candidates = []
-    for record in records:
-        old = catalog.read(record.doc_id)
-        match = compare_bodies(old, text)
-        old_title, old_urls = _article_identity(old)
-        same_name = Path(filename).name == (record.metadata.get("knowledge_source_filename") or record.name)
-        same_title = bool(title and title == old_title)
-        same_source = bool(urls & old_urls)
-        selected = target and record.doc_id == target.doc_id
-        related = match["score"] >= .8 or match["score"] >= .6 and (same_title or same_source)
-        if selected and expected_version_id:
-            if not related:
-                raise ValueError("所选目标与本次文件缺少修订关系证据，请选择新建逻辑文档；不能仅凭文档 ID 归并版本")
-            return {"record": target, "reuse": None, "reason": "用户确认追加版本"}
-        if not (selected or same_name or related):
-            continue
-        reasons = []
-        if same_title:
-            reasons.append("文章标题一致")
-        if same_source:
-            reasons.append("引用同一原文链接")
-        if match["score"] >= .6:
-            reasons.append(f"正文片段相似度 {match['score']:.0%}")
-        if same_name:
-            reasons.append("文件名相同（仅作提示，不自动归并）")
+    old_title, old_urls = _article_identity(old)
+    target_filename = target.metadata.get("knowledge_source_filename") or target.name
+    same_title = bool(title and title == old_title)
+    same_source = bool(urls & old_urls)
+    related = match["score"] >= .8 or match["score"] >= .6 and (same_title or same_source)
+    if expected_version_id:
+        if not related:
+            raise ValueError("所选目标与本次文件缺少修订关系证据，请选择新建逻辑文档；不能仅凭文档 ID 归并版本")
+        return {"record": target, "reuse": None, "reason": "用户确认追加版本", "identity_evidence": match}
+
+    reasons = []
+    if same_title:
+        reasons.append("文章标题一致")
+    if same_source:
+        reasons.append("引用同一原文链接")
+    if match["score"] >= .6:
+        reasons.append(f"正文片段相似度 {match['score']:.0%}")
+    if Path(filename).name == target_filename:
+        reasons.append("文件名相同（仅作提示，不自动归并）")
+    diff = match.get("diff")
+    if diff is None:
         diff = "\n".join(list(difflib.unified_diff(
             document_body(old).splitlines(), document_body(text).splitlines(),
             fromfile="已有版本", tofile="本次上传", n=2,
         ))[:100])
-        candidates.append({"document_id": record.doc_id, "version_id": f"{record.doc_id}:v{record.version}",
-                           "version_number": record.version, "filename": record.metadata.get("knowledge_source_filename") or record.name,
-                           "score": match["score"], "reasons": reasons, "diff": diff,
-                           "can_append": related,
-                           "numeric_difference": match.get("numeric_difference", [])})
-    if candidates:
-        candidates.sort(key=lambda item: (-item["score"], item["document_id"]))
-        raise IdentityChoiceRequired(candidates[:10])
-    return {"record": None, "reuse": None, "reason": "新建逻辑文档"}
+    raise IdentityChoiceRequired([{
+        "document_id": target.doc_id, "version_id": f"{target.doc_id}:v{target.version}",
+        "version_number": target.version, "filename": target_filename,
+        "score": match["score"], "reasons": reasons, "diff": diff, "can_append": related,
+        "numeric_difference": match.get("numeric_difference", []),
+    }])
 
 
 def save_upload(catalog, filename: str, text: str, *, original_source=None,
@@ -140,7 +137,7 @@ def save_upload(catalog, filename: str, text: str, *, original_source=None,
                 metadata.update(knowledge_source_filename=source_name, knowledge_source_sha256=digest)
             if existing:
                 metadata["parent_version_id"] = f"{existing.doc_id}:v{existing.version}"
-                metadata["identity_evidence"] = compare_bodies(catalog.read(existing.doc_id), text)
+                metadata["identity_evidence"] = plan["identity_evidence"]
                 record = catalog.update(existing.doc_id, text, metadata=metadata, preserve_source=bool(original_source),
                                         expected_version=existing.version)
             else:

@@ -157,12 +157,7 @@ button, input, textarea { font-family: inherit; }
 @media (max-width: 700px) { .document-version-list { padding: 8px; } }
 .review-case-item { margin: 12px 0; padding: 15px 16px; border: 1px solid #e4e9ec; border-left: 3px solid #cf6d5e; border-radius: 4px; background: #fff; }
 .review-case-heading { display: flex; align-items: center; gap: 9px; color: #405768; font-size: 12px; font-weight: 600; }
-.review-case-diff, .review-detail-pair, .review-original-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 11px; }
-.review-case-diff > div, .review-detail-pair > div { min-width: 0; padding: 11px 12px; border: 1px solid #e7ecee; border-radius: 3px; background: #fafbfb; }
-.review-case-diff > div:first-child, .review-detail-pair > div:first-child { border-top: 2px solid #599a7e; }
-.review-case-diff > div:last-child, .review-detail-pair > div:last-child { border-top: 2px solid #5d91ae; }
-.review-case-diff small, .review-detail-pair small { display: block; color: #778994; font-size: 10px; overflow-wrap: anywhere; }
-.review-case-diff p, .review-detail-pair p { margin: 7px 0 0; color: #344d5b; font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; white-space: pre-wrap; }
+.review-original-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 11px; }
 .review-case-reason { margin: 10px 0 0; padding: 8px 10px; border-left: 2px solid #d19a53; background: #fffaf2; color: #725c3e; font-size: 11px; line-height: 1.6; }
 .review-case-item .review-item-foot { margin-top: 10px; padding-top: 8px; }
 .review-detail-context { margin: 9px 0 0; color: #84929c; font-size: 11px; }
@@ -172,7 +167,11 @@ button, input, textarea { font-family: inherit; }
 .review-drawer { max-width: 100vw; }
 .review-drawer-title { overflow-wrap: anywhere; }
 .source-content mark { padding: 1px 2px; border-radius: 2px; background: #ffe39a; color: #583d13; font-weight: 700; box-shadow: inset 0 -1px 0 #c7912a; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
-@media (max-width: 680px) { .review-case-diff, .review-detail-pair, .review-original-grid { grid-template-columns: 1fr; }.review-case-item { padding: 12px; }.review-case-item .review-item-foot { align-items: flex-start; flex-direction: column; gap: 6px; } }
+.docflow-batch-list { display: grid; gap: 6px; max-height: 260px; overflow: auto; margin: 12px 0 0; padding: 0; list-style: none; }
+.docflow-batch-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; background: #f4f7f8; border-radius: 4px; font-size: 12px; }
+.docflow-batch-list li > span:first-child { flex: 1 1 220px; overflow-wrap: anywhere; }
+.docflow-batch-list .el-tag { height: auto; min-height: 20px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 680px) { .review-original-grid { grid-template-columns: 1fr; }.review-case-item { padding: 12px; }.review-case-item .review-item-foot { align-items: flex-start; flex-direction: column; gap: 6px; } }
 @media (max-width: 1000px) { .main-stage{padding:24px 20px}.topbar{gap:16px;flex-wrap:wrap}.top-actions{flex-wrap:wrap}.metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dashboard-grid{grid-template-columns:1fr}.toolbar,.filter-group{flex-wrap:wrap}.view-content{min-width:0}.table-panel{overflow-x:auto} }
 @media (min-width: 861px) and (max-width: 1000px) { .side-rail { width: 180px; padding: 22px 10px; } }
 @media (max-width: 680px) { .screen-shell{display:block}.side-rail{width:100%;padding:16px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}.brand-lockup{grid-column:1/-1;padding:0 0 10px}.rail-section-label,.rail-footer,.nav-item small{display:none}.nav-item{padding:10px 6px;margin:0;gap:6px}.nav-item b{font-size:12px}.main-stage{padding:22px 14px}.topbar h1{font-size:25px}.top-actions{gap:8px}.docflow-upload-row{flex-wrap:wrap}.panel-heading{gap:10px;flex-wrap:wrap}.table-footer{gap:10px;flex-wrap:wrap}.el-dialog{--el-dialog-width:94vw!important}.el-drawer{max-width:100vw}.metric-panel{padding:16px} }

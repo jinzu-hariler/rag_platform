@@ -24,6 +24,14 @@
 python -m pip install -e .
 ```
 
+Word 上传支持 `.doc` 和 `.docx`，按文件真实内容识别格式，即使扩展名写反也可解析。
+旧版 DOC 使用 LibreOffice 无界面转换，再沿用 DOCX → Markdown 流程；原始文件名、字节和哈希保持不变。
+Windows 服务需安装 LibreOffice（`winget install --id TheDocumentFoundation.LibreOffice --exact --source winget`），
+Linux 可安装 `libreoffice-writer`；项目 Docker 镜像已包含该依赖，更新后需重新构建镜像。
+默认查找 PATH 和 Windows 标准安装目录，非标准安装位置可在 `.env` 设置 `SOFFICE_CMD` 为 soffice 可执行文件路径。
+无管理员权限的 Windows 环境也可将官方安装包解压至 `%LOCALAPPDATA%\DocFlow\LibreOffice`，服务会自动识别该目录。
+转换按进程串行，每份文件使用独立临时目录，120 秒超时；加密、损坏和空正文会明确报错，不进入后续录入与发布。
+
 环境变量使用 `.env` 文件，变量名参考 [.env.example](.env.example)：
 
 ```text

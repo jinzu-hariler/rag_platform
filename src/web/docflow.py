@@ -57,7 +57,7 @@ MEDIA_WORKBOOK = "媒体信息-表格全文 (1).xlsx"
 PLACEMENT_SPEC_WORKBOOK = "媒体点位字段说明-表格全文.xlsx"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
-ALLOWED_EXTENSIONS = IMAGE_EXTENSIONS | {".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".md", ".html"}
+ALLOWED_EXTENSIONS = IMAGE_EXTENSIONS | {".pdf", ".doc", ".docx", ".xlsx", ".pptx", ".txt", ".md", ".html"}
 MEDIA_TERMS = (
     "sponsorship", "sponsor", "media kit", "rate card", "advertising", "advertisement",
     "digital advertising", "placement", "newsletter", "corporate partnership",
@@ -136,7 +136,7 @@ def _clean_filename(filename: str) -> str:
     if not name or name in {".", ".."}:
         raise DocFlowError("请提供有效的文件名")
     if Path(name).suffix.casefold() not in ALLOWED_EXTENSIONS:
-        raise DocFlowError("当前支持 PNG、JPG、WebP、PDF、DOCX、XLSX、PPTX、TXT、MD 和 HTML")
+        raise DocFlowError("当前支持 PNG、JPG、WebP、PDF、DOC、DOCX、XLSX、PPTX、TXT、MD 和 HTML")
     return name
 
 
@@ -1527,7 +1527,7 @@ class DocFlowProcessor:
         if selected not in allowed:
             raise DocFlowError("上传入口只支持自动、媒体资料或知识库资料")
         suffix = Path(filename).suffix.casefold()
-        if suffix in {".md", ".txt", ".docx"}:
+        if suffix in {".md", ".txt", ".doc", ".docx"}:
             return {
                 "targets": ["knowledge_base"], "confidence": "format_rule",
                 "reason": [f"{suffix.upper().lstrip('.')} 固定进入知识库抽取逻辑"], "llm_used": False,
