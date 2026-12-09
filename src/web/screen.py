@@ -2451,7 +2451,7 @@ def main() -> None:
     parser.add_argument("--db", default=None)
     parser.add_argument("--env-file", default=".env")
     parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=9663)
+    parser.add_argument("--port", type=int, default=9664)
     args = parser.parse_args()
     import uvicorn
     uvicorn.run(create_app(args.root, args.db, args.env_file), host=args.host, port=args.port)

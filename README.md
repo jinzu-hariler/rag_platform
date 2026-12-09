@@ -149,7 +149,7 @@ PYTHONPATH=src python -m rag_agent --root /home/kali/app/original_knowledge clai
 
 人工验收步骤见 [维护系统验收手册](docs/维护系统验收手册.md)，一键确定性演示命令为 `acceptance-demo`。
 
-独立维护平台的启动和页面说明见 [Screen 知识库维护平台](docs/Screen维护平台.md)，服务端口为 `9663`。
+独立维护平台的启动和页面说明见 [Screen 知识库维护平台](docs/Screen维护平台.md)，本地默认服务端口为 `9664`。
 
 后续知识库连接会沿用官方 Viking 文档接口：
 
@@ -174,7 +174,7 @@ DocFlow 将每次录入和版本对应的原件、处理稿及包含 `说明.md`
 PDF 文本解析使用 `markitdown[pdf]`；扫描页通过 Poppler 转图，再由 Tesseract OCR 识别。系统需安装 `tesseract-ocr`、`tesseract-ocr-eng`、`tesseract-ocr-chi-sim` 和 `poppler-utils`。OCR 命令及语言可通过 `TESSERACT_CMD`、`DOCFLOW_TESSERACT_LANGS` 配置。
 
 ```bash
-screen-service --port 9663
+screen-service --port 9664
 ```
 
 也可以在命令行指定现有文件：

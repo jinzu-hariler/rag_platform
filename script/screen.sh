@@ -15,7 +15,7 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 
 ROOT="${RAG_SOURCE_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/DocFlow/imports}"
-PORT="${SCREEN_PORT:-9663}"
+PORT="${SCREEN_PORT:-9664}"
 PYTHON_BIN="${SCREEN_PYTHON:-python3}"
 
 has_session() {

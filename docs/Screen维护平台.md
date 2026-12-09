@@ -36,19 +36,19 @@ source .env
 set +a
 PYTHONPATH=src python -m web.screen \
   --root /home/kali/app/original_knowledge \
-  --port 9663
+  --port 9664
 ```
 
 浏览器访问：
 
 ```text
-http://localhost:9663
+http://localhost:9664
 ```
 
 安装项目后也可以使用项目入口命令：
 
 ```bash
-screen-service --root /home/kali/app/original_knowledge --port 9663
+screen-service --root /home/kali/app/original_knowledge --port 9664
 ```
 
 ## 使用 GNU Screen 后台运行
@@ -75,7 +75,7 @@ screen -dmS rag-agent-screen /usr/bin/zsh -lc \
   'cd /home/kali/app/rag_agent && \
    set -a && source .env && set +a && \
    exec env PYTHONPATH=src python -m web.screen \
-   --root /home/kali/app/original_knowledge --port 9663'
+   --root /home/kali/app/original_knowledge --port 9664'
 ```
 
 查看会话：
