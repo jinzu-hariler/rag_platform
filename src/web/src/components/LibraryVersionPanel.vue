@@ -2,6 +2,7 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { Document, Download } from '@element-plus/icons-vue'
 import { apiFetch, apiUrl } from '../api.js'
+import UnifiedDiff from './UnifiedDiff.vue'
 const props = defineProps({ group: Object, version: Object })
 const manifest = ref(null), error = ref(''), busy = ref(false), asset = ref(null), text = ref(''), diff = ref(''), comparing = ref(false), other = ref('')
 const controller = new AbortController()
@@ -60,7 +61,7 @@ onUnmounted(() => { controller.abort(); previewSequence++; diffSequence++ })
         </article>
       </div>
       <section v-if="asset" class="asset-preview"><header><b>{{ asset.role === 'original' ? '原件预览' : '正文预览' }}</b><span>{{ asset.filename }}</span></header><template v-if="asset.preview_type === 'pdf'"><div class="pdf-fallback">如浏览器不支持内嵌 PDF，可<a :href="apiUrl(asset.preview_url)" target="_blank" rel="noopener">单独打开</a>或下载原件查看。</div><iframe :src="apiUrl(asset.preview_url)" :title="asset.filename" class="pdf-preview"></iframe></template><div v-else-if="asset.preview_type === 'image'" class="image-preview"><img :src="apiUrl(asset.preview_url)" :alt="asset.filename" /></div><pre v-else>{{ text || (busy ? '加载中…' : '此版本正文为空') }}</pre></section>
-      <section class="version-compare"><h4>版本正文差异</h4><el-select v-model="other" aria-label="选择对比版本" placeholder="选择另一版本对比" clearable @change="compare"><el-option v-for="item in group.versions.filter(v => v.version_id !== version.version_id)" :key="item.version_id" :value="item.version_id" :label="`v${item.version_number}${item.is_current ? ' · 最新' : ''}`" /></el-select><pre v-if="other" v-loading="comparing">{{ diff || '正在计算差异…' }}</pre></section>
+      <section class="version-compare"><h4>版本正文差异</h4><el-select v-model="other" aria-label="选择对比版本" placeholder="选择另一版本对比" clearable @change="compare"><el-option v-for="item in group.versions.filter(v => v.version_id !== version.version_id)" :key="item.version_id" :value="item.version_id" :label="`v${item.version_number}${item.is_current ? ' · 最新' : ''}`" /></el-select><UnifiedDiff v-if="other" v-loading="comparing" :text="diff || '正在计算差异…'" /></section>
       <details class="storage-map"><summary>查看存储与发布映射</summary><p>业务目录不等于 TOS 物理目录。大桶、小桶是原件区和发布区的逻辑称呼，也可以是同一桶的不同前缀。以下云端路径来自台账，未做实时存活检查。</p><dl v-for="item in manifest.assets" :key="item.role"><dt>{{ zones[item.zone] }}</dt><dd>{{ item.tos_uri || (item.zone === 'working' ? '保存在数据库的此版本正文' : '尚未登记云端副本') }}</dd><dd v-if="item.storage === 'database'" class="storage-hint">数据库已保留，可独立下载{{ item.role === 'original' ? '原件' : item.role === 'package' ? '交付包' : '正文' }}</dd></dl><dl v-if="manifest.knowledge"><dt>火山知识库（发布记录）</dt><dd>任务状态：{{ manifest.knowledge.status }} · 远端文档：{{ manifest.knowledge.remote_document_id || '尚未登记' }}</dd></dl><small>文档身份 {{ group.document_id }}<br>版本身份 {{ version.version_id }}</small></details>
     </template>
   </section>

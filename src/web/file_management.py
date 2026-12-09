@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from rag_agent.catalog import DocumentNotFoundError
 
@@ -94,6 +94,30 @@ def delete_media_package(request: Request, document_id: str, version_id: str):
 @router.post('/media-packages/{document_id}/{version_id}/restore')
 def restore_media_package(request: Request, document_id: str, version_id: str):
     return change_media_package(request, document_id, version_id, restore=True)
+
+
+@router.post('/media-packages/batch')
+def batch_media_packages(request: Request, payload: dict = Body(...)):
+    action = payload.get('action')
+    items = payload.get('items')
+    if action not in {'delete', 'restore'}:
+        raise HTTPException(422, 'action 必须是 delete 或 restore')
+    if not isinstance(items, list) or not items or len(items) > 100:
+        raise HTTPException(422, 'items 必须包含 1 到 100 个媒体包')
+    results = []
+    for item in items:
+        if not isinstance(item, dict) or not item.get('document_id') or not item.get('version_id'):
+            results.append({'ok': False, 'message': '缺少文档 ID 或版本 ID'})
+            continue
+        document_id, version_id = str(item['document_id']), str(item['version_id'])
+        try:
+            result = change_media_package(request, document_id, version_id, restore=action == 'restore')
+            results.append({'document_id': document_id, 'version_id': version_id, 'ok': True, 'result': result})
+        except HTTPException as exc:
+            results.append({'document_id': document_id, 'version_id': version_id, 'ok': False,
+                            'status_code': exc.status_code, 'message': str(exc.detail)})
+    return {'action': action, 'succeeded': sum(1 for item in results if item.get('ok')),
+            'failed': sum(1 for item in results if not item.get('ok')), 'results': results}
 
 
 def change_media_package(request, document_id, version_id, *, restore=False):

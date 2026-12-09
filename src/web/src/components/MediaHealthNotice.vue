@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted, onUnmounted, ref, computed } from 'vue'
 import { apiFetch } from '../api.js'
+import UnifiedDiff from './UnifiedDiff.vue'
 const props = defineProps({ result: Object })
 const emit = defineEmits(['review', 'packages'])
 const candidates = ref(props.result.candidates || []), state = ref('pending_review'), error = ref('')
@@ -26,7 +27,7 @@ onUnmounted(() => { stopped = true; clearTimeout(timer) })
 <template>
   <section class="media-health-notice" aria-label="媒体健康检查结果">
     <el-alert :type="error || pending.length || state === 'pending_review' ? 'warning' : 'info'" :closable="false" show-icon :title="error || (conflict ? '发现媒体内容冲突，尚未审核通过' : pending.length || state === 'pending_review' ? '媒体资料待审核，处理完成不代表冲突检查通过' : '媒体处理完成；发布状态以文件库台账为准')" description="生成媒体包、写入存储与健康审核是不同步骤。相似正文、价格等关键差异需核对后确认；不会自动覆盖旧发布版本。" />
-    <article v-for="item in pending" :key="item.candidate_id"><div><el-tag type="warning" effect="plain">{{ labels[item.candidate_type] || item.candidate_type }}</el-tag><b>{{ item.matched_filename }} · v{{ item.matched_version_number }}</b></div><p>{{ item.health_reason || item.reason }}</p><details v-if="item.details?.fulltext?.diff"><summary>查看正文差异</summary><pre>{{ item.details.fulltext.diff }}</pre></details><small>{{ ({ queued: '正在进行健康复核', processing: '正在进行健康复核', pending_review: '等待人工审核', failed: '复核失败，不能视为通过' })[item.health_status] || '等待核对' }}</small></article>
+    <article v-for="item in pending" :key="item.candidate_id"><div><el-tag type="warning" effect="plain">{{ labels[item.candidate_type] || item.candidate_type }}</el-tag><b>{{ item.matched_filename }} · v{{ item.matched_version_number }}</b></div><p>{{ item.health_reason || item.reason }}</p><details v-if="item.details?.fulltext?.diff"><summary>查看正文差异</summary><UnifiedDiff :text="item.details.fulltext.diff" /></details><small>{{ ({ queued: '正在进行健康复核', processing: '正在进行健康复核', pending_review: '等待人工审核', failed: '复核失败，不能视为通过' })[item.health_status] || '等待核对' }}</small></article>
     <div class="media-health-actions"><el-button v-if="pending.length" type="warning" plain @click="emit('review')">前往人工审核</el-button><el-button @click="emit('packages')">在文件库管理媒体包</el-button></div>
   </section>
 </template>

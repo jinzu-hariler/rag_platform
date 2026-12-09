@@ -85,6 +85,22 @@ def test_package_delete_scope_persistence_and_restore(packages, tmp_path):
     restarted.close()
 
 
+def test_batch_media_package_recycle_and_restore(packages):
+    _app, client, _db, rows = packages
+    items = [{'document_id': row['document_id'], 'version_id': row['version_id']} for row in rows]
+    removed = client.post('/api/files/media-packages/batch', json={'action': 'delete', 'items': items})
+    assert removed.status_code == 200, removed.text
+    assert removed.json()['succeeded'] == len(rows) and removed.json()['failed'] == 0
+    assert client.get('/api/files/media-packages').json()['total'] == 0
+    assert client.get('/api/files/media-packages?deleted=true').json()['total'] == len(rows)
+
+    restored = client.post('/api/files/media-packages/batch', json={'action': 'restore', 'items': items[:1]})
+    assert restored.status_code == 200, restored.text
+    assert restored.json()['succeeded'] == 1 and restored.json()['failed'] == 0
+    assert client.get('/api/files/media-packages').json()['total'] == 1
+    assert client.get('/api/files/media-packages?deleted=true').json()['total'] == len(rows) - 1
+
+
 def test_removed_head_hides_all_packages_but_keeps_recycle_evidence(packages):
     app, client, _, rows = packages
     row = next(r for r in rows if r['is_current'])

@@ -4,31 +4,77 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Folder, FolderOpened, Document, ArrowRight, Upload, Delete, RefreshLeft } from '@element-plus/icons-vue'
 import LibraryVersionPanel from './LibraryVersionPanel.vue'
 import MediaPackageLibrary from './MediaPackageLibrary.vue'
+import PendingCleanupVersions from './PendingCleanupVersions.vue'
 import { apiFetch, apiUrl } from '../api.js'
 
 const emit = defineEmits(['edit', 'new-version', 'changed', 'import', 'scan'])
 const folders = [{ key: '', label: '全部文件' }, { key: 'media', label: '媒体文档' }, { key: 'media_packages', label: '媒体包管理' }, { key: 'knowledge_base', label: '知识库原文' }]
 function readQuery() {
   const q = new URLSearchParams(location.search), page = Number(q.get('library_page'))
-  return { kind: folders.some(f => f.key === q.get('library_kind')) ? q.get('library_kind') : '', deleted: q.get('library_deleted') === 'true', trash: q.get('library_trash') === 'media_packages' ? 'media_packages' : 'files', search: q.get('library_q') || '', health: q.get('library_health') || '', created_from: q.get('library_from') || '', created_to: q.get('library_to') || '', page: Number.isSafeInteger(page) && page > 0 ? page : 1 }
+  return { kind: folders.some(f => f.key === q.get('library_kind')) ? q.get('library_kind') : '', deleted: q.get('library_deleted') === 'true', trash: ['media_packages', 'pending_versions'].includes(q.get('library_trash')) ? q.get('library_trash') : 'files', search: q.get('library_q') || '', health: q.get('library_health') || '', created_from: q.get('library_from') || '', created_to: q.get('library_to') || '', page: Number.isSafeInteger(page) && page > 0 ? page : 1 }
 }
 const filters = reactive(readQuery())
 const result = ref({ items: [], total: 0 }), busy = ref(false), error = ref('')
+const tableRef = ref(null), selectedRows = ref([]), batchBusy = ref(false)
 const selected = ref(null), versionId = ref(''), opened = ref(false), restoring = ref(false)
 const changing = ref('')
 const approving = ref('')
 const healthLabels = { extraction_failed: '解析失败', normal: '正常', active: '待检查', processed: '已确认', pending_review: '待复核', unscanned: '待扫描', ready: '门禁通过', healthy: '正常', scan_error: '扫描失败', duplicate: '重复', pending_delete: '待删除', conflict: '冲突', superseded: '已被更替', succeeded: '扫描完成' }
 function healthLabel(value) { return healthLabels[value] || value || '待检查' }
 const packages = ref(null)
+const cleanupVersions = ref(null)
+const cleanupView = computed(() => filters.deleted && filters.trash === 'pending_versions')
 const packagesView = computed(() => filters.deleted ? filters.trash === 'media_packages' : filters.kind === 'media_packages')
 const category = computed(() => filters.deleted ? '回收站' : folders.find(f => f.key === filters.kind)?.label || '全部文件')
 const version = computed(() => selected.value?.versions.find(v => v.version_id === versionId.value))
 let sequence = 0
 async function request(path, options) {
   const response = await apiFetch(path, { cache: 'no-store', ...options })
-  const data = await response.json()
-  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `请求失败（${response.status}）`)
+  const raw = await response.text()
+  let data = null
+  try { data = raw ? JSON.parse(raw) : null } catch { /* expose a readable server response below */ }
+  if (!response.ok) {
+    const detail = typeof data?.detail === 'string' ? data.detail : raw.trim()
+    const error = new Error(detail && detail !== 'Internal Server Error' ? `HTTP ${response.status}：${detail}` : `服务器处理失败（HTTP ${response.status}），请查看后端日志`)
+    error.status = response.status
+    throw error
+  }
+  if (raw && !data) throw new Error(`服务器返回了无法识别的响应（HTTP ${response.status}）`)
   return data
+}
+function selectionChanged(rows) { selectedRows.value = rows }
+async function batchFileAction(action) {
+  if (!selectedRows.value.length || batchBusy.value) return
+  const labels = { delete: '移入回收站', restore: '恢复文件', permanent_delete: '永久删除' }
+  const actionLabel = labels[action]
+  const irreversible = action === 'permanent_delete'
+  const count = selectedRows.value.length
+  const explanation = action === 'delete'
+    ? '所选文件及其历史版本将移入回收站；平台 TOS 原件会立即删除，关联的知识库小桶发布文档也会立即删除。'
+    : action === 'restore'
+      ? '逐份恢复所选文件，并从本地数据库校验后补回已删除的 TOS 原件和知识库小桶文档；云端发布不会自动恢复，仍需重新检查。'
+      : '逐份核对云端索引与对象引用后清除本地历史和平台管理的副本。任何一份校验未通过都会单独保留并显示原因。'
+  try {
+    await ElMessageBox.confirm(`确定对 ${count} 份所选文件执行“${actionLabel}”吗？${explanation}`, actionLabel, {
+      type: irreversible ? 'error' : 'warning', confirmButtonText: actionLabel, cancelButtonText: '取消',
+    })
+    batchBusy.value = true
+    const data = await request('/api/library/batch', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, items: selectedRows.value.map(row => ({
+        kind: row.kind, document_id: row.document_id, expected_version_id: row.current.version_id,
+      })) }),
+    })
+    tableRef.value?.clearSelection(); selectedRows.value = []
+    await reload(); emit('changed')
+    if (data.failed || data.skipped) {
+      const firstError = data.results.find(item => !item.ok && !item.skipped)?.message
+      const firstSkipped = data.results.find(item => item.skipped)?.message
+      const reason = firstError || firstSkipped
+      ElMessage.warning(`${actionLabel}完成：成功 ${data.succeeded} 份，失败 ${data.failed} 份，跳过 ${data.skipped || 0} 份${reason ? `；${reason}` : ''}`)
+    } else ElMessage.success(`${actionLabel}完成，共 ${data.succeeded} 份`)
+  } catch (err) { if (err !== 'cancel' && err !== 'close') ElMessage.error(err.message || `${actionLabel}失败`) }
+  finally { batchBusy.value = false }
 }
 function remember() {
   const url = new URL(location.href)
@@ -37,7 +83,14 @@ function remember() {
   history.replaceState(null, '', url)
 }
 async function reload(reset = false) {
+  tableRef.value?.clearSelection(); selectedRows.value = []
   if (reset) filters.page = 1
+  if (cleanupView.value) {
+    sequence++; busy.value = false
+    remember()
+    await cleanupVersions.value?.reload()
+    return
+  }
   if (packagesView.value) {
     sequence++; busy.value = false
     const query = new URLSearchParams(location.search), target = query.get('library_doc')
@@ -119,7 +172,10 @@ async function changeDeletion(group, restore = false) {
   changing.value = group.id
   try {
     const retention = group.kind === 'media' ? '媒体文件保留 15 天，期间可从回收站恢复。平台会立即撤回该文件的媒体交付入口。' : `知识原文按现有策略保留 ${group.retention_days} 天，期间可恢复；后续知识库同步会撤回该文件的云端索引。`
-    const message = restore ? `恢复“${group.title}”及保留的历史版本？不会新增版本，也不会自动恢复发布，仍需重新检查。` : `将“${group.title}”整份文件及其历史版本移入回收站？不是只删除当前查看的一个版本。${retention}TOS 对象不会立即删除。`
+    const tosRemoval = group.kind === 'knowledge_base'
+      ? '未被其他活动文件引用的平台原件和知识库小桶发布文档会立即从 TOS 删除；本地数据库原件仍保留用于恢复。'
+      : '未被其他活动文件引用的平台 TOS 原件会立即删除；本地数据库原件仍保留用于恢复。'
+    const message = restore ? `恢复“${group.title}”及保留的历史版本？不会新增版本；若 TOS 原件或知识库小桶发布文档已移除，平台会先从本地数据库校验并补回，再恢复文件。不会自动恢复云端索引，仍需重新检查。` : `将“${group.title}”整份文件及其历史版本移入回收站？不是只删除当前查看的一个版本。${retention}${tosRemoval}`
     await ElMessageBox.confirm(message, restore ? '恢复文件' : '删除整份文件', { type: 'warning', confirmButtonText: restore ? '确认恢复' : '移入回收站', cancelButtonText: '取消' })
     const path = `/api/library/${group.kind}/${encodeURIComponent(group.document_id)}${restore ? '/restore' : ''}?${new URLSearchParams({ expected_version_id: group.current.version_id })}`
     await request(path, { method: restore ? 'POST' : 'DELETE' })
@@ -127,6 +183,31 @@ async function changeDeletion(group, restore = false) {
     await reload(); emit('changed')
     ElMessage.success(restore ? '文件及原版本已恢复，请重新检查后发布' : '整份文件已移入回收站')
   } catch (err) { if (err !== 'cancel' && err !== 'close') ElMessage.error(err.message || '操作失败') }
+  finally { changing.value = '' }
+}
+async function permanentlyDelete(group) {
+  if (changing.value) return
+  changing.value = group.id
+  try {
+    const cloudNote = group.kind === 'knowledge_base'
+      ? '平台会先确认知识库索引已撤回，再删除知识库小桶中由平台登记的发布副本和本地文件版本。'
+      : '平台会删除该文件的全部版本记录，并清理未被其他文件引用的平台原件和知识库小桶发布文档。'
+    await ElMessageBox.confirm(
+      `永久删除“${group.title}”及全部历史版本？此操作无法恢复。${cloudNote}`,
+      '永久删除回收站文件',
+      { type: 'error', confirmButtonText: '永久删除', cancelButtonText: '取消', distinguishCancelAndClose: true }
+    )
+    await request(`/api/library/${group.kind}/${encodeURIComponent(group.document_id)}/permanent?${new URLSearchParams({ expected_version_id: group.current.version_id })}`, { method: 'DELETE' })
+    await reload(); emit('changed')
+    ElMessage.success('文件及历史版本已永久删除')
+  } catch (err) {
+    if (err === 'cancel' || err === 'close') return
+    if (err.status === 404) {
+      await reload()
+      emit('changed')
+      ElMessage.warning('该回收站记录已不存在，本次未执行云端清理；列表已刷新，请核对关联发布台账')
+    } else ElMessage.error(err.message || '永久删除失败')
+  }
   finally { changing.value = '' }
 }
 function restoreQuery() { Object.assign(filters, readQuery()); selected.value = null; versionId.value = ''; reload() }
@@ -151,8 +232,9 @@ onUnmounted(() => { sequence++; removeEventListener('popstate', restoreQuery) })
         <div class="library-breadcrumb"><span>文件库</span><el-icon><ArrowRight /></el-icon><b>{{ category }}</b></div>
         <div class="library-tools"><el-button @click="reload()">刷新</el-button><el-button type="primary" @click="emit('import')"><el-icon><Upload /></el-icon>录入文件</el-button></div>
       </header>
-      <el-radio-group v-if="filters.deleted" class="library-trash-tabs" :model-value="filters.trash" @update:model-value="chooseTrash"><el-radio-button value="files">已删除文件</el-radio-button><el-radio-button value="media_packages">媒体包回收站</el-radio-button></el-radio-group>
-      <MediaPackageLibrary v-if="packagesView" :key="filters.deleted ? 'trash' : 'active'" ref="packages" :deleted="filters.deleted" @open="openPackage" @changed="packageChanged" />
+      <el-radio-group v-if="filters.deleted" class="library-trash-tabs" :model-value="filters.trash" @update:model-value="chooseTrash"><el-radio-button value="files">已删除文件</el-radio-button><el-radio-button value="media_packages">媒体包回收站</el-radio-button><el-radio-button value="pending_versions">待清理版本</el-radio-button></el-radio-group>
+      <PendingCleanupVersions v-if="cleanupView" ref="cleanupVersions" @changed="emit('changed')" />
+      <MediaPackageLibrary v-else-if="packagesView" :key="filters.deleted ? 'trash' : 'active'" ref="packages" :deleted="filters.deleted" @open="openPackage" @changed="packageChanged" />
       <template v-else>
       <form class="library-search" @submit.prevent="reload(true)">
         <el-input v-model="filters.search" clearable aria-label="搜索文件库" placeholder="搜索文件名称 / ID" @clear="reload(true)" />
@@ -161,15 +243,17 @@ onUnmounted(() => { sequence++; removeEventListener('popstate', restoreQuery) })
         <el-button native-type="submit" type="primary" plain>筛选</el-button><el-button @click="clearFilters">重置</el-button>
         <span>{{ result.total }} 个文件 · 最近录入优先</span>
       </form>
-      <el-alert v-if="filters.deleted" class="library-trash-note" title="回收站保留完整文件及版本关系" description="知识原文按配置保留（默认 30 天），媒体文件保留 15 天。恢复不新增版本，须重新检查后发布；TOS 对象和云端索引不等于本页可见状态。" type="info" show-icon :closable="false" />
+      <el-alert v-if="filters.deleted" class="library-trash-note" title="回收站保留本地原件和版本关系" description="知识原文按配置保留（默认 30 天），媒体文件保留 15 天。移入回收站时，未被其他活动文件引用的平台原件和知识库小桶发布文档会从 TOS 删除；恢复时从本地数据库校验并补回。下一次知识库同步撤回远端索引，恢复不会自动重新发布。" type="info" show-icon :closable="false" />
       <el-alert v-if="error" :title="error" type="error" show-icon :closable="false"><el-button text @click="reload()">重试</el-button></el-alert>
-      <el-table v-loading="busy" :data="result.items" row-key="id" class="library-table" :empty-text="filters.deleted ? '回收站为空' : '此目录暂无文件，请先录入媒体文档或知识库原文'" @row-dblclick="open">
+      <div v-if="selectedRows.length" class="library-bulk-actions"><span>已选 {{ selectedRows.length }} 份</span><el-button v-if="!filters.deleted" type="danger" plain :loading="batchBusy" @click="batchFileAction('delete')">批量移入回收站</el-button><template v-else><el-button type="primary" plain :loading="batchBusy" @click="batchFileAction('restore')">批量恢复</el-button><el-button type="danger" :loading="batchBusy" @click="batchFileAction('permanent_delete')">批量永久删除</el-button></template><el-button text @click="tableRef?.clearSelection()">清除选择</el-button></div>
+      <el-table ref="tableRef" v-loading="busy" :data="result.items" row-key="id" class="library-table" :empty-text="filters.deleted ? '回收站为空' : '此目录暂无文件，请先录入媒体文档或知识库原文'" @row-dblclick="open" @selection-change="selectionChanged">
+        <el-table-column type="selection" width="48" reserve-selection />
         <el-table-column label="名称" min-width="290"><template #default="{ row }"><button class="library-filename" :disabled="row.deleted" @click="open(row)"><span class="library-file-icon" :class="row.kind"><el-icon><Document /></el-icon></span><span><b>{{ row.title }}</b><small>{{ row.kind === 'media' ? '媒体文档' : '知识库原文' }}<template v-if="row.deleted"> · 已移入回收站</template></small></span></button></template></el-table-column>
         <el-table-column label="版本" width="155"><template #default="{ row }"><b>v{{ row.current.version_number }}</b><small class="library-cell-sub">{{ row.versions.length }} 条历史<span v-if="row.distinct_content_count != null"> · {{ row.distinct_content_count }} 种内容</span></small></template></el-table-column>
         <el-table-column label="健康状态" width="125"><template #default="{ row }"><el-tag :type="['pending_review', 'scan_error', 'conflict', 'extraction_failed'].includes(row.health) ? 'warning' : 'info'" effect="plain">{{ healthLabel(row.health) }}</el-tag></template></el-table-column>
         <el-table-column label="发布状态（台账）" min-width="155"><template #default="{ row }"><el-tag :type="row.deleted ? 'warning' : row.published_version_id ? 'success' : 'info'" effect="plain">{{ row.deleted ? '已删除 · 非发布确认' : published(row) }}</el-tag><small v-if="row.deleted" class="library-cell-sub">云端状态需在同步页核对</small><small v-else-if="row.published_version_id && row.published_version_id !== row.current.version_id" class="library-cell-sub">新录入尚未替换旧发布</small></template></el-table-column>
         <el-table-column label="最近录入" min-width="180"><template #default="{ row }">{{ stamp(row.created_at) }}</template></el-table-column>
-        <el-table-column label="操作" width="280" fixed="right"><template #default="{ row }"><div class="library-row-actions"><el-button v-if="row.deleted" link type="primary" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click.stop="changeDeletion(row, true)"><el-icon><RefreshLeft /></el-icon>恢复文件</el-button><template v-else><el-button link type="primary" @click.stop="open(row)">打开</el-button><el-button v-if="row.current.archive_url" link type="primary" tag="a" :href="apiUrl(row.current.archive_url)">{{ row.kind === 'media' ? '下载媒体包' : '下载正文' }}</el-button><el-button v-if="row.kind === 'knowledge_base'" link @click.stop="emit('scan', row.current.knowledge_document)">扫描</el-button><el-button v-if="row.kind === 'media' && row.health === 'pending_review'" link type="success" :loading="approving === row.id" @click.stop="approve(row)">确认此版</el-button><el-button link type="danger" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click.stop="changeDeletion(row)">删除</el-button></template></div></template></el-table-column>
+        <el-table-column label="操作" width="330" fixed="right"><template #default="{ row }"><div class="library-row-actions"><template v-if="row.deleted"><el-button link type="primary" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click.stop="changeDeletion(row, true)"><el-icon><RefreshLeft /></el-icon>恢复文件</el-button><el-button link type="danger" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click.stop="permanentlyDelete(row)"><el-icon><Delete /></el-icon>永久删除</el-button></template><template v-else><el-button link type="primary" @click.stop="open(row)">打开</el-button><el-button v-if="row.current.archive_url" link type="primary" tag="a" :href="apiUrl(row.current.archive_url)">{{ row.kind === 'media' ? '下载媒体包' : '下载正文' }}</el-button><el-button v-if="row.kind === 'knowledge_base'" link @click.stop="emit('scan', row.current.knowledge_document)">扫描</el-button><el-button v-if="row.kind === 'media' && row.health === 'pending_review'" link type="success" :loading="approving === row.id" @click.stop="approve(row)">确认此版</el-button><el-button link type="danger" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click.stop="changeDeletion(row)">删除</el-button></template></div></template></el-table-column>
       </el-table>
       <footer class="library-footer"><span>时间按浏览器时区显示 · {{ Intl.DateTimeFormat().resolvedOptions().timeZone }} · {{ result.database }}</span><el-pagination v-model:current-page="filters.page" :page-size="15" :total="result.total" layout="prev, pager, next" @current-change="reload()" /></footer>
       </template>
@@ -190,6 +274,7 @@ onUnmounted(() => { sequence++; removeEventListener('popstate', restoreQuery) })
 
 <style scoped>
 .library-trash-tabs { margin: 0 20px 16px; }
+.library-bulk-actions, .package-bulk-actions { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; padding: 0 20px 14px; color: #687b94; font-size: 12px; }
 .file-library { display: grid; grid-template-columns: 205px minmax(0, 1fr); min-height: 570px; background: white; border: 1px solid #e1e7ef; border-radius: 14px; overflow: hidden; }
 .library-folders { background: #f8faff; border-right: 1px solid #e5eaf3; padding: 25px 14px; }.folder-heading { font-size: 11px; font-weight: 700; color: #8692a7; letter-spacing: 2px; margin: 0 12px 20px; }
 .library-folders button { width: 100%; display: flex; align-items: center; gap: 11px; padding: 13px 14px; border: 0; border-radius: 8px; background: none; color: #586b86; text-align: left; cursor: pointer; font: inherit; font-size: 13px; margin-bottom: 6px; }.library-folders button.nested { padding-left: 28px; }.library-folders button.chosen { color: #2e62b9; background: #e9f0fd; font-weight: 600; }.library-folders .el-icon { font-size: 19px; }

@@ -2,67 +2,411 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 from pathlib import Path
 from urllib.parse import quote
+from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 
 from rag_agent.catalog import DocumentNotFoundError
+from rag_agent.catalog import ConcurrentModificationError
 from web.file_management import version_content
 from web.docflow_store import DocFlowStoreError
 from web.tos_storage import same_origin
+from web.library_originals import (
+    LibraryOriginalError, OriginalObject, collect_originals, delete_originals,
+    document_original_lock, restore_original_objects, restore_originals,
+)
 
 router = APIRouter(prefix="/api/library", tags=["文件库"], dependencies=[Depends(same_origin)])
 SOURCE_KEYS = ("knowledge_source_filename", "knowledge_source_sha256")
 INLINE_TYPES = {".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg",
                 ".jpeg": "image/jpeg", ".webp": "image/webp", ".bmp": "image/bmp",
                 ".md": "text/plain", ".txt": "text/plain"}
+logger = logging.getLogger(__name__)
+
+
+def _log_unexpected_file_library_error(action: str, kind: str, document_id: str) -> str:
+    error_id = uuid4().hex[:12]
+    logger.exception(
+        "Unexpected file-library operation error_id=%s action=%s kind=%s document_id=%s",
+        error_id, action, kind, document_id,
+    )
+    return error_id
+
+
+@router.post("/batch")
+def batch_file_action(request: Request, payload: dict = Body(...)):
+    """Apply an existing per-file lifecycle action to selected file records."""
+    action = payload.get("action")
+    items = payload.get("items")
+    if action not in {"delete", "restore", "permanent_delete"}:
+        raise HTTPException(422, "action 必须是 delete、restore 或 permanent_delete")
+    if not isinstance(items, list) or not items or len(items) > 100:
+        raise HTTPException(422, "items 必须包含 1 到 100 个文件")
+
+    results = []
+    for item in items:
+        if not isinstance(item, dict):
+            results.append({"ok": False, "message": "条目格式无效"})
+            continue
+        kind, document_id = item.get("kind"), item.get("document_id")
+        version_id = item.get("expected_version_id")
+        if kind not in {"knowledge_base", "media"} or not document_id or not version_id:
+            results.append({"kind": kind, "document_id": document_id, "ok": False,
+                            "message": "缺少文件类型、文档 ID 或版本 ID"})
+            continue
+        try:
+            with document_original_lock(kind, str(document_id)):
+                if action == "delete":
+                    result = _delete_file_locked(request, kind, str(document_id), str(version_id))
+                elif action == "restore":
+                    result = _restore_file_locked(request, kind, str(document_id), str(version_id))
+                else:
+                    result = _permanently_delete_file_locked(request, kind, str(document_id), str(version_id))
+            results.append({"kind": kind, "document_id": document_id, "ok": True, "result": result})
+        except HTTPException as exc:
+            results.append({"kind": kind, "document_id": document_id, "ok": False,
+                            "skipped": action == "permanent_delete" and exc.status_code == 404,
+                            "status_code": exc.status_code,
+                            "message": ("数据库记录已不存在；本次未执行云端清理，请核对关联发布台账"
+                                        if action == "permanent_delete" and exc.status_code == 404
+                                        else str(exc.detail))})
+        except Exception:
+            error_id = _log_unexpected_file_library_error(action, str(kind), str(document_id))
+            results.append({"kind": kind, "document_id": document_id, "ok": False,
+                            "status_code": 500,
+                            "message": f"该文件处理异常（错误编号 {error_id}）；已记录详细原因，请刷新状态后重试"})
+    skipped = sum(1 for item in results if item.get("skipped"))
+    failed = sum(1 for item in results if not item.get("ok") and not item.get("skipped"))
+    return {"action": action, "succeeded": sum(1 for item in results if item.get("ok")),
+            "failed": failed, "skipped": skipped, "results": results}
 
 
 @router.delete("/{kind}/{document_id}")
 def delete_file(request: Request, kind: str, document_id: str,
                 expected_version_id: str = Query(..., min_length=1)):
+    with document_original_lock(kind, document_id):
+        return _delete_file_locked(request, kind, document_id, expected_version_id)
+
+
+def _delete_file_locked(request: Request, kind: str, document_id: str, expected_version_id: str):
+    sync_lock = _acquire_knowledge_sync(request, kind)
+    try:
+        return _delete_file_under_sync_lock(request, kind, document_id, expected_version_id)
+    finally:
+        if sync_lock:
+            sync_lock.release()
+
+
+def _delete_file_under_sync_lock(request: Request, kind: str, document_id: str, expected_version_id: str):
     context = request.app.state.context
+    removed = []
+    deleted_count = 0
+    shared = 0
+    publication_items = []
     if kind == "knowledge_base":
         try:
+            record = context.catalog.get(document_id)
+            if record.lifecycle == "deleted" and expected_version_id == f"{document_id}:v{record.version}":
+                return {"status": "deleted", "document_id": document_id,
+                        "affected_versions": len(context.catalog.list_versions(record.doc_id)),
+                        "tos_originals_deleted": 0, "tos_small_bucket_documents_deleted": 0,
+                        "tos_originals_shared": 0,
+                        "message": "文件已在回收站中"}
+            if record.lifecycle != "active" or expected_version_id != f"{document_id}:v{record.version}":
+                raise ConcurrentModificationError("文件不存在、已移入回收站或版本已变化，请刷新后重试")
+            removable, shared = collect_originals(request, kind, document_id)
+            publication_items = [item for item in removable if item.role == "kb_sync_publication"]
+            _mark_publication_withdrawals(request, publication_items)
+            try:
+                deleted_count, removed = delete_originals(removable)
+            except LibraryOriginalError:
+                _resolve_publication_withdrawals(request, publication_items, deleted=False)
+                raise
+            _resolve_publication_withdrawals(request, publication_items, deleted=True)
             record = context.catalog.soft_delete(document_id, expected_version_id=expected_version_id)
         except DocumentNotFoundError:
+            _restore_after_failed_delete(request, removed, publication_items, "文件状态已变化")
             raise HTTPException(404, "文件不存在") from None
+        except ConcurrentModificationError as exc:
+            _restore_after_failed_delete(request, removed, publication_items, "文件版本已变化")
+            raise HTTPException(409, str(exc)) from exc
+        except LibraryOriginalError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        except Exception as exc:
+            _restore_after_failed_delete(request, removed, publication_items, "文件状态更新失败")
+            raise HTTPException(500, f"文件仍保持原状态：{exc}") from exc
         versions = len(context.catalog.list_versions(record.doc_id))
     elif kind == "media":
         try:
-            versions = request.app.state.docflow.store.change_library_deletion(document_id, expected_version_id)
+            store = request.app.state.docflow.store
+            rows = store.list_versions(document_id)
+            current = next((row for row in rows if row["is_current"]), None)
+            if (not current or current["version_id"] != expected_version_id
+                    or current["record_state"] in {"deleted", "pending_delete", "purged"}):
+                raise DocFlowStoreError("文件不存在或版本已变化，请刷新后重试")
+            removable, shared = collect_originals(request, kind, document_id)
+            deleted_count, removed = delete_originals(removable)
+            versions = store.change_library_deletion(document_id, expected_version_id)
+            if versions == 0:
+                raise DocFlowStoreError("文件已在回收站中；未变更 TOS 原件")
         except DocFlowStoreError as exc:
+            _restore_after_failed_delete(request, removed, publication_items, "文件状态未变更")
             raise HTTPException(409, str(exc)) from exc
+        except LibraryOriginalError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        except Exception as exc:
+            _restore_after_failed_delete(request, removed, publication_items, "文件状态更新失败")
+            raise HTTPException(500, f"文件仍保持原状态：{exc}") from exc
     else:
         raise HTTPException(400, "未知文件类型")
     context.cache.clear()
+    small_deleted = sum(item.role == "kb_sync_publication" for item in removed)
+    originals_deleted = sum(item.role == "original" for item in removed)
     return {"status": "deleted", "document_id": document_id, "affected_versions": versions,
-            "cloud_deleted": False,
-            "message": "已移入回收站，TOS 对象未立即删除；知识文档的云端索引由后续同步撤回"}
+            "tos_originals_deleted": originals_deleted, "tos_small_bucket_documents_deleted": small_deleted,
+            "tos_originals_shared": shared,
+            "message": "已移入回收站；平台原件和知识库小桶发布文档已从 TOS 删除，本地原件仍保留以供恢复"}
 
 
 @router.post("/{kind}/{document_id}/restore")
 def restore_file(request: Request, kind: str, document_id: str,
                  expected_version_id: str = Query(..., min_length=1)):
+    with document_original_lock(kind, document_id):
+        return _restore_file_locked(request, kind, document_id, expected_version_id)
+
+
+def _restore_file_locked(request: Request, kind: str, document_id: str, expected_version_id: str):
+    sync_lock = _acquire_knowledge_sync(request, kind)
+    try:
+        return _restore_file_under_sync_lock(request, kind, document_id, expected_version_id)
+    finally:
+        if sync_lock:
+            sync_lock.release()
+
+
+def _restore_file_under_sync_lock(request: Request, kind: str, document_id: str, expected_version_id: str):
     context = request.app.state.context
+    restored_count = 0
+    small_bucket_restored = 0
     if kind == "knowledge_base":
         try:
+            record = context.catalog.get(document_id)
+            if record.lifecycle != "deleted" or expected_version_id != f"{document_id}:v{record.version}":
+                raise ConcurrentModificationError("文件不在回收站或版本已变化，请刷新后重试")
+            restore_objects, _shared = collect_originals(request, kind, document_id, restoring=True)
+            # A missing object is re-created and SHA-256 verified before exposing the file.
+            restored_items = restore_original_objects(restore_objects)
+            restored_count = len(restored_items)
+            small_bucket_restored = sum(item.role == "kb_sync_publication" for item in restored_items)
+            _resolve_publication_withdrawals(
+                request, [item for item in restore_objects if item.role == "kb_sync_publication"], deleted=False,
+            )
             context.catalog.restore(document_id, expected_version_id=expected_version_id, recheck=True)
         except DocumentNotFoundError:
             raise HTTPException(404, "文件不存在或已超过保留期") from None
+        except ConcurrentModificationError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except LibraryOriginalError as exc:
+            raise HTTPException(502, str(exc)) from exc
     elif kind == "media":
         try:
-            request.app.state.docflow.store.change_library_deletion(document_id, expected_version_id, restore=True)
+            store = request.app.state.docflow.store
+            rows = store.list_versions(document_id)
+            current = next((row for row in rows if row["is_current"]), None)
+            if not current or current["version_id"] != expected_version_id or current["record_state"] not in {"deleted", "pending_delete"}:
+                raise DocFlowStoreError("文件不在回收站或版本已变化，请刷新后重试")
+            restore_objects, _shared = collect_originals(request, kind, document_id, restoring=True)
+            restored_items = restore_original_objects(restore_objects)
+            restored_count = len(restored_items)
+            store.change_library_deletion(document_id, expected_version_id, restore=True)
         except DocFlowStoreError as exc:
             raise HTTPException(409, str(exc)) from exc
+        except LibraryOriginalError as exc:
+            raise HTTPException(502, str(exc)) from exc
     else:
         raise HTTPException(400, "未知文件类型")
     context.cache.clear()
     return {"status": "restored", "document_id": document_id, "published": False,
-            "message": "文件与原版本已恢复，不增加版本；需重新检查，不自动恢复发布"}
+            "tos_originals_restored": restored_count,
+            "tos_small_bucket_documents_restored": small_bucket_restored,
+            "message": "文件与原版本已恢复，不增加版本；TOS 原件已从数据库资产校验并补回；需重新检查，不自动恢复发布"}
+
+
+def _acquire_knowledge_sync(request: Request, kind: str):
+    if kind != "knowledge_base":
+        return None
+    lock = getattr(request.app.state, "docflow_kb_sync_lock", None)
+    if lock is not None and not lock.acquire(blocking=False):
+        raise HTTPException(409, "知识库同步正在运行，请稍后再执行文件库删除或恢复")
+    return lock
+
+
+def _mark_publication_withdrawals(request: Request, items) -> None:
+    store = request.app.state.docflow.store
+    from web.knowledge_sync import ArkKnowledgeSyncer, KnowledgeSyncConfig, KnowledgeSyncError
+    try:
+        active_target = ArkKnowledgeSyncer.target_json(KnowledgeSyncConfig.from_environment())
+    except KnowledgeSyncError as exc:
+        raise LibraryOriginalError(f"当前知识库目标未配置完整，拒绝删除其 TOS 发布对象：{exc}") from exc
+    marked = []
+    try:
+        for item in items:
+            row = store.get_kb_sync_object_by_key(item.key)
+            if not row or row.get("document_id") != item.meta.get("document_id"):
+                raise LibraryOriginalError(f"知识库小桶对象缺少匹配的发布台账：{item.key}")
+            if row.get("target_json") != active_target:
+                raise LibraryOriginalError(f"知识库小桶对象属于其他发布目标，拒绝删除：{item.key}")
+            if row.get("withdrawal_json"):
+                raise LibraryOriginalError(f"知识库小桶对象已有待撤回任务：{item.key}")
+            store.mark_kb_sync_object_pending_delete(item.key, target_json=active_target)
+            marked.append(item)
+    except Exception:
+        _resolve_publication_withdrawals(request, marked, deleted=False)
+        raise
+
+
+def _resolve_publication_withdrawals(request: Request, items, *, deleted: bool) -> None:
+    store = request.app.state.docflow.store
+    for item in items:
+        row = store.get_kb_sync_object_by_key(item.key)
+        if row and row.get("withdrawal_json"):
+            store.resolve_kb_sync_object_delete(item.key, deleted=deleted)
+
+
+def _restore_after_failed_delete(request: Request, removed, publication_items, reason: str) -> None:
+    if removed:
+        try:
+            restore_originals(removed)
+        except LibraryOriginalError as exc:
+            raise HTTPException(502, f"{reason}，补偿恢复 TOS 原件失败：{exc}") from exc
+    try:
+        _resolve_publication_withdrawals(request, publication_items, deleted=False)
+    except Exception as exc:
+        raise HTTPException(502, f"{reason}，回滚知识库撤回标记失败：{exc}") from exc
+
+
+@router.delete("/{kind}/{document_id}/permanent")
+def permanently_delete_file(request: Request, kind: str, document_id: str,
+                            expected_version_id: str = Query(..., min_length=1)):
+    """Empty one recycle-bin entry after its managed cloud publication is retired."""
+    with document_original_lock(kind, document_id):
+        return _permanently_delete_file_locked(request, kind, document_id, expected_version_id)
+
+
+def _permanently_delete_file_locked(request: Request, kind: str, document_id: str,
+                                    expected_version_id: str):
+    try:
+        return _permanently_delete_file(request, kind, document_id, expected_version_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        error_id = _log_unexpected_file_library_error("permanent_delete", kind, document_id)
+        raise HTTPException(
+            500,
+            f"永久清理异常（错误编号 {error_id}）；服务端已记录详细原因，请刷新状态确认后重试",
+        ) from exc
+
+
+def _permanently_delete_file(request: Request, kind: str, document_id: str,
+                             expected_version_id: str):
+    context = request.app.state.context
+    processor = request.app.state.docflow
+    if kind == "knowledge_base":
+        try:
+            record = context.catalog.get(document_id)
+        except DocumentNotFoundError:
+            raise HTTPException(404, "文件不存在") from None
+        if record.lifecycle != "deleted":
+            raise HTTPException(409, "只能永久删除回收站中的文件")
+        if expected_version_id != f"{document_id}:v{record.version}":
+            raise HTTPException(409, "文件版本已变化，请刷新后重试")
+
+        objects = processor.store.list_kb_sync_objects(limit=5000)
+        if len(objects) >= 5000:
+            raise HTTPException(409, "知识库发布台账超过安全核对上限，请先缩小台账范围")
+        linked = [item for item in objects if item.get("document_id") == document_id]
+        if any(item.get("status") != "deleted" for item in linked):
+            raise HTTPException(409, "请先在知识库同步页撤回并核实该文档的所有云端索引，再永久删除")
+
+        prefix = os.environ.get("DOCFLOW_KB_SMALL_PREFIX", "docflow-kb-small").strip("/")
+        bucket = os.environ.get("TOS_BUCKET", "").strip()
+        to_delete, shared_originals = collect_originals(request, kind, document_id)
+        shared_publications = 0
+        for item in linked:
+            key = str(item.get("object_key") or "")
+            if not key:
+                continue
+            if (not prefix or not key.startswith(f"{prefix}/")
+                    or "\\" in key or any(part in {"", ".", ".."} for part in key.split("/"))):
+                raise HTTPException(409, "发布台账中的对象不在知识库小桶前缀内，拒绝自动删除")
+            publication_shared = any(item.get("object_key") == key and item.get("document_id") != document_id for item in objects)
+            if publication_shared:
+                shared_publications += 1
+                continue
+            content = context.catalog.read_version(item["version_id"]).encode("utf-8")
+            digest = hashlib.sha256(content).hexdigest()
+            if digest != item.get("content_sha256"):
+                raise HTTPException(409, f"知识库小桶对象与本地版本哈希不符，拒绝删除：{key}")
+            uri = f"tos://{bucket}/{quote(key, safe='/')}"
+            to_delete.append(OriginalObject(uri, bucket, key, digest, content))
+        try:
+            deleted_tos, removed = delete_originals(to_delete)
+        except LibraryOriginalError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        try:
+            versions = context.catalog.purge_document(document_id, expected_version_id=expected_version_id)
+        except (DocumentNotFoundError, ConcurrentModificationError) as exc:
+            try:
+                restore_originals(removed)
+            except LibraryOriginalError as restore_exc:
+                raise HTTPException(502, f"数据库未删除，补回 TOS 对象失败：{restore_exc}") from restore_exc
+            raise HTTPException(409, str(exc)) from exc
+        except Exception as exc:
+            try:
+                restore_originals(removed)
+            except LibraryOriginalError as restore_exc:
+                raise HTTPException(502, f"数据库清理失败，补回 TOS 对象失败：{restore_exc}") from restore_exc
+            raise HTTPException(500, f"数据库清理失败，TOS 对象已补回：{exc}") from exc
+        context.cache.clear()
+        return {"status": "purged", "document_id": document_id, "deleted_versions": versions,
+                "cloud_index_retired": True, "tos_objects_deleted": deleted_tos,
+                "tos_shared_objects_retained": shared_publications,
+                "tos_originals_shared": shared_originals}
+
+    if kind == "media":
+        versions = processor.store.list_versions(document_id)
+        if not versions:
+            raise HTTPException(404, "文件不存在")
+        current = next((item for item in versions if item["is_current"]), None)
+        if not current or current["version_id"] != expected_version_id:
+            raise HTTPException(409, "文件版本已变化，请刷新后重试")
+        if any(item["record_state"] not in {"deleted", "pending_delete", "purged"} for item in versions):
+            raise HTTPException(409, "只能永久删除已完整移入回收站的文件")
+        jobs = []
+        offset = 0
+        while True:
+            page, total = processor.store.list_jobs(limit=200, offset=offset, search=document_id,
+                                                   route_target="media", include_terminal=True)
+            jobs.extend(item for item in page if item.get("document_id") == document_id)
+            offset += len(page)
+            if offset >= total or not page:
+                break
+        if not jobs or any(not str(item.get("record_state_reason") or "").startswith("用户从文件库删除整份文件")
+                           for item in jobs):
+            raise HTTPException(409, "该文件并非由文件库移入回收站，拒绝清除")
+        try:
+            result = processor.permanently_delete_jobs([item["job_id"] for item in jobs])
+        except Exception as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if result.get("errors"):
+            raise HTTPException(502, "部分云端对象删除失败：" + "；".join(result["errors"]))
+        return {"status": "purged", "document_id": document_id, **result}
+    raise HTTPException(400, "未知文件类型")
 
 
 def selected_version(request, kind, document_id, version_id):

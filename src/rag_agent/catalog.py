@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 import uuid
 from collections.abc import Iterable, Mapping
@@ -660,6 +661,88 @@ class LocalDocumentCatalog:
                 connection.execute("DELETE FROM document_versions WHERE doc_id = ?", (doc_id,))
                 connection.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
             return len(rows)
+
+    def purge_document(self, doc_id: str, *, expected_version_id: str) -> int:
+        """Permanently remove one explicitly selected document from the recycle bin."""
+        source_digests: set[str] = set()
+        with _WRITE_LOCK, self._connect() as connection:
+            record = self.get(doc_id)
+            if record.lifecycle != "deleted":
+                raise ConcurrentModificationError("文件不在回收站中，请刷新后重试")
+            if expected_version_id != f"{doc_id}:v{record.version}":
+                raise ConcurrentModificationError("文件版本已变化，请刷新后重新确认永久删除")
+            if record.metadata.get("knowledge_source_sha256"):
+                source_digests.add(str(record.metadata["knowledge_source_sha256"]))
+            version_rows = connection.execute(
+                "SELECT metadata_json FROM document_versions WHERE doc_id = ?", (doc_id,),
+            ).fetchall()
+            for version_row in version_rows:
+                try:
+                    digest = json.loads(version_row["metadata_json"] or "{}").get("knowledge_source_sha256")
+                except (TypeError, ValueError):
+                    digest = None
+                if digest:
+                    source_digests.add(str(digest))
+            rows = connection.execute(
+                "SELECT claim_id FROM claims WHERE doc_id = ?", (doc_id,),
+            ).fetchall()
+            claim_ids = [row["claim_id"] for row in rows]
+            if claim_ids:
+                marks = ", ".join("?" for _ in claim_ids)
+                connection.execute(
+                    f"DELETE FROM review_tasks WHERE claim_id IN ({marks}) OR other_claim_id IN ({marks})",
+                    (*claim_ids, *claim_ids),
+                )
+                connection.execute(
+                    f"DELETE FROM claim_relations WHERE source_claim_id IN ({marks}) OR target_claim_id IN ({marks})",
+                    (*claim_ids, *claim_ids),
+                )
+            connection.execute(
+                "DELETE FROM claim_extractions WHERE version_id IN (SELECT version_id FROM document_versions WHERE doc_id = ?)",
+                (doc_id,),
+            )
+            connection.execute("DELETE FROM claims WHERE doc_id = ?", (doc_id,))
+            connection.execute("DELETE FROM document_uploads WHERE doc_id = ?", (doc_id,))
+            connection.execute("DELETE FROM document_versions WHERE doc_id = ?", (doc_id,))
+            connection.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
+            # Originals are content-addressed and may be shared by another
+            # file or DocFlow package. Keep them until every local owner is gone.
+            for digest in source_digests:
+                if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    continue
+                referenced = False
+                for table in ("documents", "document_versions"):
+                    rows = connection.execute(f"SELECT metadata_json FROM {table}").fetchall()
+                    for metadata_row in rows:
+                        try:
+                            if json.loads(metadata_row["metadata_json"] or "{}").get("knowledge_source_sha256") == digest:
+                                referenced = True
+                                break
+                        except (TypeError, ValueError):
+                            continue
+                    if referenced:
+                        break
+                if not referenced:
+                    if connection.dialect == "sqlite":
+                        tables = {row[0] for row in connection.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('docflow_documents','docflow_jobs')"
+                        ).fetchall()}
+                    else:
+                        tables = {row[0] for row in connection.execute(
+                            "SELECT table_name FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN ('docflow_documents','docflow_jobs')"
+                        ).fetchall()}
+                    if "docflow_documents" in tables:
+                        referenced = connection.execute(
+                            "SELECT 1 FROM docflow_documents WHERE content_sha256 = ? LIMIT 1", (digest,),
+                        ).fetchone()
+                    if not referenced and "docflow_jobs" in tables:
+                        referenced = connection.execute(
+                            "SELECT 1 FROM docflow_jobs WHERE archive_path = ? OR archive_path = ? LIMIT 1",
+                            (f"db://assets/{digest}", f"db://assets/{digest}"),
+                        ).fetchone()
+                if not referenced:
+                    connection.execute("DELETE FROM file_assets WHERE sha256 = ?", (digest,))
+        return record.version
 
     def reconcile(self, document_ids: set[str] | None = None) -> ReconcileReport:
         """Check managed database records without importing files from the checkout."""

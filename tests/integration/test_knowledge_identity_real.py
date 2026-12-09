@@ -164,6 +164,26 @@ def test_exact_and_renamed_uploads_reuse_without_resetting_health(identity):
     assert client.get("/api/files").json()["total"] == 1
 
 
+def test_reupload_after_soft_delete_restores_same_document_and_rechecks(identity):
+    app, client, (source, _) = identity
+    first = ingest(app, source)
+    catalog = app.state.context.catalog
+    catalog.soft_delete(first["document_id"], expected_version_id=first["version_id"])
+
+    response = upload(client, source, asynchronous=True)
+    restored = wait_upload(client, response)
+
+    record = catalog.get(first["document_id"])
+    assert restored["document_id"] == first["document_id"]
+    assert restored["version_id"] == first["version_id"]
+    assert restored["reused_existing_version"] is True
+    assert record.lifecycle == "active"
+    assert record.metadata["maintenance_needs_scan"] is True
+    assert record.metadata["maintenance_gate"] == "blocked"
+    assert len(catalog.list_versions(first["document_id"])) == 1
+    assert client.get("/api/files").json()["total"] == 1
+
+
 def test_real_same_source_article_can_be_kept_independent(tmp_path, monkeypatch):
     if not PEACE_MOON.is_file() or not PEACE_MOON_REWRITE.is_file():
         pytest.skip("Requires the two actual China Ping An articles supplied by the user")
@@ -337,17 +357,18 @@ def test_real_parent_date_diff_survives_cross_document_duplicate(identity, fast_
     assert "2026 年 9 月 22 日" in reviews[0]["old_quote"]
 
 
-def test_deleted_document_is_not_reused_and_upload_provenance_can_expire(identity):
+def test_deleted_document_reupload_restores_identity_and_provenance_can_expire(identity):
     from datetime import datetime, timedelta, timezone
     app, _, (source, _) = identity
     first = ingest(app, source)
     catalog = app.state.context.catalog
     catalog.soft_delete(first["document_id"])
     replacement = ingest(app, source)
-    assert replacement["document_id"] != first["document_id"] and replacement["version_number"] == 1
+    assert replacement["document_id"] == first["document_id"] and replacement["version_number"] == 1
+    assert catalog.get(first["document_id"]).metadata["maintenance_needs_scan"] is True
+    catalog.soft_delete(first["document_id"])
     assert catalog.purge_deleted(now=datetime.now(timezone.utc) + timedelta(days=40)) == 1
-    assert len(catalog.list()) == 1
-    assert catalog.read(replacement["document_id"]) == source.read_text(encoding="utf-8-sig")
+    assert len(catalog.list()) == 0
 
 
 @pytest.mark.skipif(os.environ.get("DOCFLOW_IDENTITY_LIVE") != "1", reason="Opt-in real extraction and health services")

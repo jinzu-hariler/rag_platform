@@ -117,13 +117,16 @@ def test_real_file_delete_all_versions_restore_and_restart(library, tmp_path):
     params = {"expected_version_id": second["version_id"]}
     response = client.delete(path, params=params)
     assert response.status_code == 200, response.text
-    assert response.json()["affected_versions"] == 2 and response.json()["cloud_deleted"] is False
+    assert response.json()["affected_versions"] == 2
     assert client.get("/api/files").json()["total"] == 0
     trash = client.get("/api/files", params={"deleted": "true"}).json()
     assert trash["total"] == 1 and trash["items"][0]["deleted"] is True
     assert len(trash["items"][0]["versions"]) == 2
     deleted_at = context.catalog.get(doc).deleted_at
-    assert client.delete(path, params=params).status_code == 200
+    repeated = client.delete(path, params=params)
+    assert repeated.status_code == 200
+    assert repeated.json()["tos_originals_deleted"] == 0
+    assert repeated.json()["tos_small_bucket_documents_deleted"] == 0
     assert context.catalog.get(doc).deleted_at == deleted_at
     for version in (first["version_id"], second["version_id"]):
         assert client.get(f"{path}/{version}").status_code == 404
@@ -142,6 +145,251 @@ def test_real_file_delete_all_versions_restore_and_restart(library, tmp_path):
     assert record.metadata["maintenance_needs_scan"] is True
     for result, original in ((first, raw), (second, revised)):
         assert restarted.get(f"{path}/{result['version_id']}/original").content == original
+
+
+def test_real_recycle_bin_permanent_delete_removes_local_history(library):
+    app, client, _db = library
+    raw = SAMPLE.read_bytes()
+    result = app.state.context.ingest_knowledge_markdown(
+        SAMPLE.name, raw.decode("utf-8-sig"), original_source=(SAMPLE.name, raw),
+    )
+    doc = result["document_id"]
+    base = f"/api/library/knowledge_base/{doc}"
+    assert client.delete(base, params={"expected_version_id": result["version_id"]}).status_code == 200
+    assert client.get("/api/files", params={"deleted": "true"}).json()["total"] == 1
+    source_digest = app.state.context.catalog.get(doc).metadata["knowledge_source_sha256"]
+    assert app.state.context.catalog.assets.info(source_digest)
+
+    purged = client.delete(base + "/permanent", params={"expected_version_id": result["version_id"]})
+    assert purged.status_code == 200, purged.text
+    assert purged.json()["deleted_versions"] == 1
+    assert client.get("/api/files", params={"deleted": "true"}).json()["total"] == 0
+    assert client.get("/api/files").json()["total"] == 0
+    assert client.get(f"{base}/{result['version_id']}/original").status_code == 404
+    assert app.state.context.catalog.assets.info(source_digest) is None
+    with pytest.raises(KeyError):
+        app.state.context.catalog.get(doc)
+
+
+def test_recycle_bin_permanent_delete_requires_deleted_record_and_current_version(library):
+    app, client, _db = library
+    raw = SAMPLE.read_bytes()
+    result = app.state.context.ingest_knowledge_markdown(
+        SAMPLE.name, raw.decode("utf-8-sig"), original_source=(SAMPLE.name, raw),
+    )
+    base = f"/api/library/knowledge_base/{result['document_id']}/permanent"
+    assert client.delete(base, params={"expected_version_id": result["version_id"]}).status_code == 409
+    assert client.delete(base, params={"expected_version_id": "stale-version"}).status_code == 409
+    assert app.state.context.catalog.get(result["document_id"]).lifecycle == "active"
+
+
+def test_real_batch_file_lifecycle_reports_partial_results(library):
+    app, client, _db = library
+    raw = SAMPLE.read_bytes()
+    first = app.state.context.ingest_knowledge_markdown(
+        "batch-a-" + SAMPLE.name, raw.decode("utf-8-sig"), original_source=(SAMPLE.name, raw), independent=True,
+    )
+    revised = raw + b"\n\nBatch acceptance: separate real article record.\n"
+    second = app.state.context.ingest_knowledge_markdown(
+        "batch-b-" + SAMPLE.name, revised.decode("utf-8-sig"), original_source=(SAMPLE.name, revised), independent=True,
+    )
+    items = [
+        {"kind": "knowledge_base", "document_id": first["document_id"], "expected_version_id": first["version_id"]},
+        {"kind": "knowledge_base", "document_id": second["document_id"], "expected_version_id": second["version_id"]},
+    ]
+    moved = client.post("/api/library/batch", json={"action": "delete", "items": items})
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["succeeded"] == 2 and moved.json()["failed"] == 0
+    assert client.get("/api/files", params={"deleted": "true"}).json()["total"] == 2
+
+    # Restore one real record so a mixed bulk purge proves one stale/unsafe item
+    # does not block the other individually eligible item.
+    restored = client.post(
+        f"/api/library/knowledge_base/{second['document_id']}/restore",
+        params={"expected_version_id": second["version_id"]},
+    )
+    assert restored.status_code == 200, restored.text
+    purged = client.post("/api/library/batch", json={"action": "permanent_delete", "items": items})
+    assert purged.status_code == 200, purged.text
+    body = purged.json()
+    assert body["succeeded"] == 1 and body["failed"] == 1
+    assert body["results"][0]["ok"] is True
+    assert body["results"][1]["ok"] is False
+    assert app.state.context.catalog.get(second["document_id"]).lifecycle == "active"
+    with pytest.raises(KeyError):
+        app.state.context.catalog.get(first["document_id"])
+
+
+def test_batch_permanent_delete_skips_stale_record_and_continues(library):
+    app, client, _db = library
+    raw = SAMPLE.read_bytes()
+    documents = []
+    for name, body in (
+        ("stale-a-" + SAMPLE.name, raw),
+        ("stale-b-" + SAMPLE.name, raw + b"\n\nSecond real record.\n"),
+    ):
+        result = app.state.context.ingest_knowledge_markdown(
+            name, body.decode("utf-8-sig"), original_source=(name, body), independent=True,
+        )
+        response = client.delete(
+            f"/api/library/knowledge_base/{result['document_id']}",
+            params={"expected_version_id": result["version_id"]},
+        )
+        assert response.status_code == 200, response.text
+        documents.append(result)
+
+    first = documents[0]
+    purged = client.delete(
+        f"/api/library/knowledge_base/{first['document_id']}/permanent",
+        params={"expected_version_id": first["version_id"]},
+    )
+    assert purged.status_code == 200, purged.text
+
+    response = client.post("/api/library/batch", json={
+        "action": "permanent_delete",
+        "items": [{
+            "kind": "knowledge_base", "document_id": item["document_id"],
+            "expected_version_id": item["version_id"],
+        } for item in documents],
+    })
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["succeeded"] == 1 and body["failed"] == 0 and body["skipped"] == 1
+    assert body["results"][0]["skipped"] is True
+    assert "未执行云端清理" in body["results"][0]["message"]
+    assert body["results"][1]["ok"] is True
+    with pytest.raises(KeyError):
+        app.state.context.catalog.get(documents[1]["document_id"])
+
+
+def test_single_permanent_delete_returns_json_error_reference(library, monkeypatch, caplog):
+    app, client, _db = library
+    raw = SAMPLE.read_bytes()
+    result = app.state.context.ingest_knowledge_markdown(
+        SAMPLE.name, raw.decode("utf-8-sig"), original_source=(SAMPLE.name, raw), independent=True,
+    )
+    deleted = client.delete(
+        f"/api/library/knowledge_base/{result['document_id']}",
+        params={"expected_version_id": result["version_id"]},
+    )
+    assert deleted.status_code == 200, deleted.text
+
+    def fail_ledger(*, limit):
+        raise RuntimeError("isolated ledger read failure")
+
+    monkeypatch.setattr(app.state.docflow.store, "list_kb_sync_objects", fail_ledger)
+    response = client.delete(
+        f"/api/library/knowledge_base/{result['document_id']}/permanent",
+        params={"expected_version_id": result["version_id"]},
+    )
+    assert response.status_code == 500
+    assert response.headers["content-type"].startswith("application/json")
+    assert "错误编号" in response.json()["detail"]
+    assert "Unexpected file-library operation error_id=" in caplog.text
+    assert app.state.context.catalog.get(result["document_id"]).lifecycle == "deleted"
+
+
+def test_batch_permanent_delete_isolates_unexpected_item_failure(library, monkeypatch):
+    app, client, _db = library
+    raw = SAMPLE.read_bytes()
+    documents = []
+    for name, body in (
+        ("error-a-" + SAMPLE.name, raw),
+        ("error-b-" + SAMPLE.name, raw + b"\n\nAnother real record.\n"),
+    ):
+        result = app.state.context.ingest_knowledge_markdown(
+            name, body.decode("utf-8-sig"), original_source=(name, body), independent=True,
+        )
+        deleted = client.delete(
+            f"/api/library/knowledge_base/{result['document_id']}",
+            params={"expected_version_id": result["version_id"]},
+        )
+        assert deleted.status_code == 200, deleted.text
+        documents.append(result)
+
+    calls = 0
+
+    def fail_first_ledger_read(*, limit):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("isolated ledger read failure")
+        return []
+
+    monkeypatch.setattr(app.state.docflow.store, "list_kb_sync_objects", fail_first_ledger_read)
+    response = client.post("/api/library/batch", json={
+        "action": "permanent_delete",
+        "items": [{
+            "kind": "knowledge_base", "document_id": item["document_id"],
+            "expected_version_id": item["version_id"],
+        } for item in documents],
+    })
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["succeeded"] == 1 and body["failed"] == 1 and body["skipped"] == 0
+    assert body["results"][0]["status_code"] == 500
+    assert "错误编号" in body["results"][0]["message"]
+    assert app.state.context.catalog.get(documents[0]["document_id"]).lifecycle == "deleted"
+    with pytest.raises(KeyError):
+        app.state.context.catalog.get(documents[1]["document_id"])
+
+
+def test_batch_file_lifecycle_validates_payload(library):
+    _app, client, _db = library
+    assert client.post("/api/library/batch", json={"action": "empty", "items": [{}]}).status_code == 422
+    assert client.post("/api/library/batch", json={"action": "delete", "items": []}).status_code == 422
+
+
+def test_recycle_bin_permanent_delete_waits_for_real_cloud_withdrawal(library):
+    app, client, _db = library
+    raw = SAMPLE.read_bytes()
+    result = app.state.context.ingest_knowledge_markdown(
+        SAMPLE.name, raw.decode("utf-8-sig"), original_source=(SAMPLE.name, raw),
+    )
+    doc, version = result["document_id"], result["version_id"]
+    app.state.context.catalog.soft_delete(doc, expected_version_id=version)
+    app.state.docflow.store.upsert_kb_sync_object({
+        "document_id": doc, "version_id": version,
+        "object_key": f"docflow-kb-small/{doc}/{version}.md",
+        "content_sha256": app.state.context.catalog.get(doc).content_hash,
+        "remote_document_id": "remote-still-published",
+        "status": "succeeded", "target_json": "isolated-test-target",
+    })
+
+    response = client.delete(f"/api/library/knowledge_base/{doc}/permanent",
+                             params={"expected_version_id": version})
+    assert response.status_code == 409
+    assert "同步页撤回" in response.json()["detail"]
+    assert app.state.context.catalog.get(doc).lifecycle == "deleted"
+    assert client.get("/api/files", params={"deleted": "true"}).json()["total"] == 1
+
+
+def test_permanent_delete_cloud_object_path_returns_json_error_without_credentials(library, monkeypatch):
+    app, client, _db = library
+    monkeypatch.setenv("TOS_ACCESS_KEY", "")
+    monkeypatch.setenv("TOS_SECRET_KEY", "")
+    monkeypatch.setenv("TOS_BUCKET", "")
+    raw = SAMPLE.read_bytes()
+    result = app.state.context.ingest_knowledge_markdown(
+        SAMPLE.name, raw.decode("utf-8-sig"), original_source=(SAMPLE.name, raw),
+    )
+    doc, version = result["document_id"], result["version_id"]
+    app.state.context.catalog.soft_delete(doc, expected_version_id=version)
+    text = app.state.context.catalog.read_version(version).encode("utf-8")
+    app.state.docflow.store.upsert_kb_sync_object({
+        "document_id": doc, "version_id": version,
+        "object_key": f"docflow-kb-small/{doc}/{version}.md",
+        "content_sha256": hashlib.sha256(text).hexdigest(),
+        "remote_document_id": "already-retired-in-isolated-ledger", "status": "deleted",
+        "target_json": "isolated-test-target",
+    })
+
+    response = client.delete(f"/api/library/knowledge_base/{doc}/permanent",
+                             params={"expected_version_id": version})
+    assert response.status_code == 502
+    assert response.headers["content-type"].startswith("application/json")
+    assert "TOS 凭据或桶名未配置" in response.json()["detail"]
+    assert app.state.context.catalog.get(doc).lifecycle == "deleted"
 
 
 def test_delete_scope_origin_and_required_confirmation(library):

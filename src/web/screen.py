@@ -50,6 +50,7 @@ from web.knowledge_status import publication_status
 from web.knowledge_input import knowledge_filename, knowledge_text
 from web.claims import router as claims_router
 from rag_agent.runtime import default_database, runtime_directory
+from web.library_originals import OriginalObject, delete_originals, document_original_lock
 
 
 WEB_ROOT = Path(__file__).resolve().parent
@@ -866,19 +867,9 @@ class ScreenContext:
                         self.catalog.assets.read(source_digest)
                         if source_digest else self.catalog.read_version(version_id).encode("utf-8")
                     )
-                    tos_upload = _upload_knowledge_raw_tos(
-                        source_name,
-                        raw_content,
-                        record.doc_id,
-                        record.version,
+                    _archive_knowledge_original(
+                        self.catalog, self.cache, source_name, raw_content, record.doc_id, record.version,
                     )
-                    self.catalog.update_metadata(record.doc_id, {
-                        **record.metadata,
-                        "knowledge_raw_tos_status": tos_upload.get("status"),
-                        "knowledge_raw_tos_uri": tos_upload.get("uri"),
-                        "knowledge_raw_tos_sha256": tos_upload.get("content_sha256"),
-                        "knowledge_raw_tos_version_id": version_id if tos_upload.get("uri") else None,
-                    }, expected_version=record.version)
                 self.reconcile_summary = self.scan_result.get("reconcile")
                 failed = int((self.reconcile_summary or {}).get("failed") or self.scan_failed)
                 error = "；".join(scan_errors) if scan_errors else None
@@ -1139,22 +1130,8 @@ class ScreenContext:
     ) -> None:
         def upload() -> None:
             try:
-                result = _upload_knowledge_raw_tos(filename, content, doc_id, version)
+                _archive_knowledge_original(self.catalog, self.cache, filename, content, doc_id, version)
             except Exception as exc:
-                result = {"status": "failed", "uri": None, "reason": str(exc)}
-            try:
-                record = self.catalog.get(doc_id)
-                if record.version != version:
-                    return
-                metadata = {
-                    "knowledge_raw_tos_status": result.get("status"),
-                    "knowledge_raw_tos_uri": result.get("uri"),
-                    "knowledge_raw_tos_sha256": result.get("content_sha256"),
-                    "knowledge_raw_tos_version_id": f"{doc_id}:v{version}" if result.get("uri") else None,
-                }
-                self.catalog.update_metadata(doc_id, metadata, expected_version=version, merge=True)
-                self.cache.clear()
-            except (DocumentNotFoundError, ValueError):
                 return
 
         threading.Thread(
@@ -1216,6 +1193,40 @@ def _upload_knowledge_raw_tos(filename: str, content: bytes, document_id: str, v
     except Exception as exc:
         return {"status": "failed", "uri": None, "reason": f"{type(exc).__name__}: {str(exc)[:240]}"}
     return {"status": "uploaded", "uri": uri, "content_sha256": digest}
+
+
+def _archive_knowledge_original(catalog, cache, filename: str, content: bytes,
+                               document_id: str, version: int) -> None:
+    """Serialize raw-source archiving with recycle/restore for this document."""
+    with document_original_lock("knowledge_base", document_id):
+        try:
+            record = catalog.get(document_id)
+        except (DocumentNotFoundError, KeyError):
+            return
+        if record.lifecycle != "active" or record.version != version:
+            return
+        try:
+            result = _upload_knowledge_raw_tos(filename, content, document_id, version)
+        except Exception as exc:
+            result = {"status": "failed", "uri": None, "reason": str(exc)}
+        try:
+            catalog.update_metadata(document_id, {
+                "knowledge_raw_tos_status": result.get("status"),
+                "knowledge_raw_tos_uri": result.get("uri"),
+                "knowledge_raw_tos_sha256": result.get("content_sha256"),
+                "knowledge_raw_tos_version_id": f"{document_id}:v{version}" if result.get("uri") else None,
+            }, expected_version=version, merge=True)
+        except ValueError:
+            # A different process may have recycled the file after upload.
+            # Remove only the just-created, content-verified managed object.
+            uri = result.get("uri")
+            digest = result.get("content_sha256")
+            parsed = urllib.parse.urlsplit(uri or "")
+            if uri and digest and parsed.scheme == "tos" and parsed.netloc:
+                key = urllib.parse.unquote(parsed.path.lstrip("/"))
+                delete_originals([OriginalObject(uri, parsed.netloc, key, digest, content)])
+            return
+        cache.clear()
 
 class RedisCache:
     """可选 Redis 缓存；Redis 不可用时自动退回 PostgreSQL。"""

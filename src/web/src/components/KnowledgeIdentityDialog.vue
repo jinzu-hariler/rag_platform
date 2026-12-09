@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref } from 'vue'
+import UnifiedDiff from './UnifiedDiff.vue'
 const opened = ref(false), details = ref(null), selected = ref('')
 const candidate = computed(() => details.value?.candidates.find(item => item.document_id === selected.value))
 let settle
@@ -32,7 +33,8 @@ defineExpose({ choose })
         <p v-if="candidate.numeric_difference.length" class="identity-warning">关键数值存在变化：{{ candidate.numeric_difference.join('、') }}。版本归属不代表新值正确。</p>
         <p v-if="candidate.can_append === false" class="identity-warning">正文相似度未达到追加版本的条件。可选择作为独立文档保留。</p>
         <h4>已有 v{{ candidate.version_number }} → 本次上传的正文差异</h4>
-        <pre class="identity-diff">{{ candidate.diff || '正文没有检测到行级差异。' }}</pre>
+        <UnifiedDiff v-if="candidate.diff" :text="candidate.diff" />
+        <p v-else class="identity-diff-empty">正文没有检测到行级差异。</p>
       </template>
     </template>
     <template #footer><div class="identity-actions"><el-button @click="finish(null)">取消</el-button><el-button @click="finish({ independent: true })">作为独立文档</el-button><el-button type="primary" :disabled="!candidate || candidate.can_append === false" @click="finish({ document_id: candidate.document_id, expected_version_id: candidate.version_id })">确认归入此文档的新版本</el-button></div></template>
@@ -40,5 +42,5 @@ defineExpose({ choose })
 </template>
 
 <style scoped>
-.identity-selector { width: 100%; margin-top: 20px; }.identity-reasons { color: #526b87; font-size: 13px; line-height: 1.8; }.identity-warning { color: #b36a26; font-size: 12px; }h4 { color: #526b87; font-size: 13px; }.identity-diff { white-space: pre-wrap; overflow-wrap: anywhere; background: #f7f9fc; border: 1px solid #e2e9f2; padding: 16px; border-radius: 8px; max-height: 360px; overflow: auto; font: 12px/1.8 Consolas, monospace; color: #52647c; }.identity-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }.identity-actions .el-button { margin: 0; }
+.identity-selector { width: 100%; margin-top: 20px; }.identity-reasons { color: #526b87; font-size: 13px; line-height: 1.8; }.identity-warning { color: #b36a26; font-size: 12px; }h4 { color: #526b87; font-size: 13px; }.identity-diff-empty { padding: 16px; color: #52647c; background: #f7f9fc; border: 1px solid #e2e9f2; border-radius: 4px; }.identity-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }.identity-actions .el-button { margin: 0; }
 </style>

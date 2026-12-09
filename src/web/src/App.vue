@@ -31,7 +31,7 @@ const docflowVersionOptions = computed(() => {
 })
 const smallBucketImport = ref(null)
 
-const allowedViews = ['dashboard', 'docflow', 'library', 'facts', 'reviews', 'deletions', 'knowledgeSync', 'tos']
+const allowedViews = ['dashboard', 'docflow', 'library', 'facts', 'reviews', 'knowledgeSync', 'tos']
 function readView() {
   const url = new URL(location.href)
   if (normalizeViewLocation(url)) history.replaceState(null, '', url)
@@ -90,7 +90,6 @@ const docflowVersionTarget = ref('')
 const docflowVersionDialog = ref(false)
 const docflowVersionRows = ref([])
 const docflowVersionDocument = ref(null)
-const pendingDeleteRecords = ref({ items: [], total: 0 })
 const knowledgeSync = ref({ latest_run: null, objects: [] })
 const knowledgeSyncLoading = ref(false)
 let knowledgeSyncSequence = 0
@@ -121,7 +120,6 @@ const navItems = [
   { key: 'library', label: '文件库', icon: 'Document', hint: '录入、健康与版本管理' },
   { key: 'facts', label: '事实声明', icon: 'Document', hint: '查询、编辑与恢复声明' },
   { key: 'reviews', label: '人工审批', icon: 'Warning', hint: '待处理队列' },
-  { key: 'deletions', label: '待删除文件', icon: 'Delete', hint: '待删除与恢复保留' },
   { key: 'knowledgeSync', label: '知识库同步', icon: 'Upload', hint: '火山方舟同步状态' },
   { key: 'tos', label: '火山云存储', icon: 'Cloudy', hint: 'TOS 连接与文件增删改查' },
 ]
@@ -167,10 +165,6 @@ async function loadDocflowRecords() {
   })
   docflowRecords.value = await api(`/api/docflow/records?${query}`)
 }
-async function loadPendingDeleteRecords() {
-  const result = await api('/api/docflow/records?status=pending_delete&page=1&page_size=100')
-  pendingDeleteRecords.value = { ...result, items: (result.items || []).filter((item) => item.record_state === 'pending_delete') }
-}
 async function loadKnowledgeSync() {
   const sequence = ++knowledgeSyncSequence
   knowledgeSyncLoading.value = true
@@ -212,7 +206,7 @@ async function pollScan() {
 async function refreshAll() {
   loading.value = true
   error.value = ''
-  try { await Promise.all([loadDashboard(), loadDocuments(), claimManager.value?.reload(), loadReviews(), loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords(), loadKnowledgeSync(), fileLibrary.value?.reload()]) }
+  try { await Promise.all([loadDashboard(), loadDocuments(), claimManager.value?.reload(), loadReviews(), loadDocflowRecords(), loadDocflowDocuments(), loadKnowledgeSync(), fileLibrary.value?.reload()]) }
   catch (err) { error.value = err.message }
   finally { loading.value = false }
 }
@@ -230,6 +224,16 @@ function openMediaPackages() {
   history.replaceState(null, '', url)
   switchView('library')
 }
+function openLibraryTrash() {
+  const url = new URL(location.href)
+  url.searchParams.set('library_deleted', 'true')
+  url.searchParams.set('library_trash', 'files')
+  url.searchParams.delete('library_kind')
+  url.searchParams.delete('library_doc')
+  url.searchParams.delete('library_version')
+  history.replaceState(null, '', url)
+  switchView('library')
+}
 async function refreshCurrentView() {
   loading.value = true
   error.value = ''
@@ -239,17 +243,15 @@ async function refreshCurrentView() {
     } else if (activeView.value === 'library') {
       await fileLibrary.value?.reload()
     } else if (activeView.value === 'docflow') {
-      await Promise.all([loadDocflowRecords(), loadDocflowDocuments(), loadDocuments(), loadPendingDeleteRecords()])
+      await Promise.all([loadDocflowRecords(), loadDocflowDocuments(), loadDocuments()])
     } else if (activeView.value === 'reviews') {
       await loadReviews()
-    } else if (activeView.value === 'deletions') {
-      await loadPendingDeleteRecords()
     } else if (activeView.value === 'knowledgeSync') {
       await Promise.all([loadKnowledgeSync(), knowledgeCloud.value?.reload(), smallBucketImport.value?.reload()])
     } else if (activeView.value === 'tos') {
       await tosStorage.value?.reload()
     } else {
-      await Promise.all([loadDashboard(), loadDocuments(), loadPendingDeleteRecords()])
+      await Promise.all([loadDashboard(), loadDocuments()])
     }
   } catch (err) { error.value = err.message }
   finally { loading.value = false }
@@ -425,7 +427,7 @@ async function submitDocflow() {
     if (!completed) return
     clearUploadVersion()
     await Promise.all([
-      loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords(),
+      loadDocflowRecords(), loadDocflowDocuments(),
       loadDocuments(), loadReviews(), loadKnowledgeSync(),
     ])
   } catch (err) {
@@ -487,19 +489,6 @@ function syncStatusType(status) {
     partial: 'warning', completed: 'success', skipped: 'info',
   })[status] || 'info'
 }
-async function deleteDocflowJobs(rows) {
-  const knowledgeDocument = (rows || []).find((row) => row.record_source === 'knowledge_base')?.knowledge_document
-  if (knowledgeDocument) return deleteDocument(knowledgeDocument)
-  const jobIds = (rows || []).map((row) => typeof row === 'string' ? row : row.job_id).filter(Boolean)
-  if (!jobIds.length) return ElMessage.warning('请先选择录入记录')
-  try {
-    await ElMessageBox.confirm(`将 ${jobIds.length} 条录入记录移入待删除队列，保留 3 天。之后原件还会保留 15 天供手动恢复。`, '移入待删除队列', { type: 'warning', confirmButtonText: '移入队列', cancelButtonText: '取消' })
-    const result = await api('/api/docflow/records', { method: 'DELETE', body: JSON.stringify({ job_ids: jobIds }) })
-    await Promise.all([loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords(), fileLibrary.value?.reload()])
-    if (result.errors?.length) ElMessage.error(`已删除 ${result.deleted} 条，${result.errors.length} 条失败：${result.errors.join('；')}`)
-    else ElMessage.success(`已将 ${result.deleted} 条记录移入待删除队列`)
-  } catch (err) { if (err !== 'cancel') ElMessage.error(err.message || '删除失败') }
-}
 async function copyTosUri(uri) {
   try {
     await navigator.clipboard.writeText(uri)
@@ -508,21 +497,6 @@ async function copyTosUri(uri) {
 }
 function downloadDocflowArchive() {
   if (docflowResult.value?.archive_url) window.location.assign(apiUrl(docflowResult.value.archive_url))
-}
-async function softDeletePendingRecord(row) {
-  try {
-    await ElMessageBox.confirm(
-      `删除“${row.filename}”后，它会从待删除队列和录入记录中隐藏。TOS 原件还会保留 15 天，便于手动恢复。`,
-      '删除待删除文件',
-      { type: 'warning', confirmButtonText: '删除并隐藏', cancelButtonText: '取消' },
-    )
-    const result = await api('/api/docflow/records/soft-delete', {
-      method: 'POST', body: JSON.stringify({ job_ids: [row.job_id] }),
-    })
-    await Promise.all([loadDocflowRecords(), loadPendingDeleteRecords(), loadDocflowDocuments()])
-    if (result.errors?.length) ElMessage.error(result.errors.join('；'))
-    else ElMessage.success('文件已隐藏，TOS 原件仍保留')
-  } catch (err) { if (err !== 'cancel' && err !== 'close') ElMessage.error(err.message || '删除失败') }
 }
 async function showDocflowVersions(document) {
   if (document.record_source === 'knowledge_base') return showVersions(document.knowledge_document)
@@ -567,7 +541,7 @@ async function saveDocflowEdit() {
       method: 'PUT', body: JSON.stringify({ content: docflowEditContent.value }),
     })
     docflowEditDialog.value = false
-    await Promise.all([loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords(), fileLibrary.value?.reload()])
+    await Promise.all([loadDocflowRecords(), loadDocflowDocuments(), fileLibrary.value?.reload()])
     ElMessage.success(docflowEditKind.value === 'processed_markdown' ? '处理后 Markdown 已保存为新版本' : '已保存为新版本')
   } catch (err) { ElMessage.error(err.message || '保存失败') }
   finally { docflowEditSaving.value = false }
@@ -821,14 +795,14 @@ onUnmounted(() => {
     </aside>
 
     <main class="main-stage" tabindex="-1" aria-label="工作区内容">
-      <header class="topbar"><div><div class="eyebrow">{{ activeView === 'docflow' ? 'DOCFLOW / ROUTING OPS' : 'SCREEN / KNOWLEDGE OPS' }}</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台{{ dashboard.scan.run_type === 'incremental_scan' ? '增量' : dashboard.scan.run_type === 'document_scan' ? '单篇' : dashboard.scan.run_type === 'batch_scan' ? '批量' : '全量' }}扫描中 {{ dashboard.scan.percent || 0 }}%</el-tag><el-tag v-else-if="dashboard.scan?.status === 'interrupted'" type="danger" size="small" effect="plain" class="scan-badge">上次扫描已中断</el-tag></p></div><div class="top-actions"><el-button v-if="dashboard.scan?.run_id" plain @click="openScanProgress"><el-icon><View /></el-icon>{{ dashboard.scan.running ? '查看扫描进度' : '最近扫描' }}</el-button><el-button circle text :loading="loading" @click="refreshCurrentView" title="刷新当前页面"><el-icon><Refresh /></el-icon></el-button><template v-if="!['docflow', 'library', 'deletions', 'tos'].includes(activeView)"><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></template></div></header>
+      <header class="topbar"><div><div class="eyebrow">{{ activeView === 'docflow' ? 'DOCFLOW / ROUTING OPS' : 'SCREEN / KNOWLEDGE OPS' }}</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台{{ dashboard.scan.run_type === 'incremental_scan' ? '增量' : dashboard.scan.run_type === 'document_scan' ? '单篇' : dashboard.scan.run_type === 'batch_scan' ? '批量' : '全量' }}扫描中 {{ dashboard.scan.percent || 0 }}%</el-tag><el-tag v-else-if="dashboard.scan?.status === 'interrupted'" type="danger" size="small" effect="plain" class="scan-badge">上次扫描已中断</el-tag></p></div><div class="top-actions"><el-button v-if="dashboard.scan?.run_id" plain @click="openScanProgress"><el-icon><View /></el-icon>{{ dashboard.scan.running ? '查看扫描进度' : '最近扫描' }}</el-button><el-button circle text :loading="loading" @click="refreshCurrentView" title="刷新当前页面"><el-icon><Refresh /></el-icon></el-button><template v-if="!['docflow', 'library', 'tos'].includes(activeView)"><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></template></div></header>
       <el-alert v-if="error" :title="error" type="error" show-icon closable @close="error = ''" class="page-alert" />
 
       <section v-if="activeView === 'dashboard'" class="view-content dashboard-view">
         <div class="metric-grid">
           <div class="metric-panel accent-blue"><div class="metric-label">原始文档</div><strong>{{ dashboard.documents_total || 0 }}</strong><span>活跃 {{ dashboard.active_documents || 0 }} · 缺失 {{ dashboard.missing_documents || 0 }}</span></div>
           <div class="metric-panel accent-orange" role="link" tabindex="0" style="cursor:pointer" @click="switchView('facts')" @keydown.enter="switchView('facts')"><div class="metric-label">事实声明 ↗</div><strong>{{ dashboard.claims_total || 0 }}</strong><span>已核验 {{ dashboard.verified_claims || 0 }} · 争议 {{ dashboard.contested_claims || 0 }}</span></div>
-          <div class="metric-panel accent-red clickable" @click="switchView('deletions')"><div class="metric-label">待删除文件</div><strong>{{ pendingDeleteRecords.total || 0 }}</strong><span>查看待删除队列 <el-icon><ArrowRight /></el-icon></span></div>
+          <div class="metric-panel accent-red clickable" role="link" tabindex="0" @click="openLibraryTrash" @keydown.enter="openLibraryTrash"><div class="metric-label">回收站 ↗</div><strong>查看</strong><span>恢复或管理已删除文件 <el-icon><ArrowRight /></el-icon></span></div>
           <div class="metric-panel accent-green"><div class="metric-label">当前版本</div><strong>{{ dashboard.reconcile?.modified || 0 }}</strong><span>本次扫描发现变更</span></div>
         </div>
         <div class="dashboard-grid">
@@ -938,18 +912,6 @@ onUnmounted(() => {
         <KnowledgeSyncRecords v-loading="knowledgeSyncLoading" :items="knowledgeSync.objects" @manage="switchView('library')" />
       </section>
 
-      <section v-else-if="activeView === 'deletions'" class="view-content">
-        <section class="content-panel pending-delete-panel">
-          <div class="panel-heading"><div><h2>待删除文件</h2><p>待删除保留 3 天；立即删除后从页面隐藏，TOS 原件再保留 15 天供手动恢复</p></div><el-tag type="warning" effect="plain">{{ pendingDeleteRecords.total }} 条</el-tag></div>
-          <el-table :data="pendingDeleteRecords.items" row-key="job_id" empty-text="当前没有待删除文件">
-            <el-table-column label="文件" min-width="280"><template #default="{ row }"><div class="doc-cell"><div class="file-icon"><el-icon><Document /></el-icon></div><div><b>{{ row.filename }}</b><small>{{ row.document_id }} · v{{ row.version_number || '?' }} · {{ row.created_at }}</small></div></div></template></el-table-column>
-            <el-table-column label="判定原因" min-width="260"><template #default="{ row }">{{ row.record_state_reason || row.reason || row.delete_reason || '重复或冲突文件，已由健康检测安排清理' }}</template></el-table-column>
-            <el-table-column label="计划删除时间" min-width="190"><template #default="{ row }">{{ row.delete_after || row.delete_after_at || '待安排' }}</template></el-table-column>
-            <el-table-column label="服务类型" width="180"><template #default="{ row }"><div class="tag-stack"><el-tag v-for="target in row.route_targets" :key="target" effect="plain">{{ routeLabel(target) }}</el-tag></div></template></el-table-column>
-            <el-table-column label="操作" width="150"><template #default="{ row }"><el-button type="danger" plain @click="softDeletePendingRecord(row)">删除并隐藏</el-button></template></el-table-column>
-          </el-table>
-        </section>
-      </section>
     </main>
 
     <el-dialog v-model="documentDialog" :title="documentDialogTitle" width="720px" destroy-on-close><el-form ref="documentFormRef" label-position="top"><el-form-item label="相对路径" required><el-input v-model="documentForm.relative_path" :disabled="Boolean(documentForm.doc_id)" placeholder="例如：行业新闻_文章标题.md（不写扩展名会自动补 .md）" /></el-form-item><el-form-item label="正文" required><el-input v-model="documentForm.content" type="textarea" :rows="16" placeholder="粘贴或输入 Markdown 原文" /></el-form-item></el-form><template #footer><el-button @click="documentDialog = false">取消</el-button><el-button type="primary" @click="saveDocument">保存文档</el-button></template></el-dialog>

@@ -76,7 +76,7 @@ class KnowledgeSyncConfig:
             tos_prefix=prefix,
             tos_access_key=access,
             tos_secret_key=secret,
-            tos_region=os.environ.get("TOS_REGION", "cn-beijing"),
+            tos_region=os.environ.get("TOS_REGION", "cn-beijing").replace("cn-cn-", "cn-", 1),
             tos_endpoint=os.environ.get("TOS_ENDPOINT", "tos-cn-beijing.volces.com").removeprefix("https://").removeprefix("http://").rstrip("/"),
             kb_api_key=api_key,
             kb_endpoint=endpoint,
@@ -120,6 +120,20 @@ class ArkKnowledgeSyncer:
         return json.dumps({"bucket": config.tos_bucket, "region": config.tos_region,
                            "prefix": config.tos_prefix, "endpoint": config.kb_endpoint,
                            **cls._knowledge_target(config)}, ensure_ascii=False, sort_keys=True)
+
+    @staticmethod
+    def _same_target_with_legacy_region(previous: str | None, current: str) -> bool:
+        if not previous:
+            return False
+        try:
+            old = json.loads(previous)
+            new = json.loads(current)
+        except (TypeError, json.JSONDecodeError):
+            return False
+        old_region = old.get("region")
+        new_region = new.get("region")
+        old["region"] = str(old_region or "").replace("cn-cn-", "cn-", 1)
+        return old == new and old_region != new_region and old["region"] == new_region
 
     @staticmethod
     def _provider_doc_id(version_id: str) -> str:
@@ -257,7 +271,12 @@ class ArkKnowledgeSyncer:
                 if not item.get("withdrawal_json"):
                     continue
                 withdrawal = json.loads(item["withdrawal_json"])
-                if withdrawal.get("target_json") != target_json or item.get("target_json") != target_json:
+                withdrawal_target = withdrawal.get("target_json")
+                item_target = item.get("target_json")
+                if ((withdrawal_target != target_json
+                     and not self._same_target_with_legacy_region(withdrawal_target, target_json))
+                        or (item_target != target_json
+                            and not self._same_target_with_legacy_region(item_target, target_json))):
                     raise KnowledgeSyncError("撤回任务与当前桶或知识库目标不一致，已停止同步；请恢复原目标处理任务")
                 withdrawn_versions.add(version_key)
                 if item.get("status") == "deleted":
@@ -286,7 +305,8 @@ class ArkKnowledgeSyncer:
             for document in eligible:
                 version_key = (document["document_id"], document["version_id"])
                 previous = prior.get(version_key)
-                if previous and previous.get("target_json") and previous["target_json"] != target_json:
+                if (previous and previous.get("target_json") and previous["target_json"] != target_json
+                        and not self._same_target_with_legacy_region(previous["target_json"], target_json)):
                     raise KnowledgeSyncError("发布台账属于其他桶或知识库，请使用独立台账切换目标")
                 key = previous["object_key"] if previous else self._object_key(config, document)
                 remote_id = self._provider_doc_id(document["version_id"])
@@ -392,7 +412,8 @@ class ArkKnowledgeSyncer:
                     continue
                 key = item["object_key"]
                 try:
-                    if item.get("target_json") != target_json:
+                    if (item.get("target_json") != target_json
+                            and not self._same_target_with_legacy_region(item.get("target_json"), target_json)):
                         raise KnowledgeSyncError("远端撤回缺少当前目标的归属凭证，请先核准该历史发布记录")
                     if item.get("status") in {"succeeded", "registered", "uploaded", "failed", "uploading", "pending_delete"}:
                         if active_remote_ids.get(item["document_id"]) == item["remote_document_id"]:

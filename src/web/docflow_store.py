@@ -1375,7 +1375,7 @@ class DocFlowStore:
                         reason=excluded.reason, updated_at=excluded.updated_at,
                         delete_after=excluded.delete_after, purge_after=excluded.purge_after""",
                     (document_id, row["version_id"], "pending_review" if restore else "deleted",
-                     "从文件库恢复；需重新审核，不自动恢复发布" if restore else f"{LIBRARY_DELETE_REASON}；原件与版本包保留 15 天",
+                     "从文件库恢复；需重新审核，不自动恢复发布" if restore else f"{LIBRARY_DELETE_REASON}；本地原件和版本包保留 15 天，TOS 原件已移除，恢复时重新上传",
                      now.isoformat(timespec="seconds"), None,
                      None if restore else (now + timedelta(days=15)).isoformat(timespec="seconds")),
                 )
@@ -2047,6 +2047,7 @@ class DocFlowStore:
         tos_uri: str,
         *,
         excluding: set[tuple[str, str]] | None = None,
+        active_only: bool = False,
     ) -> int:
         placeholder = "?" if self.dialect == "sqlite" else "%s"
         excluding = excluding or set()
@@ -2059,12 +2060,14 @@ class DocFlowStore:
                     WHERE d.tos_uri={placeholder}""",
                 (tos_uri,),
             ).fetchall()
+        active_statuses = {"active", "processed", "pending_review", "pending_delete"}
         return sum(
             1 for row in rows
             if (row["document_id"], row["version_id"]) not in excluding
             and (
-                (row["status"] or "active") in {"active", "processed", "pending_review", "pending_delete"}
-                or ((row["status"] or "active") == "deleted" and not str(row["reason"] or "").startswith("用户从录入记录中删除"))
+                (row["status"] or "active") in active_statuses
+                or (not active_only and (row["status"] or "active") == "deleted"
+                    and not str(row["reason"] or "").startswith("用户从录入记录中删除"))
             )
         )
 

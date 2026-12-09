@@ -51,6 +51,7 @@ def plan_upload(catalog, filename: str, text: str, *, source_sha256: str = "",
                 version_of_document_id: str | None = None, independent: bool = False,
                 expected_version_id: str | None = None):
     records = catalog.list(lifecycle="active")
+    deleted_records = catalog.list(lifecycle="deleted") if not version_of_document_id and not independent else []
     target = None
     if version_of_document_id:
         target = catalog.get(version_of_document_id)
@@ -60,15 +61,25 @@ def plan_upload(catalog, filename: str, text: str, *, source_sha256: str = "",
             raise ConcurrentModificationError("目标文档已有更新，请刷新后重新确认版本归属")
     fingerprint = content_fingerprint(text)
     # Include historical versions; re-uploading v1 must not roll the head back or create v3.
-    ordered = sorted(records, key=lambda item: (item.doc_id != version_of_document_id, item.created_at, item.doc_id))
+    ordered = sorted(records + deleted_records,
+                     key=lambda item: (item.lifecycle != "active", item.doc_id != version_of_document_id,
+                                       item.created_at, item.doc_id))
     for record in ordered:
-        for version in catalog.list_versions(record.doc_id):
+        versions = catalog.list_versions(record.doc_id)
+        if record.lifecycle == "deleted":
+            versions = [version for version in versions if version["version"] == record.version]
+        for version in versions:
             metadata = version.get("metadata", {})
             same_source = bool(source_sha256 and metadata.get("knowledge_source_sha256") == source_sha256)
             same_text = fingerprint == content_fingerprint(catalog.read_version(version["version_id"]))
-            if same_text and (not source_sha256 or same_source or Path(filename).suffix.lower() in {".md", ".txt"}):
+            if (record.lifecycle == "active" and same_text
+                    and (not source_sha256 or same_source or Path(filename).suffix.lower() in {".md", ".txt"})):
                 return {"record": record, "reuse": version,
                         "reason": "原件完全一致" if same_source else "正文内容一致（忽略编码、换行及 JSON 排版）"}
+            if (record.lifecycle == "deleted" and same_text
+                    and (same_source or Path(filename).suffix.lower() in {".md", ".txt"})):
+                return {"record": record, "reuse": version,
+                        "reason": "恢复已删除的相同文档（重新执行健康检查）", "restore_deleted": True}
     if not target and not independent:
         candidates = []
         for candidate_record in records:
@@ -166,6 +177,10 @@ def save_upload(catalog, filename: str, text: str, *, original_source=None,
         existing, reuse = plan["record"], plan["reuse"]
         catalog.assets.put(source)
         if reuse:
+            if plan.get("restore_deleted"):
+                existing = catalog.restore(existing.doc_id,
+                                           expected_version_id=f"{existing.doc_id}:v{existing.version}",
+                                           recheck=True)
             record, version_id = existing, reuse["version_id"]
         else:
             # Content-derived fields and approval belong to a specific version.

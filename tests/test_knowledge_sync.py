@@ -170,6 +170,32 @@ def test_sync_records_missing_configuration_as_failed_run():
     assert "missing credentials" in store.runs[0]["error"]
 
 
+def test_tos_region_corrects_duplicated_cn_prefix(monkeypatch):
+    monkeypatch.setenv("TOS_BUCKET", "bucket")
+    monkeypatch.setenv("TOS_ACCESS_KEY", "access")
+    monkeypatch.setenv("TOS_SECRET_KEY", "secret")
+    monkeypatch.setenv("VIKING_API_KEY", "api")
+    monkeypatch.setenv("TOS_REGION", "cn-cn-guangzhou")
+    monkeypatch.setenv("TOS_ENDPOINT", "tos-cn-guangzhou.volces.com")
+
+    assert KnowledgeSyncConfig.from_environment().tos_region == "cn-guangzhou"
+
+
+def test_legacy_mistyped_region_is_the_only_allowed_target_migration():
+    old = json.dumps({"bucket": "mediaai", "region": "cn-cn-guangzhou", "prefix": "docflow-kb-small",
+                      "endpoint": "https://api-knowledgebase.mlp.cn-beijing.volces.com",
+                      "resource_id": "kb-example"}, sort_keys=True)
+    corrected = json.dumps({"bucket": "mediaai", "region": "cn-guangzhou", "prefix": "docflow-kb-small",
+                            "endpoint": "https://api-knowledgebase.mlp.cn-beijing.volces.com",
+                            "resource_id": "kb-example"}, sort_keys=True)
+    changed_bucket = json.dumps({"bucket": "other", "region": "cn-guangzhou", "prefix": "docflow-kb-small",
+                                 "endpoint": "https://api-knowledgebase.mlp.cn-beijing.volces.com",
+                                 "resource_id": "kb-example"}, sort_keys=True)
+
+    assert ArkKnowledgeSyncer._same_target_with_legacy_region(old, corrected)
+    assert not ArkKnowledgeSyncer._same_target_with_legacy_region(old, changed_bucket)
+
+
 @pytest.mark.parametrize(
     ("ledger_id", "ledger_status"),
     [("doc_ready:v2", "succeeded"), ("remote-existing", "failed")],
