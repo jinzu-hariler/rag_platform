@@ -30,7 +30,10 @@ from rag_agent.llm import ModelConfigurationError, OpenAICompatibleClient, load_
 from rag_agent.maintenance import MaintenancePipeline, MaintenanceStore
 from rag_agent.knowledge_health import needs_health_scan
 from rag_agent.volcengine import KnowledgeBaseConfig, KnowledgeBaseOperationPlanner
-from rag_agent.workflow import _document_labels, process_changed_documents, refresh_document_labels
+from rag_agent.workflow import (
+    _document_labels, process_changed_documents, refresh_document_labels,
+    repair_claim_duplicate_labels,
+)
 from web.docflow import (
     MAX_UPLOAD_BYTES,
     DocFlowDuplicateError,
@@ -410,6 +413,7 @@ class ScreenContext:
                         "maintenance_gate": "blocked",
                     },
                 )
+        self.repaired_claim_duplicate_documents = repair_claim_duplicate_labels(self.catalog, self.store)
         self._scan_state_lock = threading.RLock()
         self._initialize_scan_runs()
         self.reconcile_summary: dict[str, Any] | None = None

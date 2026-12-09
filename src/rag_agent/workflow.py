@@ -45,8 +45,6 @@ def _document_labels(
         relation = task.get("proposed_relation")
         if relation == "contradicts":
             labels.append("conflict")
-        elif relation in {"duplicate", "supersedes"}:
-            labels.append("duplicate")
 
     claim_summaries: list[dict[str, Any]] = []
     for claim in claims:
@@ -68,8 +66,9 @@ def _document_labels(
             for relation in relations
         ):
             labels.append("superseded")
-        if "duplicate" in relation_types:
-            labels.append("duplicate")
+        # Shared facts do not make the containing documents duplicates.
+        # Whole-document duplication comes from article_duplicate_version;
+        # claim relations remain available for evidence and retrieval.
         if claim.verification_status == "contested":
             labels.extend(("conflict", "contested"))
         if claim.lifecycle_status == "superseded":
@@ -384,3 +383,22 @@ def refresh_document_labels(
                 "pending_review_count": len(pending),
             },
         )
+
+
+def repair_claim_duplicate_labels(
+    catalog: LocalDocumentCatalog, store: MaintenanceStore,
+) -> list[str]:
+    """Recompute legacy claim-only duplicate gates without rerunning extraction."""
+    candidates = {
+        record.doc_id for record in catalog.list(lifecycle="active")
+        if record.metadata.get("maintenance_status") == "duplicate"
+        and set(record.metadata.get("maintenance_labels") or []) == {"duplicate"}
+        and record.metadata.get("maintenance_version") == record.version
+        and record.metadata.get("article_duplicate_version") != record.version
+        and record.metadata.get("maintenance_needs_scan") is not True
+        and not record.metadata.get("maintenance_error")
+        and not (record.metadata.get("maintenance_manual_label")
+                 and record.metadata.get("maintenance_manual_label_version") == record.version)
+    }
+    refresh_document_labels(catalog, store, candidates)
+    return sorted(candidates)

@@ -98,6 +98,31 @@ def test_real_withdrawal_ledger_preserves_target_and_tombstone(tmp_path):
     assert withdrawal["tos_deleted_at"] and withdrawal["last_error"] == "remote unavailable"
 
 
+def test_real_completed_withdrawal_can_be_cleared_before_target_republish(tmp_path):
+    database = str(tmp_path / "platform.sqlite3")
+    store = DocFlowStore(database)
+    target = json.dumps({"bucket": "old-bucket", "resource_id": "retired-target"}, sort_keys=True)
+    object_key = "old-prefix/sample/v1.md"
+    store.upsert_kb_sync_object({
+        "document_id": "sample", "version_id": "sample:v1", "object_key": object_key,
+        "content_sha256": hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
+        "remote_document_id": "remote-sample", "status": "succeeded", "target_json": target,
+    })
+    store.mark_kb_sync_object_pending_delete(object_key, target_json=target)
+    store.resolve_kb_sync_object_delete(object_key, deleted=True)
+    store.upsert_kb_sync_object({
+        "document_id": "sample", "version_id": "sample:v1", "object_key": object_key,
+        "content_sha256": hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
+        "remote_document_id": "remote-sample", "status": "deleted", "target_json": target,
+    })
+    store.record_kb_withdrawal_attempt(object_key, completed=True)
+
+    assert store.clear_completed_kb_withdrawal(object_key) is True
+    row = DocFlowStore(database).get_kb_sync_object_by_key(object_key)
+    assert row["status"] == "deleted"
+    assert row["withdrawal_json"] is None
+
+
 def test_separate_frontend_origin_is_exactly_scoped(tmp_path, monkeypatch):
     monkeypatch.setenv("SCREEN_ALLOWED_ORIGINS", "http://127.0.0.1:5175")
     app = create_app(tmp_path / "no-input", tmp_path / "platform.sqlite3", tmp_path / "missing.env")

@@ -5,6 +5,7 @@ import hashlib
 import re
 import unicodedata
 from pathlib import Path
+from typing import Callable
 
 
 def segment(value: str, fallback: str = "文件") -> str:
@@ -26,7 +27,8 @@ def publication_key(prefix: str, filename: str, document_id: str, version: str, 
 
 
 def allocate_key(client, bucket: str, prefix: str, filename: str, document_id: str,
-                 version: str, version_id: str, digest: str) -> tuple[str, bool]:
+                 version: str, version_id: str, digest: str, *,
+                 reserve_key: Callable[[str], bool] | None = None) -> tuple[str, bool]:
     """Never overwrite an existing version or an externally owned object."""
     for collision in (False, True):
         key = publication_key(prefix, filename, document_id, version, collision=collision)
@@ -34,10 +36,14 @@ def allocate_key(client, bucket: str, prefix: str, filename: str, document_id: s
             head = client.head_object(bucket, key)
         except Exception as exc:
             if getattr(exc, "status_code", None) == 404:
+                if reserve_key is not None and not reserve_key(key):
+                    continue
                 return key, False
             raise
         meta = head.meta or {}
         if (meta.get("document_id") == document_id and meta.get("version_id") == version_id
                 and meta.get("content_sha256") == digest):
+            if reserve_key is not None and not reserve_key(key):
+                continue
             return key, True
     raise ValueError("对象路径与另一份已登记资产冲突，已保留原对象")

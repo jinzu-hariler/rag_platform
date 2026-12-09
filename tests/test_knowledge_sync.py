@@ -59,6 +59,14 @@ class Store:
     def upsert_kb_sync_object(self, item):
         self.objects[item["document_id"]] = dict(item)
 
+    def reserve_kb_sync_object(self, item):
+        if any(row["object_key"] == item["object_key"]
+               and (row["document_id"], row["version_id"]) != (item["document_id"], item["version_id"])
+               for row in self.objects.values()):
+            return False
+        self.upsert_kb_sync_object(item)
+        return True
+
     def mark_kb_sync_object_pending_delete(self, object_key):
         for document_id, item in self.objects.items():
             if item["object_key"] == object_key:
@@ -75,8 +83,25 @@ class Store:
                 return dict(item)
         return None
 
-    def record_kb_withdrawal_attempt(self, *args, **kwargs):
-        pass
+    def record_kb_withdrawal_attempt(self, object_key, *, error=None, completed=False):
+        for item in self.objects.values():
+            if item["object_key"] == object_key and item.get("withdrawal_json"):
+                withdrawal = json.loads(item["withdrawal_json"])
+                withdrawal["attempts"] = withdrawal.get("attempts", 0) + 1
+                withdrawal["last_error"] = error
+                if completed:
+                    withdrawal["completed_at"] = "test-completed"
+                item["withdrawal_json"] = json.dumps(withdrawal)
+                return
+
+    def clear_completed_kb_withdrawal(self, object_key):
+        for item in self.objects.values():
+            if item["object_key"] == object_key and item.get("status") == "deleted":
+                withdrawal = json.loads(item.get("withdrawal_json") or "{}")
+                if withdrawal.get("completed_at"):
+                    item["withdrawal_json"] = None
+                    return True
+        return False
 
 
 class Tos:
@@ -296,6 +321,86 @@ def test_platform_marked_tos_deletion_withdraws_remote_document_without_reupload
     third = syncer.sync()
     assert third["removed"] == 0 and third["failed"] == 0
     assert not tos.uploads
+
+
+def test_old_target_withdrawal_is_deferred_without_blocking_current_target():
+    store = Store()
+    catalog = Catalog()
+    tos = Tos()
+    old_target = json.dumps({"bucket": "old-bucket", "region": "cn-guangzhou",
+                             "prefix": "kb-small", "resource_id": "old-resource"}, sort_keys=True)
+    current_config = KnowledgeSyncConfig(
+        tos_bucket="new-bucket", tos_prefix="kb-small", tos_access_key="access",
+        tos_secret_key="secret", tos_region="cn-beijing", tos_endpoint="tos-cn-beijing.volces.com",
+        kb_api_key="api", kb_endpoint="https://example.invalid", project="p",
+        collection="c", resource_id="new-resource", timeout=5, poll_seconds=1,
+    )
+    store.objects["doc_review"] = {
+        "document_id": "doc_review", "version_id": "doc_review:v1",
+        "object_key": "kb-small/doc_review/v1/article.md",
+        "content_sha256": "old-content", "remote_document_id": "old-remote-id",
+        "status": "pending_delete", "target_json": old_target,
+        "withdrawal_json": json.dumps({"target_json": old_target, "attempts": 2}),
+    }
+    calls = []
+
+    class Syncer(ArkKnowledgeSyncer):
+        def _tos(self, _config):
+            return tos
+
+        def _knowledge_request(self, _config, path, payload):
+            calls.append((path, payload))
+            if path.endswith("/add"):
+                return {"code": 0, "data": {"doc_id": "current-target-doc"}}
+            return {"code": 0, "data": {"status": {"process_status": 0}}}
+
+    result = Syncer(store, catalog, current_config).sync()
+
+    assert result["status"] == "completed"
+    assert result["deferred"] == 1
+    assert result["eligible"] == result["registered"] == 1
+    assert store.objects["doc_review"]["status"] == "pending_delete"
+    assert store.objects["doc_review"]["target_json"] == old_target
+    assert store.objects["doc_review"]["withdrawal_json"]
+    assert store.objects["doc_ready"]["target_json"] == ArkKnowledgeSyncer.target_json(current_config)
+    assert any(path.endswith("/add") for path, _ in calls)
+
+
+def test_completed_old_target_withdrawal_does_not_block_republish():
+    store = Store()
+    catalog = Catalog()
+    tos = Tos()
+    old_target = json.dumps({"bucket": "old-bucket", "resource_id": "old-resource"}, sort_keys=True)
+    config = KnowledgeSyncConfig(
+        tos_bucket="new-bucket", tos_prefix="kb-small", tos_access_key="access",
+        tos_secret_key="secret", tos_region="cn-beijing", tos_endpoint="tos-cn-beijing.volces.com",
+        kb_api_key="api", kb_endpoint="https://example.invalid", project="p", collection="c",
+        resource_id=None, timeout=5, poll_seconds=1,
+    )
+    store.objects["doc_ready"] = {
+        "document_id": "doc_ready", "version_id": "doc_ready:v2",
+        "object_key": "kb-small/doc_ready/v2/article.md",
+        "content_sha256": hashlib.sha256("# Ready article\n".encode()).hexdigest(),
+        "remote_document_id": "old-remote-id", "status": "deleted", "target_json": old_target,
+        "withdrawal_json": json.dumps({"target_json": old_target, "completed_at": "2026-12-08T00:00:00Z"}),
+    }
+
+    class Syncer(ArkKnowledgeSyncer):
+        def _tos(self, _config):
+            return tos
+
+        def _knowledge_request(self, _config, path, payload):
+            if path.endswith("/add"):
+                return {"code": 0, "data": {"doc_id": "new-target-doc"}}
+            return {"code": 0, "data": {"status": {"process_status": 0}}}
+
+    result = Syncer(store, catalog, config).sync()
+
+    assert result["status"] == "completed"
+    assert result["deferred"] == 0
+    assert result["registered"] == 1
+    assert store.objects["doc_ready"]["status"] == "succeeded"
+    assert store.objects["doc_ready"].get("withdrawal_json") is None
 
 
 def test_sync_config_loads_deployment_env_without_exposing_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

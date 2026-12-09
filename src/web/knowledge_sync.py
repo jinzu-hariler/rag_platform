@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import quote
 
 from rag_agent.llm import load_env_file
-from web.object_naming import publication_key, allocate_key
+from web.object_naming import allocate_key
 
 
 class KnowledgeSyncError(RuntimeError):
@@ -223,11 +223,6 @@ class ArkKnowledgeSyncer:
         return eligible
 
     @staticmethod
-    def _object_key(config: KnowledgeSyncConfig, document: dict[str, Any]) -> str:
-        version = document["version_id"].rsplit(":", 1)[-1]
-        return publication_key(config.tos_prefix, document["filename"], document["document_id"], version)
-
-    @staticmethod
     def _response_data(response: dict[str, Any]) -> dict[str, Any]:
         value = response.get("data")
         return value if isinstance(value, dict) else {}
@@ -253,7 +248,7 @@ class ArkKnowledgeSyncer:
     def sync(self) -> dict[str, Any]:
         run_id = "kb_sync_" + os.urandom(12).hex()
         self.store.start_kb_sync_run(run_id)
-        summary = {"eligible": 0, "uploaded": 0, "registered": 0, "unchanged": 0, "removed": 0, "failed": 0}
+        summary = {"eligible": 0, "uploaded": 0, "registered": 0, "unchanged": 0, "removed": 0, "failed": 0, "deferred": 0}
         config: KnowledgeSyncConfig | None = None
         tos_client = None
         try:
@@ -262,25 +257,37 @@ class ArkKnowledgeSyncer:
             tos_client = self._tos(config)
             eligible = self._eligible_documents()
             prior_items = self.store.list_kb_sync_objects(limit=5000)
-            prior = {(item["document_id"], item["version_id"]): item for item in prior_items}
+            eligible_versions = {(item["document_id"], item["version_id"]) for item in eligible}
+            prior = {}
             # Explicit platform deletions are durably marked before sync. Do
-            # not recreate their TOS assets while the remote withdrawal retries.
+            # not recreate their TOS assets while the matching target retries.
             pending_withdrawals = set()
             withdrawn_versions = set()
-            for version_key, item in prior.items():
-                if not item.get("withdrawal_json"):
-                    continue
-                withdrawal = json.loads(item["withdrawal_json"])
+            deferred_versions = set()
+            for item in prior_items:
+                version_key = (item["document_id"], item["version_id"])
+                withdrawal = json.loads(item["withdrawal_json"]) if item.get("withdrawal_json") else {}
                 withdrawal_target = withdrawal.get("target_json")
                 item_target = item.get("target_json")
-                if ((withdrawal_target != target_json
-                     and not self._same_target_with_legacy_region(withdrawal_target, target_json))
-                        or (item_target != target_json
-                            and not self._same_target_with_legacy_region(item_target, target_json))):
-                    raise KnowledgeSyncError("撤回任务与当前桶或知识库目标不一致，已停止同步；请恢复原目标处理任务")
-                withdrawn_versions.add(version_key)
+                withdrawal_matches = (not withdrawal or withdrawal_target == target_json
+                    or self._same_target_with_legacy_region(withdrawal_target, target_json))
+                item_matches = (not item_target or item_target == target_json
+                    or self._same_target_with_legacy_region(item_target, target_json))
                 if item.get("status") == "deleted":
+                    if withdrawal.get("completed_at"):
+                        if withdrawal_matches and item_matches:
+                            withdrawn_versions.add(version_key)
+                        elif version_key in eligible_versions:
+                            self.store.clear_completed_kb_withdrawal(item["object_key"])
                     continue
+                if not withdrawal_matches or not item_matches:
+                    if withdrawal or version_key in eligible_versions:
+                        deferred_versions.add(version_key)
+                    continue
+                prior[version_key] = item
+                if not withdrawal:
+                    continue
+                withdrawn_versions.add(version_key)
                 try:
                     tos_client.head_object(config.tos_bucket, item["object_key"])
                 except Exception as exc:
@@ -293,22 +300,20 @@ class ArkKnowledgeSyncer:
                     raise KnowledgeSyncError("已删除的受管对象重新出现，请人工核对后再恢复发布")
                 self.store.resolve_kb_sync_object_delete(item["object_key"], deleted=False)
                 withdrawn_versions.discard(version_key)
-            prior = {(item["document_id"], item["version_id"]): item
-                     for item in self.store.list_kb_sync_objects(limit=5000)}
             eligible = [document for document in eligible
-                        if (document["document_id"], document["version_id"]) not in withdrawn_versions]
+                        if (document["document_id"], document["version_id"]) not in withdrawn_versions
+                        and (document["document_id"], document["version_id"]) not in deferred_versions]
+            summary["deferred"] = len(deferred_versions)
             summary["eligible"] = len(eligible)
             active_versions = {(item["document_id"], item["version_id"]) for item in eligible}
             # Waiting/failed new versions must not withdraw a usable old version.
             active_document_ids = {record.doc_id for record in self.catalog.list(lifecycle="active")}
             active_remote_ids: dict[str, str] = {}
+            allocation_errors = []
             for document in eligible:
                 version_key = (document["document_id"], document["version_id"])
                 previous = prior.get(version_key)
-                if (previous and previous.get("target_json") and previous["target_json"] != target_json
-                        and not self._same_target_with_legacy_region(previous["target_json"], target_json)):
-                    raise KnowledgeSyncError("发布台账属于其他桶或知识库，请使用独立台账切换目标")
-                key = previous["object_key"] if previous else self._object_key(config, document)
+                key = previous["object_key"] if previous else None
                 remote_id = self._provider_doc_id(document["version_id"])
                 previous_remote_id_valid = False
                 if previous and previous.get("remote_document_id"):
@@ -321,10 +326,12 @@ class ArkKnowledgeSyncer:
                         remote_id = self._provider_doc_id(document["version_id"])
                 item = {**document, "object_key": key, "remote_document_id": remote_id, "status": "uploading", "reason": None,
                         "target_json": target_json}
-                self.store.upsert_kb_sync_object(item)
+                reserved = False
                 try:
                     exists = False
                     if previous:
+                        self.store.upsert_kb_sync_object(item)
+                        reserved = True
                         try:
                             head = tos_client.head_object(config.tos_bucket, key)
                             meta = head.meta or {}
@@ -337,11 +344,15 @@ class ArkKnowledgeSyncer:
                                 raise
                     else:
                         version = document["version_id"].rsplit(":", 1)[-1]
+                        def reserve(candidate: str) -> bool:
+                            item["object_key"] = candidate
+                            return self.store.reserve_kb_sync_object(item)
+
                         key, exists = allocate_key(tos_client, config.tos_bucket, config.tos_prefix,
                                                    document["filename"], document["document_id"], version,
-                                                   document["version_id"], document["content_sha256"])
-                        item["object_key"] = key
-                        self.store.upsert_kb_sync_object(item)
+                                                   document["version_id"], document["content_sha256"],
+                                                   reserve_key=reserve)
+                        reserved = True
                     with tempfile.NamedTemporaryFile(prefix="docflow-kb-", suffix=Path(document["filename"]).suffix or ".md", delete=False) as temp:
                         temp_path = Path(temp.name)
                         temp.write(document["content"].encode("utf-8"))
@@ -394,9 +405,13 @@ class ArkKnowledgeSyncer:
                     active_remote_ids[document["document_id"]] = remote_id
                 except Exception as exc:
                     summary["failed"] += 1
+                    reason = _safe_error(str(exc), config.kb_api_key, config.tos_secret_key)
+                    if not reserved:
+                        allocation_errors.append(f"{document['filename']}：{reason}")
+                        continue
                     self.store.upsert_kb_sync_object({
                         **document, "object_key": key, "remote_document_id": remote_id,
-                        "status": "failed", "reason": _safe_error(str(exc), config.kb_api_key, config.tos_secret_key),
+                        "status": "failed", "reason": reason,
                         "last_synced_at": previous.get("last_synced_at") if previous else None,
                     })
 
@@ -461,7 +476,8 @@ class ArkKnowledgeSyncer:
                             config.kb_api_key, config.tos_secret_key,
                         ),
                     })
-            self.store.finish_kb_sync_run(run_id, status="completed" if not summary["failed"] else "partial", summary=summary)
+            self.store.finish_kb_sync_run(run_id, status="completed" if not summary["failed"] else "partial",
+                                         summary=summary, error="；".join(allocation_errors)[:800] or None)
             return {"run_id": run_id, "status": "completed" if not summary["failed"] else "partial", **summary}
         except Exception as exc:
             error = _safe_error(

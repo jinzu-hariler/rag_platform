@@ -1798,6 +1798,22 @@ class DocFlowStore:
                 ),
             )
 
+    def reserve_kb_sync_object(self, item: dict[str, Any]) -> bool:
+        """Atomically claim a path without replacing another version's history."""
+        if self.dialect == "sqlite":
+            collision_error = sqlite3.IntegrityError
+        else:
+            from psycopg.errors import UniqueViolation
+            collision_error = UniqueViolation
+        try:
+            self.upsert_kb_sync_object(item)
+        except collision_error:
+            owner = self.get_kb_sync_object_by_key(item["object_key"])
+            if owner and (owner["document_id"], owner["version_id"]) != (item["document_id"], item["version_id"]):
+                return False
+            raise
+        return True
+
     def upsert_kb_sync_object(self, item: dict[str, Any]) -> None:
         placeholder = "?" if self.dialect == "sqlite" else "%s"
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -1928,6 +1944,24 @@ class DocFlowStore:
                 f"UPDATE docflow_kb_sync_version_objects SET withdrawal_json={placeholder} WHERE object_key={placeholder}",
                 (json.dumps(withdrawal, ensure_ascii=False, sort_keys=True), object_key),
             )
+
+    def clear_completed_kb_withdrawal(self, object_key: str) -> bool:
+        """Clear a completed tombstone before the same version is published to a new target."""
+        item = self.get_kb_sync_object_by_key(object_key)
+        if not item or item.get("status") != "deleted" or not item.get("withdrawal_json"):
+            return False
+        withdrawal = json.loads(item["withdrawal_json"])
+        if not withdrawal.get("completed_at"):
+            return False
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as connection:
+            connection.execute(
+                f"UPDATE docflow_kb_sync_version_objects SET withdrawal_json=NULL, updated_at={placeholder} "
+                f"WHERE object_key={placeholder} AND status='deleted'",
+                (now, object_key),
+            )
+        return True
 
     def resolve_kb_sync_object_delete(self, object_key: str, *, deleted: bool) -> dict[str, Any] | None:
         placeholder = "?" if self.dialect == "sqlite" else "%s"

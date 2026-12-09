@@ -153,6 +153,32 @@ def test_relation_to_same_articles_old_version_does_not_mark_latest_duplicate(tm
     assert pending == []
 
 
+def test_shared_duplicate_claim_does_not_block_independent_document(tmp_path: Path) -> None:
+    catalog, store, _planner = _run(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    first = catalog.create("source-a.md", "同一品牌代理关系的来源文章 A。")
+    second = catalog.create("source-b.md", "同一品牌代理关系的来源文章 B。")
+    claims = []
+    for record in (first, second):
+        claims.append(store._insert_claim(
+            doc_id=record.doc_id,
+            version_id=f"{record.doc_id}:v{record.version}",
+            chunk_id="chunk_0001",
+            item={
+                "subject": "品牌", "predicate": "代理商", "object": "代理集团",
+                "quote": record.name, "_source_chunk": record.name, "confidence": 0.95,
+            },
+            extracted_at="2026-12-09T00:00:00+00:00",
+        ))
+    store.add_relation(claims[0].claim_id, claims[1].claim_id, "duplicate", 0.95, "两条声明描述同一代理商")
+
+    labels, _summaries, pending = _document_labels(
+        store, second.doc_id, "upload", {**second.metadata, "version": second.version},
+    )
+
+    assert labels == ["normal"]
+    assert pending == []
+
+
 def test_clean_new_document_reaches_explicit_add_operation(tmp_path: Path) -> None:
     catalog, store, planner = _run(tmp_path / "original", tmp_path / "catalog.sqlite3")
     (catalog.root / "article_x.md").write_text("中国市场媒介投放趋势是短视频。", encoding="utf-8")
@@ -217,10 +243,13 @@ def test_semantic_demo_reviews_conflict_but_not_duplicate(tmp_path: Path) -> Non
 
     (catalog.root / "演示C.md").write_text("中国市场媒介投放趋势仍是短视频平台预算占比上升。", encoding="utf-8")
     third = process_changed_documents(catalog, store, SemanticDemoAgent(), planner)
-    assert third["documents"][0]["labels"] == ["duplicate"]
+    assert third["documents"][0]["labels"] == ["normal"]
     latest = catalog.get(third["documents"][0]["doc_id"])
-    assert latest.metadata["maintenance_status"] == "duplicate"
-    assert latest.metadata["maintenance_gate"] == "blocked"
+    assert latest.metadata["maintenance_status"] == "normal"
+    assert latest.metadata["maintenance_gate"] == "ready"
+    assert any(relation["relation_type"] == "duplicate"
+               for claim in store.list_claims(doc_id=latest.doc_id)
+               for relation in store.relations_for(claim.claim_id))
     assert {task.proposed_relation for task in store.pending_reviews()} == {"contradicts"}
 
 

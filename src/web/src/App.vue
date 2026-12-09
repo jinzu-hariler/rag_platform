@@ -178,6 +178,7 @@ async function runKnowledgeSync() {
   try {
     const result = await api('/api/docflow/knowledge-sync', { method: 'POST' })
     if (result.failed) ElMessage.warning('部分文档同步失败，请查看同步记录')
+    else if (result.deferred) ElMessage.warning(`当前目标同步完成；${result.deferred} 条旧目标任务已保留，需切回原桶和知识库处理`)
     else if (!result.eligible) ElMessage.info('本地没有通过维护门禁的待发布文档，本次未发布任何文件')
     else ElMessage.success('知识库同步完成')
     await loadKnowledgeSync()
@@ -906,7 +907,8 @@ onUnmounted(() => {
       <section v-else-if="activeView === 'knowledgeSync'" class="view-content knowledge-sync-view">
         <KnowledgeCloud ref="knowledgeCloud" />
         <SmallBucketImport ref="smallBucketImport" @changed="refreshAll" />
-        <el-alert v-if="knowledgeSync.latest_run && !knowledgeSync.latest_run.summary?.eligible" title="最近发布任务没有符合条件的本地文档（0 篇）；任务完成不代表发生了同步，也不代表知识库已连通。云端连接以本页上方实时检查为准。" type="info" :closable="false" show-icon />
+        <el-alert v-if="knowledgeSync.latest_run && !knowledgeSync.latest_run.summary?.eligible && !knowledgeSync.latest_run.summary?.deferred" title="最近发布任务没有符合条件的本地文档（0 篇）；任务完成不代表发生了同步，也不代表知识库已连通。云端连接以本页上方实时检查为准。" type="info" :closable="false" show-icon />
+        <el-alert v-else-if="knowledgeSync.latest_run?.summary?.deferred" :title="`${knowledgeSync.latest_run.summary.deferred} 条撤回或发布任务属于其他桶／知识库目标，已保留并跳过；其他当前目标文档可继续同步。切回原目标后可继续处理。`" type="warning" :closable="false" show-icon />
         <div class="integrity-page-heading"><div><h2>火山方舟知识库同步</h2><p>仅同步通过维护门禁的知识库当前版本。</p></div><el-button type="primary" :loading="kbSyncRunning" @click="runKnowledgeSync"><el-icon><Refresh /></el-icon>立即同步</el-button></div>
         <section class="content-panel sync-run-summary"><div><small>最近任务</small><strong><el-tag v-if="knowledgeSync.latest_run" :type="syncStatusType(knowledgeSync.latest_run.status)" effect="plain">{{ syncStatusLabel(knowledgeSync.latest_run.status) }}</el-tag><span v-else>尚无记录</span></strong></div><div><small>开始时间</small><strong>{{ knowledgeSync.latest_run?.started_at || '—' }}</strong></div><div><small>结果</small><strong>{{ JSON.stringify(knowledgeSync.latest_run?.summary || {}) }}</strong></div><p v-if="knowledgeSync.latest_run?.error">{{ knowledgeSync.latest_run.error }}</p></section>
         <KnowledgeSyncRecords v-loading="knowledgeSyncLoading" :items="knowledgeSync.objects" @manage="switchView('library')" />
