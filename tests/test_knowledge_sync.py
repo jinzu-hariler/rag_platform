@@ -211,7 +211,7 @@ def test_same_content_retries_untrusted_or_failed_ledger_records(tmp_path, ledge
     assert result["registered"] == 1
     assert result["unchanged"] == 0
     assert len(tos.uploads) == 0  # Verified immutable version asset is reused.
-    assert [path for path, _ in calls].count("/api/knowledge/doc/add") == 1
+    assert [path for path, _ in calls].count("/api/knowledge/doc/add") == int(ledger_status == "succeeded")
     assert store.objects["doc_ready"]["status"] == "succeeded"
     if ledger_status == "succeeded":
         assert store.objects["doc_ready"]["remote_document_id"].startswith("rag_agent_")

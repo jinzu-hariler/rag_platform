@@ -1705,8 +1705,8 @@ class MaintenanceStore:
                 if decision not in {"confirm", "dismiss", "keep_new", "keep_existing"}:
                     raise ValueError("relation review decision must be confirm, dismiss, keep_new, or keep_existing")
                 if decision in {"keep_new", "keep_existing"}:
-                    if task["proposed_relation"] != "contradicts":
-                        raise ValueError("keep decisions are only valid for unresolved conflicts")
+                    if task["proposed_relation"] not in {"contradicts", "supersedes", "needs_review"}:
+                        raise ValueError("keep decisions require an unresolved document comparison")
                     new_claim = connection.execute(
                         "SELECT doc_id, version_id FROM claims WHERE claim_id = ?", (task["claim_id"],)
                     ).fetchone()
@@ -1741,7 +1741,7 @@ class MaintenanceStore:
                            JOIN claims n ON n.claim_id = t.claim_id
                            JOIN claims o ON o.claim_id = t.other_claim_id
                            WHERE t.status = 'pending' AND t.task_type = 'relation'
-                             AND t.proposed_relation = 'contradicts'
+                             AND t.proposed_relation IN ('contradicts', 'supersedes', 'needs_review')
                              AND ((n.doc_id = ? AND n.version_id = ? AND o.doc_id = ? AND o.version_id = ?)
                                OR (n.doc_id = ? AND n.version_id = ? AND o.doc_id = ? AND o.version_id = ?))""",
                         (new_claim["doc_id"], new_claim["version_id"], old_claim["doc_id"], old_claim["version_id"],
@@ -1784,6 +1784,8 @@ class MaintenanceStore:
                         )
                 elif decision == "confirm":
                     relation = task["proposed_relation"]
+                    if relation not in RELATIONS - {"none"}:
+                        raise ValueError("尚未确定的关系请先核对原文，选择保留的文档或两份都保留")
                     connection.execute(
                         """INSERT INTO claim_relations
                         (relation_id, source_claim_id, target_claim_id, relation_type, confidence, reason, created_at)
@@ -2739,9 +2741,10 @@ class MaintenancePipeline:
                 })
         _pending, uncertain = self._classify_pairs(pairs, allow_supersession=False)
         for claim_id, reason in uncertain.items():
+            pair = next(pair for pair in pairs if pair["new"]["claim_id"] == claim_id)
             self.store._create_review(
-                task_type="claim", claim_id=claim_id, other_claim_id=None,
-                proposed_relation=None, effective_at=None, confidence=0.0, reason=reason,
+                task_type="relation", claim_id=claim_id, other_claim_id=pair["existing"]["claim_id"],
+                proposed_relation="needs_review", effective_at=None, confidence=0.0, reason=reason,
             )
         current = self.catalog.get(doc_id)
         if current.version != record.version or current.lifecycle != "active":

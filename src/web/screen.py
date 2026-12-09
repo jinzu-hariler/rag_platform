@@ -289,7 +289,9 @@ def _review_json(detail: dict[str, Any]) -> dict[str, Any]:
 
 
 def _is_conflict_review(detail: dict[str, Any]) -> bool:
-    return detail.get("task_type") == "relation" and detail.get("proposed_relation") == "contradicts"
+    return detail.get("task_type") == "relation" and detail.get("proposed_relation") in {
+        "contradicts", "supersedes", "needs_review",
+    }
 
 
 def _relation_label(relation: str | None) -> str:
