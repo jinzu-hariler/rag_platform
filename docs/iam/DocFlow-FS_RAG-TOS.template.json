@@ -1,0 +1,18 @@
+{
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["tos:ListBucket"],
+      "Resource": ["trn:tos:::replace-with-private-beijing-bucket"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["tos:GetObject", "tos:PutObject", "tos:DeleteObject"],
+      "Resource": [
+        "trn:tos:::replace-with-private-beijing-bucket/docflow-kb-small/*",
+        "trn:tos:::replace-with-private-beijing-bucket/docflow-media-small/*",
+        "trn:tos:::replace-with-private-beijing-bucket/rag-agent/*"
+      ]
+    }
+  ]
+}

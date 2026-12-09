@@ -1,0 +1,14 @@
+{
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "vikingdb:AddDocument",
+        "vikingdb:GetCollectionBriefInfo",
+        "vikingdb:GetCollectionInfo",
+        "vikingdb:SearchKnowledge"
+      ],
+      "Resource": ["trn:ark:cn-beijing:2118597748:knowledgebase/kb-efef0bc1b2233ac"]
+    }
+  ]
+}

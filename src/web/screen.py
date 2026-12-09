@@ -48,6 +48,7 @@ from web.upload_recovery import restore_cloud_assets
 from web.knowledge_cloud import router as knowledge_cloud_router
 from web.knowledge_status import publication_status
 from web.knowledge_input import knowledge_filename, knowledge_text
+from web.claims import router as claims_router
 from rag_agent.runtime import default_database, runtime_directory
 
 
@@ -242,6 +243,8 @@ def _claim_json(
 ) -> dict[str, Any]:
     return {
         "claim_id": claim.claim_id,
+        "doc_id": claim.doc_id,
+        "version_id": claim.version_id,
         "document_title": document_title or "未找到来源文章",
         "category": category,
         "quote": claim.quote,
@@ -261,6 +264,10 @@ def _claim_json(
         "source_chunk_id": claim.source_chunk_id,
         "review_at": claim.review_at,
         "extracted_at": claim.extracted_at,
+        "claim_type": claim.claim_type,
+        "source_section": claim.source_section,
+        "notes": claim.notes,
+        "document_lifecycle": claim.document_lifecycle,
     }
 
 
@@ -1252,6 +1259,7 @@ def create_app(
     app.include_router(file_router)
     app.include_router(library_router)
     app.include_router(knowledge_import_router)
+    app.include_router(claims_router)
     app.state.context = context
     app.state.docflow = DocFlowProcessor(store=DocFlowStore(str(context.catalog.database.location)))
     context.docflow_store = app.state.docflow.store
@@ -2056,12 +2064,13 @@ def create_app(
             },
         }
 
-    @app.get("/api/claims")
+    @app.get("/api/claims", dependencies=[Depends(same_origin)])
     def claims(
         search: str = "",
         lifecycle_status: str | None = None,
         verification_status: str | None = None,
         category: str | None = None,
+        doc_id: str | None = None,
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=20, ge=1, le=100),
     ) -> dict[str, Any]:
@@ -2069,7 +2078,11 @@ def create_app(
         lifecycle_status = _clean_filter(lifecycle_status)
         verification_status = _clean_filter(verification_status)
         category = _clean_filter(category)
-        params = {"search": search, "lifecycle_status": lifecycle_status, "verification_status": verification_status, "category": category, "page": page, "page_size": page_size}
+        params = {"search": search, "lifecycle_status": lifecycle_status, "verification_status": verification_status, "category": category, "doc_id": doc_id, "page": page, "page_size": page_size}
+        if lifecycle_status and lifecycle_status not in {"active", "historical", "superseded", "retracted"}:
+            raise HTTPException(400, "未知声明生命周期")
+        if verification_status and verification_status not in {"verified", "unverified", "contested"}:
+            raise HTTPException(400, "未知声明核验状态")
         cached = ctx().cache.get("claims", params)
         if cached is not None:
             return cached
@@ -2077,6 +2090,7 @@ def create_app(
         doc_map = {record.doc_id: record for record in records}
         items = [
             claim for claim in ctx().store.list_claims(
+                doc_id=doc_id,
                 lifecycle_status=lifecycle_status,
                 verification_status=verification_status,
                 limit=100000,
@@ -2091,7 +2105,8 @@ def create_app(
             if category and doc_category != category:
                 continue
             if search_lower and not any(search_lower in str(value or "").casefold() for value in (
-                claim.subject, claim.predicate, claim.object, claim.quote, claim.doc_id,
+                claim.subject, claim.predicate, claim.object, claim.quote, claim.doc_id, claim.claim_id,
+                claim.market, claim.platform, claim.objective, claim.notes, record.name if record else None,
             )):
                 continue
             filtered.append(_claim_json(

@@ -706,6 +706,21 @@ class MaintenanceStore:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_knowledge_fast_match_doc ON knowledge_fast_match_fields(doc_id)"
             )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS claim_changes (
+                    change_id TEXT PRIMARY KEY,
+                    claim_id TEXT NOT NULL REFERENCES claims(claim_id) ON DELETE CASCADE,
+                    version_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    before_json TEXT NOT NULL,
+                    after_json TEXT NOT NULL,
+                    invalidated_json TEXT NOT NULL,
+                    changed_at TEXT NOT NULL
+                )"""
+            )
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_claim_changes_version ON claim_changes(version_id)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_claim_changes_claim ON claim_changes(claim_id, changed_at)")
             rows = connection.execute(
                 "SELECT claim_id, subject, predicate, market, platform, objective "
                 "FROM claims WHERE comparison_key = '' OR comparison_key IS NULL"
@@ -743,6 +758,18 @@ class MaintenanceStore:
             return connection.execute(
                 "SELECT 1 FROM claim_extractions WHERE version_id = ?", (version_id,)
             ).fetchone() is not None
+
+    def manual_claim_quotes(self, version_id: str) -> set[str]:
+        """Protect both original and edited evidence from automatic re-extraction."""
+        with self._connect() as connection:
+            changes = connection.execute(
+                "SELECT before_json, after_json FROM claim_changes WHERE version_id = ?", (version_id,),
+            ).fetchall()
+        return {
+            snapshot["quote"]
+            for change in changes for field in ("before_json", "after_json")
+            if (snapshot := json.loads(change[field])) and snapshot.get("quote")
+        }
 
     def upsert_knowledge_fast_match_fields(
         self, doc_id: str, version_id: str, fields: dict[str, str],
@@ -825,8 +852,14 @@ class MaintenanceStore:
                 "ORDER BY extracted_at, claim_id",
                 (version_id,),
             ).fetchall()
+            maintained = {row["claim_id"] for row in connection.execute(
+                "SELECT DISTINCT claim_id FROM claim_changes WHERE version_id = ?", (version_id,),
+            ).fetchall()}
             groups: dict[str, list[Any]] = {}
             for row in rows:
+                # Manual statements keep their stable identity and recorded content.
+                if row["claim_id"] in maintained:
+                    continue
                 item = dict(row)
                 if str(item.get("notes") or "").startswith("系统占位审核项："):
                     continue
@@ -979,11 +1012,12 @@ class MaintenanceStore:
         )
 
     def invalidate_version_claims(self, version_id: str) -> int:
-        """Retract claims produced for a document outside the configured domain."""
+        """Retract automatic claims outside the domain, preserving manual decisions."""
 
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT claim_id FROM claims WHERE version_id = ?", (version_id,)
+                """SELECT claim_id FROM claims WHERE version_id = ?
+                   AND NOT EXISTS (SELECT 1 FROM claim_changes h WHERE h.claim_id = claims.claim_id)""", (version_id,)
             ).fetchall()
             claim_ids = [row["claim_id"] for row in rows]
             if not claim_ids:
@@ -1044,7 +1078,7 @@ class MaintenanceStore:
                 raise ValueError("invalid verification status")
             conditions.append("c.verification_status = ?")
             values.append(verification_status)
-        elif lifecycle_status is None:
+        if lifecycle_status is None:
             # Retracted extraction output remains in the audit history but is
             # excluded from normal ledger and retrieval views.
             conditions.append("c.lifecycle_status <> 'retracted'")
@@ -1122,7 +1156,7 @@ class MaintenanceStore:
         return [self._claim(row) for row in rows]
 
     def audit_claim_quality(self, catalog: LocalDocumentCatalog | None = None) -> dict[str, Any]:
-        """Retract malformed historical claims and remove their review edges."""
+        """Retract malformed automatic claims without overriding manual maintenance."""
 
         with self._connect() as connection:
             rows = connection.execute(
@@ -1130,7 +1164,8 @@ class MaintenanceStore:
                    FROM claims c
                    JOIN documents d ON d.doc_id = c.doc_id
                    JOIN document_versions v ON v.version_id = c.version_id
-                   WHERE c.lifecycle_status <> 'retracted'"""
+                   WHERE c.lifecycle_status <> 'retracted'
+                     AND NOT EXISTS (SELECT 1 FROM claim_changes h WHERE h.claim_id = c.claim_id)"""
             ).fetchall()
         invalid: list[tuple[str, str, str]] = []
         for row in rows:
@@ -1999,9 +2034,11 @@ class MaintenancePipeline:
             if any(record.metadata.get(key) != value for key, value in article_metadata.items()):
                 record = self.catalog.update_metadata(record.doc_id, merged_metadata)
         domain_relevant = _has_domain_signal(text, document_metadata)
+        protected_quotes = self.store.manual_claim_quotes(version_id)
         body_pending = recall_body_reviews(self.catalog, self.store, record, text)
         if self.store.has_claims(version_id) and (
             domain_relevant
+            or protected_quotes
             or self.store.has_only_placeholder_claims(version_id)
             or document_metadata.get("maintenance_manual_label_version") == record.version
         ):
@@ -2022,8 +2059,9 @@ class MaintenancePipeline:
         mtime_anchor = datetime.fromtimestamp(
             record.mtime_ns / 1_000_000_000, timezone.utc
         ).date().isoformat()
-        new_claims: list[ClaimRecord] = []
-        new_claim_ids: set[str] = set()
+        new_claims = [claim for claim in self.store.list_claims(doc_id=doc_id, limit=10000)
+                      if claim.version_id == version_id] if protected_quotes else []
+        new_claim_ids = {claim.claim_id for claim in new_claims}
         chunks = chunk_document(text) if domain_relevant else []
         if stage_callback:
             stage_callback("extracting", "发现可能相关内容，健康 Agent 正在核对", 40)
@@ -2031,6 +2069,9 @@ class MaintenancePipeline:
             raw_claims = self.agent.extract_claims(chunk, document_metadata)
             for raw in raw_claims:
                 if not isinstance(raw, dict):
+                    continue
+                quote = str(raw.get("quote") or "")
+                if quote and any(quote in saved or saved in quote for saved in protected_quotes):
                     continue
                 source_section = _fixed_format_quote_section(text, str(raw.get("quote") or ""))
                 if source_section:
@@ -2071,12 +2112,12 @@ class MaintenancePipeline:
                     # A single malformed model item should not fail every
                     # otherwise valid claim extracted from this article.
                     continue
-                if claim.claim_id not in new_claim_ids:
+                if claim.lifecycle_status != "retracted" and claim.claim_id not in new_claim_ids:
                     new_claims.append(claim)
                     new_claim_ids.add(claim.claim_id)
 
         fallback_claim_id: str | None = None
-        if not new_claims:
+        if not new_claims and not protected_quotes:
             # 没有抽取出声明不能等同于“正常”。生成一条不可检索的审核占位项，
             # 让人工确认文章是否应该保留、删除或标记为其他状态。
             fallback_chunks = chunk_document(text)
@@ -2166,9 +2207,15 @@ class MaintenancePipeline:
         existing = [claim for claim in self.store.list_claims(doc_id=record.doc_id, limit=10000)
                     if claim.version_id == version_id]
         core_units = _knowledge_core_units(text)
+        protected_quotes = self.store.manual_claim_quotes(version_id)
+
+        def manually_maintained_quote(quote):
+            return bool(quote) and any(quote in saved or saved in quote for saved in protected_quotes)
+
         if self.store.has_claims(version_id):
             covered = _source_unit_coverage(core_units, existing)
-            if not core_units or len(covered) / len(core_units) >= 0.8:
+            # Coverage repair must not recreate statements the user deliberately removed.
+            if protected_quotes or not core_units or len(covered) / len(core_units) >= 0.8:
                 self._last_knowledge_coverage = {
                     "core_units_total": len(core_units),
                     "core_units_covered": len(covered),
@@ -2234,10 +2281,14 @@ class MaintenancePipeline:
                 (chunk_id, chunk, raw) for raw in chunk_claims if isinstance(raw, dict)
             )
         filename_anchor = _filename_date(record.name)
-        inserted: list[ClaimRecord] = []
+        inserted: list[ClaimRecord] = list(existing)
         valid_unit_ids = {unit["source_unit_id"] for unit in core_units}
         for chunk_id, chunk, raw in raw_claims:
             quote = str(raw.get("quote") or "")
+            # A user may maintain statements before the first extraction completes.
+            # Extract the remaining source without recreating their edits/deletions.
+            if manually_maintained_quote(quote):
+                continue
             source_section = _fixed_format_quote_section(text, quote)
             item = {**raw, "source_section": source_section or "其他"}
             if source_section == "行业观察":
@@ -2280,7 +2331,7 @@ class MaintenancePipeline:
         fallback_count = 0
         filename_anchor = _filename_date(record.name)
         for unit in core_units:
-            if unit["source_unit_id"] in covered:
+            if unit["source_unit_id"] in covered or manually_maintained_quote(unit["text"]):
                 continue
             item = _fallback_source_unit_claim(unit, metadata, record.name)
             item.update({
@@ -2296,6 +2347,7 @@ class MaintenancePipeline:
                 fallback_count += 1
             except ClaimExtractionError:
                 continue
+        inserted = list({claim.claim_id: claim for claim in inserted if claim.lifecycle_status != "retracted"}.values())
         covered = _source_unit_coverage(core_units, inserted)
         self.store.mark_extracted(version_id, len(inserted), extracted_at)
         self._last_model_fast_fields = model_fast_fields

@@ -3,7 +3,8 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import TosStorage from './components/TosStorage.vue'
 import KnowledgeCloud from './components/KnowledgeCloud.vue'
-import FileManager from './components/FileManager.vue'
+import ClaimManager from './components/ClaimManager.vue'
+import { normalizeViewLocation } from './viewLocation.js'
 import FileLibrary from './components/FileLibrary.vue'
 import SmallBucketImport from './components/SmallBucketImport.vue'
 import KnowledgeSyncRecords from './components/KnowledgeSyncRecords.vue'
@@ -13,7 +14,7 @@ import ReviewDiffPair from './components/ReviewDiffPair.vue'
 
 const tosStorage = ref(null)
 const knowledgeCloud = ref(null)
-const fileManager = ref(null)
+const claimManager = ref(null)
 const fileLibrary = ref(null)
 const knowledgeIdentity = ref(null)
 const libraryUploadTarget = ref(null)
@@ -28,22 +29,24 @@ const docflowVersionOptions = computed(() => {
 })
 const smallBucketImport = ref(null)
 
-const allowedViews = ['dashboard', 'docflow', 'library', 'claims', 'reviews', 'deletions', 'knowledgeSync', 'tos']
-function readView() { const value = new URLSearchParams(location.search).get('view'); return allowedViews.includes(value) ? value : 'docflow' }
+const allowedViews = ['dashboard', 'docflow', 'library', 'facts', 'reviews', 'deletions', 'knowledgeSync', 'tos']
+function readView() {
+  const url = new URL(location.href)
+  if (normalizeViewLocation(url)) history.replaceState(null, '', url)
+  const value = url.searchParams.get('view')
+  return allowedViews.includes(value) ? value : 'docflow'
+}
 const activeView = ref(readView())
 function restoreView() { activeView.value = readView(); if (activeView.value === 'knowledgeSync') loadKnowledgeSync().catch(err => { error.value = err.message }) }
 const loading = ref(false)
 const error = ref('')
 const dashboard = ref({ categories: [], labels: [] })
 const documents = ref({ items: [], total: 0 })
-const claims = ref({ items: [], total: 0 })
 const reviews = ref({ items: [], total: 0 })
 const categories = computed(() => dashboard.value.categories || [])
 
 const documentFilters = reactive({ search: '', lifecycle: '', label: '', category: '', page: 1, page_size: 100 })
-const claimFilters = reactive({ search: '', lifecycle_status: '', verification_status: '', category: '', page: 1, page_size: 12 })
 const documentDraft = reactive({ search: '', lifecycle: '', label: '', category: '' })
-const claimDraft = reactive({ search: '', lifecycle_status: '', verification_status: '', category: '' })
 const reviewSearch = ref('')
 const documentDialog = ref(false)
 const documentDialogTitle = ref('新增原始文档')
@@ -113,8 +116,8 @@ let wasScanRunning = false
 const navItems = [
   { key: 'dashboard', label: '总览', icon: 'Odometer', hint: '维护健康度' },
   { key: 'docflow', label: '文枢分流', icon: 'UploadFilled', hint: '路由与媒体资料包' },
-  { key: 'library', label: '文件库', icon: 'Document', hint: '原文浏览与版本管理' },
-  { key: 'claims', label: '录入记录', icon: 'DataAnalysis', hint: '知识库文章与媒体版本' },
+  { key: 'library', label: '文件库', icon: 'Document', hint: '录入、健康与版本管理' },
+  { key: 'facts', label: '事实声明', icon: 'Document', hint: '查询、编辑与恢复声明' },
   { key: 'reviews', label: '人工审批', icon: 'Warning', hint: '待处理队列' },
   { key: 'deletions', label: '待删除文件', icon: 'Delete', hint: '待删除与恢复保留' },
   { key: 'knowledgeSync', label: '知识库同步', icon: 'Upload', hint: '火山方舟同步状态' },
@@ -153,10 +156,6 @@ async function loadDashboard() { dashboard.value = await api('/api/dashboard') }
 async function loadDocuments() {
   const query = new URLSearchParams(Object.entries(documentFilters).filter(([, value]) => value !== null && value !== undefined && value !== ''))
   documents.value = await api(`/api/documents?${query}`)
-}
-async function loadClaims() {
-  const query = new URLSearchParams(Object.entries(claimFilters).filter(([, value]) => value !== null && value !== undefined && value !== ''))
-  claims.value = await api(`/api/claims?${query}`)
 }
 async function loadDocflowRecords() {
   const query = new URLSearchParams({
@@ -203,7 +202,7 @@ async function pollScan() {
     const state = await api('/api/scan/status')
     dashboard.value = { ...dashboard.value, scan: state }
     const running = Boolean(dashboard.value.scan?.running)
-    if (wasScanRunning && !running) await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadReviews(), loadKnowledgeSync(), fileManager.value?.reload(), fileLibrary.value?.reload()])
+    if (wasScanRunning && !running) await Promise.all([loadDashboard(), loadDocuments(), claimManager.value?.reload(), loadReviews(), loadKnowledgeSync(), fileLibrary.value?.reload()])
     wasScanRunning = running
   } catch (err) { error.value = err.message }
   finally { scanPollBusy.value = false }
@@ -211,7 +210,7 @@ async function pollScan() {
 async function refreshAll() {
   loading.value = true
   error.value = ''
-  try { await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadReviews(), loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords(), loadKnowledgeSync(), fileManager.value?.reload(), fileLibrary.value?.reload()]) }
+  try { await Promise.all([loadDashboard(), loadDocuments(), claimManager.value?.reload(), loadReviews(), loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords(), loadKnowledgeSync(), fileLibrary.value?.reload()]) }
   catch (err) { error.value = err.message }
   finally { loading.value = false }
 }
@@ -233,8 +232,8 @@ async function refreshCurrentView() {
   loading.value = true
   error.value = ''
   try {
-    if (activeView.value === 'claims') {
-      await fileManager.value?.reload()
+    if (activeView.value === 'facts') {
+      await claimManager.value?.reload()
     } else if (activeView.value === 'library') {
       await fileLibrary.value?.reload()
     } else if (activeView.value === 'docflow') {
@@ -248,7 +247,7 @@ async function refreshCurrentView() {
     } else if (activeView.value === 'tos') {
       await tosStorage.value?.reload()
     } else {
-      await Promise.all([loadDashboard(), loadDocuments(), loadClaims(), loadPendingDeleteRecords()])
+      await Promise.all([loadDashboard(), loadDocuments(), loadPendingDeleteRecords()])
     }
   } catch (err) { error.value = err.message }
   finally { loading.value = false }
@@ -467,14 +466,10 @@ async function deleteDocflowJobs(rows) {
   try {
     await ElMessageBox.confirm(`将 ${jobIds.length} 条录入记录移入待删除队列，保留 3 天。之后原件还会保留 15 天供手动恢复。`, '移入待删除队列', { type: 'warning', confirmButtonText: '移入队列', cancelButtonText: '取消' })
     const result = await api('/api/docflow/records', { method: 'DELETE', body: JSON.stringify({ job_ids: jobIds }) })
-    await Promise.all([loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords(), fileManager.value?.reload()])
+    await Promise.all([loadDocflowRecords(), loadDocflowDocuments(), loadPendingDeleteRecords(), fileLibrary.value?.reload()])
     if (result.errors?.length) ElMessage.error(`已删除 ${result.deleted} 条，${result.errors.length} 条失败：${result.errors.join('；')}`)
     else ElMessage.success(`已将 ${result.deleted} 条记录移入待删除队列`)
   } catch (err) { if (err !== 'cancel') ElMessage.error(err.message || '删除失败') }
-}
-async function removeFile(row) {
-  await deleteDocflowJobs([row])
-  await fileManager.value?.reload()
 }
 async function copyTosUri(uri) {
   try {
@@ -748,7 +743,6 @@ async function runProcess(fullScan = false) {
   finally { processRunning.value = false }
 }
 function applyDocumentFilters() { Object.assign(documentFilters, { search: documentDraft.search || '', lifecycle: documentDraft.lifecycle || '', label: documentDraft.label || '', category: documentDraft.category || '', page: 1 }); loadDocuments() }
-function applyClaimFilters() { Object.assign(claimFilters, { search: claimDraft.search || '', lifecycle_status: claimDraft.lifecycle_status || '', verification_status: claimDraft.verification_status || '', category: claimDraft.category || '', page: 1 }); loadClaims() }
 async function showVersions(record) {
   try { versionDocument.value = record; versionRows.value = (await api(`/api/documents/${record.doc_id}/versions`)).items; versionDialog.value = true }
   catch (err) { ElMessage.error(err.message) }
@@ -798,18 +792,18 @@ onUnmounted(() => {
     </aside>
 
     <main class="main-stage" tabindex="-1" aria-label="工作区内容">
-      <header class="topbar"><div><div class="eyebrow">{{ activeView === 'docflow' ? 'DOCFLOW / ROUTING OPS' : 'SCREEN / KNOWLEDGE OPS' }}</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台{{ dashboard.scan.run_type === 'incremental_scan' ? '增量' : dashboard.scan.run_type === 'document_scan' ? '单篇' : dashboard.scan.run_type === 'batch_scan' ? '批量' : '全量' }}扫描中 {{ dashboard.scan.percent || 0 }}%</el-tag><el-tag v-else-if="dashboard.scan?.status === 'interrupted'" type="danger" size="small" effect="plain" class="scan-badge">上次扫描已中断</el-tag></p></div><div class="top-actions"><el-button v-if="dashboard.scan?.run_id" plain @click="openScanProgress"><el-icon><View /></el-icon>{{ dashboard.scan.running ? '查看扫描进度' : '最近扫描' }}</el-button><el-button circle text :loading="loading" @click="refreshCurrentView" title="刷新当前页面"><el-icon><Refresh /></el-icon></el-button><template v-if="!['docflow', 'library', 'claims', 'deletions', 'tos'].includes(activeView)"><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></template></div></header>
+      <header class="topbar"><div><div class="eyebrow">{{ activeView === 'docflow' ? 'DOCFLOW / ROUTING OPS' : 'SCREEN / KNOWLEDGE OPS' }}</div><h1>{{ viewMeta.label }}</h1><p>{{ viewMeta.hint }} · {{ new Date().toLocaleDateString('zh-CN') }} <el-tag v-if="dashboard.scan?.running" type="warning" size="small" effect="plain" class="scan-badge">后台{{ dashboard.scan.run_type === 'incremental_scan' ? '增量' : dashboard.scan.run_type === 'document_scan' ? '单篇' : dashboard.scan.run_type === 'batch_scan' ? '批量' : '全量' }}扫描中 {{ dashboard.scan.percent || 0 }}%</el-tag><el-tag v-else-if="dashboard.scan?.status === 'interrupted'" type="danger" size="small" effect="plain" class="scan-badge">上次扫描已中断</el-tag></p></div><div class="top-actions"><el-button v-if="dashboard.scan?.run_id" plain @click="openScanProgress"><el-icon><View /></el-icon>{{ dashboard.scan.running ? '查看扫描进度' : '最近扫描' }}</el-button><el-button circle text :loading="loading" @click="refreshCurrentView" title="刷新当前页面"><el-icon><Refresh /></el-icon></el-button><template v-if="!['docflow', 'library', 'deletions', 'tos'].includes(activeView)"><el-button plain :loading="processRunning" @click="runProcess(true)"><el-icon><Finished /></el-icon>全量扫描</el-button><el-button type="primary" :loading="processRunning" @click="runProcess(false)"><el-icon><VideoPlay /></el-icon>增量扫描</el-button></template></div></header>
       <el-alert v-if="error" :title="error" type="error" show-icon closable @close="error = ''" class="page-alert" />
 
       <section v-if="activeView === 'dashboard'" class="view-content dashboard-view">
         <div class="metric-grid">
           <div class="metric-panel accent-blue"><div class="metric-label">原始文档</div><strong>{{ dashboard.documents_total || 0 }}</strong><span>活跃 {{ dashboard.active_documents || 0 }} · 缺失 {{ dashboard.missing_documents || 0 }}</span></div>
-          <div class="metric-panel accent-orange"><div class="metric-label">事实声明</div><strong>{{ dashboard.claims_total || 0 }}</strong><span>已核验 {{ dashboard.verified_claims || 0 }} · 争议 {{ dashboard.contested_claims || 0 }}</span></div>
+          <div class="metric-panel accent-orange" role="link" tabindex="0" style="cursor:pointer" @click="switchView('facts')" @keydown.enter="switchView('facts')"><div class="metric-label">事实声明 ↗</div><strong>{{ dashboard.claims_total || 0 }}</strong><span>已核验 {{ dashboard.verified_claims || 0 }} · 争议 {{ dashboard.contested_claims || 0 }}</span></div>
           <div class="metric-panel accent-red clickable" @click="switchView('deletions')"><div class="metric-label">待删除文件</div><strong>{{ pendingDeleteRecords.total || 0 }}</strong><span>查看待删除队列 <el-icon><ArrowRight /></el-icon></span></div>
           <div class="metric-panel accent-green"><div class="metric-label">当前版本</div><strong>{{ dashboard.reconcile?.modified || 0 }}</strong><span>本次扫描发现变更</span></div>
         </div>
         <div class="dashboard-grid">
-          <section class="content-panel category-panel"><div class="panel-heading"><div><h2>文档分类</h2><p>按文件名识别的原始知识分布</p></div><el-button text @click="switchView('claims')">查看录入记录 <el-icon><ArrowRight /></el-icon></el-button></div><div class="category-body"><div class="pie-chart" :style="{ background: categoryGradient }"><div class="pie-hole"><strong>{{ categoryTotal }}</strong><span>篇文档</span></div></div><div class="legend-list"><div v-for="(item, index) in categories" :key="item.name" class="legend-row"><i :class="`legend-dot dot-${index % 7}`"></i><span>{{ item.name }}</span><b>{{ item.value }}</b></div><div v-if="!categories.length" class="empty-copy">还没有文档分类数据</div></div></div></section>
+          <section class="content-panel category-panel"><div class="panel-heading"><div><h2>文档分类</h2><p>按文件名识别的原始知识分布</p></div><el-button text @click="switchView('library')">查看文件库 <el-icon><ArrowRight /></el-icon></el-button></div><div class="category-body"><div class="pie-chart" :style="{ background: categoryGradient }"><div class="pie-hole"><strong>{{ categoryTotal }}</strong><span>篇文档</span></div></div><div class="legend-list"><div v-for="(item, index) in categories" :key="item.name" class="legend-row"><i :class="`legend-dot dot-${index % 7}`"></i><span>{{ item.name }}</span><b>{{ item.value }}</b></div><div v-if="!categories.length" class="empty-copy">还没有文档分类数据</div></div></div></section>
           <section class="content-panel status-panel"><div class="panel-heading"><div><h2>维护状态</h2><p>当前声明的可用性分布</p></div></div><div class="status-list"><div class="status-row"><span><i class="status-dot green"></i>已核验</span><strong>{{ dashboard.verified_claims || 0 }}</strong><div class="status-track"><i :style="{ width: `${dashboard.claims_total ? dashboard.verified_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div><div class="status-row"><span><i class="status-dot amber"></i>未核验</span><strong>{{ dashboard.unverified_claims || 0 }}</strong><div class="status-track"><i class="amber-fill" :style="{ width: `${dashboard.claims_total ? dashboard.unverified_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div><div class="status-row"><span><i class="status-dot red"></i>存在争议</span><strong>{{ dashboard.contested_claims || 0 }}</strong><div class="status-track"><i class="red-fill" :style="{ width: `${dashboard.claims_total ? dashboard.contested_claims / dashboard.claims_total * 100 : 0}%` }"></i></div></div></div><div class="status-note"><el-icon><InfoFilled /></el-icon><span>未核验和存在争议的声明不会静默进入最终结论。</span></div></section>
         </div>
         <section class="content-panel activity-panel"><div class="panel-heading"><div><h2>本次扫描</h2><p>文件系统与维护台账的最新同步结果</p></div><el-tag :type="dashboard.scan?.running ? 'warning' : dashboard.scan?.status === 'failed' ? 'danger' : 'success'" effect="plain">{{ dashboard.scan?.running ? '进行中' : dashboard.scan?.status === 'completed' ? '已完成' : dashboard.scan?.status === 'interrupted' ? '已中断' : '已连接' }}</el-tag></div><div v-if="dashboard.scan?.total" class="scan-progress"><div class="scan-progress-meta"><span>{{ dashboard.scan.run_type === 'incremental_scan' ? '增量维护进度' : dashboard.scan.run_type === 'document_scan' ? '单篇维护进度' : dashboard.scan.run_type === 'batch_scan' ? '批量维护进度' : '全量维护进度' }}</span><b>{{ dashboard.scan.completed || 0 }} / {{ dashboard.scan.total }} 篇</b></div><el-progress :percentage="dashboard.scan.percent || 0" :status="dashboard.scan.status === 'failed' ? 'exception' : dashboard.scan.running ? undefined : 'success'" /><small>成功 {{ dashboard.scan.succeeded || 0 }} · 失败 {{ dashboard.scan.failed || 0 }}<span v-if="dashboard.scan.error"> · {{ dashboard.scan.error }}</span></small></div><div class="scan-grid"><div><span>新增</span><strong>{{ dashboard.reconcile?.added || 0 }}</strong></div><div><span>修改</span><strong>{{ dashboard.reconcile?.modified || 0 }}</strong></div><div><span>未变化</span><strong>{{ dashboard.reconcile?.unchanged || 0 }}</strong></div><div><span>缺失</span><strong>{{ dashboard.reconcile?.missing || 0 }}</strong></div></div></section>
@@ -872,8 +866,8 @@ onUnmounted(() => {
       </section>
 
 
-      <FileManager v-else-if="activeView === 'claims'" ref="fileManager" @edit="editDocflowRecord" @scan="scanDocument" @remove="removeFile" @changed="refreshAll" />
-      <FileLibrary v-else-if="activeView === 'library'" ref="fileLibrary" @edit="editDocflowRecord" @new-version="startLibraryUpload" @changed="refreshAll" @import="startLibraryUpload()" />
+      <ClaimManager v-else-if="activeView === 'facts'" ref="claimManager" @changed="refreshAll" />
+      <FileLibrary v-else-if="activeView === 'library'" ref="fileLibrary" @edit="editDocflowRecord" @new-version="startLibraryUpload" @scan="scanDocument" @changed="refreshAll" @import="startLibraryUpload()" />
 
       <section v-else-if="activeView === 'reviews'" class="view-content review-view">
         <div class="toolbar">
@@ -910,7 +904,7 @@ onUnmounted(() => {
         <el-alert v-if="knowledgeSync.latest_run && !knowledgeSync.latest_run.summary?.eligible" title="最近发布任务没有符合条件的本地文档（0 篇）；任务完成不代表发生了同步，也不代表知识库已连通。云端连接以本页上方实时检查为准。" type="info" :closable="false" show-icon />
         <div class="integrity-page-heading"><div><h2>火山方舟知识库同步</h2><p>仅同步通过维护门禁的知识库当前版本。</p></div><el-button type="primary" :loading="kbSyncRunning" @click="runKnowledgeSync"><el-icon><Refresh /></el-icon>立即同步</el-button></div>
         <section class="content-panel sync-run-summary"><div><small>最近任务</small><strong><el-tag v-if="knowledgeSync.latest_run" :type="syncStatusType(knowledgeSync.latest_run.status)" effect="plain">{{ syncStatusLabel(knowledgeSync.latest_run.status) }}</el-tag><span v-else>尚无记录</span></strong></div><div><small>开始时间</small><strong>{{ knowledgeSync.latest_run?.started_at || '—' }}</strong></div><div><small>结果</small><strong>{{ JSON.stringify(knowledgeSync.latest_run?.summary || {}) }}</strong></div><p v-if="knowledgeSync.latest_run?.error">{{ knowledgeSync.latest_run.error }}</p></section>
-        <KnowledgeSyncRecords v-loading="knowledgeSyncLoading" :items="knowledgeSync.objects" @manage="switchView('claims')" />
+        <KnowledgeSyncRecords v-loading="knowledgeSyncLoading" :items="knowledgeSync.objects" @manage="switchView('library')" />
       </section>
 
       <section v-else-if="activeView === 'deletions'" class="view-content">
