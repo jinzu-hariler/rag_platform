@@ -531,11 +531,9 @@ class LocalDocumentCatalog:
                 deleted_at = ?, last_seen_at = NULL WHERE doc_id = ?""",
                 (timestamp, timestamp, doc_id),
             )
-            connection.execute(
-                """UPDATE claims SET lifecycle_status = 'historical'
-                   WHERE doc_id = ? AND lifecycle_status = 'active'""",
-                (doc_id,),
-            )
+            # Keep claim lifecycle independent from file visibility. A deleted
+            # source is filtered from normal claim views; retaining this state
+            # lets restore recover the exact claim ledger.
             row = connection.execute(
                 "SELECT * FROM documents WHERE doc_id = ?", (doc_id,)
             ).fetchone()
@@ -569,11 +567,8 @@ class LocalDocumentCatalog:
             if recheck:
                 connection.execute("UPDATE document_versions SET metadata_json = ? WHERE version_id = ?",
                                    (encoded, f"{doc_id}:v{record.version}"))
-            connection.execute(
-                """UPDATE claims SET lifecycle_status = 'active'
-                   WHERE doc_id = ? AND version_id = ? AND lifecycle_status = 'historical'""",
-                (doc_id, f"{doc_id}:v{record.version}"),
-            )
+            # Claims become visible through the restored source document; their
+            # verification and lifecycle state remain unchanged.
             row = connection.execute("SELECT * FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
         assert row is not None
         return self._record(row)

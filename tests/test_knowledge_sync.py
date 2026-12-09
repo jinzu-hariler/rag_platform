@@ -53,20 +53,55 @@ class Store:
     def upsert_kb_sync_object(self, item):
         self.objects[item["document_id"]] = dict(item)
 
+    def mark_kb_sync_object_pending_delete(self, object_key):
+        for document_id, item in self.objects.items():
+            if item["object_key"] == object_key:
+                item["status"] = "pending_delete"
+                item["reason"] = "TOS 对象已删除，等待撤回知识库索引"
+                return dict(item)
+        return None
+
+    def resolve_kb_sync_object_delete(self, object_key, *, deleted):
+        for document_id, item in self.objects.items():
+            if item["object_key"] == object_key:
+                item["status"] = "pending_delete" if deleted else "succeeded"
+                return dict(item)
+        return None
+
 
 class Tos:
     def __init__(self):
         self.uploads = []
         self.deletes = []
+        self.objects = set()
 
     def put_object_from_file(self, bucket, key, path, **kwargs):
         self.uploads.append((bucket, key, kwargs))
+        self.objects.add(key)
+
+    def head_object(self, bucket, key):
+        if key not in self.objects:
+            error = RuntimeError("not found")
+            error.status_code = 404
+            raise error
+        return SimpleNamespace(meta={
+            "version_id": "doc_ready:v2",
+            "content_sha256": hashlib.sha256("# Ready article\n".encode()).hexdigest(),
+        })
 
     def list_objects_type2(self, bucket, **kwargs):
-        return SimpleNamespace(contents=[], is_truncated=False)
+        prefix = kwargs["prefix"]
+        return SimpleNamespace(
+            contents=[SimpleNamespace(key=key) for key in sorted(self.objects) if key.startswith(prefix)],
+            is_truncated=False,
+        )
 
     def delete_object(self, bucket, key):
         self.deletes.append((bucket, key))
+        self.objects.discard(key)
+
+    def close(self):
+        pass
 
 
 def test_sync_isolates_ready_knowledge_and_is_idempotent(tmp_path):
@@ -148,6 +183,7 @@ def test_same_content_retries_untrusted_or_failed_ledger_records(tmp_path, ledge
         "status": ledger_status,
         "reason": "prior attempt",
     }
+    tos.objects.add("kb-small/doc_ready/doc_ready_v2/article.md")
     calls = []
 
     class Syncer(ArkKnowledgeSyncer):
@@ -171,6 +207,54 @@ def test_same_content_retries_untrusted_or_failed_ledger_records(tmp_path, ledge
         assert store.objects["doc_ready"]["remote_document_id"].startswith("rag_agent_")
     else:
         assert store.objects["doc_ready"]["remote_document_id"] == ledger_id
+
+
+def test_platform_marked_tos_deletion_withdraws_remote_document_without_reupload():
+    store = Store()
+    catalog = Catalog()
+    tos = Tos()
+    object_key = "kb-small/doc_ready/doc_ready_v2/article.md"
+    remote_id = "rag_agent_" + "a" * 32
+    store.objects["doc_ready"] = {
+        "document_id": "doc_ready", "version_id": "doc_ready:v2",
+        "object_key": object_key,
+        "content_sha256": hashlib.sha256("# Ready article\n".encode()).hexdigest(),
+        "remote_document_id": remote_id, "status": "succeeded", "reason": None,
+    }
+    tos.objects.add(object_key)
+    config = KnowledgeSyncConfig(
+        tos_bucket="bucket", tos_prefix="kb-small", tos_access_key="access",
+        tos_secret_key="secret", tos_region="cn-beijing", tos_endpoint="tos-cn-beijing.volces.com",
+        kb_api_key="api", kb_endpoint="https://example.invalid", project="p",
+        collection="c", resource_id=None, timeout=5, poll_seconds=1,
+    )
+    calls = []
+
+    class Syncer(ArkKnowledgeSyncer):
+        def _tos(self, _config):
+            return tos
+
+        def _knowledge_request(self, _config, path, payload):
+            calls.append((path, payload))
+            return {"code": 0, "data": {"status": {"process_status": 0}}}
+
+    syncer = Syncer(store, catalog, config)
+    first = syncer.sync()
+    assert first["removed"] == 0 and first["unchanged"] == 1
+    tos.objects.remove(object_key)
+    store.mark_kb_sync_object_pending_delete(object_key)
+
+    result = syncer.sync()
+
+    assert result["removed"] == 1 and result["failed"] == 0
+    assert not tos.uploads
+    assert store.objects["doc_ready"]["status"] == "deleted"
+    assert ("/api/knowledge/doc/delete", {"project": "p", "collection_name": "c", "doc_id": remote_id}) in calls
+    assert store.objects["doc_ready"]["reason"] == "平台删除 TOS 对象后已撤回对应远端文档"
+
+    third = syncer.sync()
+    assert third["removed"] == 0 and third["failed"] == 0
+    assert not tos.uploads
 
 
 def test_sync_config_loads_deployment_env_without_exposing_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

@@ -11,6 +11,8 @@ import KnowledgeSyncRecords from './components/KnowledgeSyncRecords.vue'
 import KnowledgeIdentityDialog from './components/KnowledgeIdentityDialog.vue'
 import MediaHealthNotice from './components/MediaHealthNotice.vue'
 import ReviewDiffPair from './components/ReviewDiffPair.vue'
+import { apiFetch, apiUrl } from './api.js'
+import UploadTasks from './components/UploadTasks.vue'
 
 const tosStorage = ref(null)
 const knowledgeCloud = ref(null)
@@ -146,7 +148,7 @@ const categoryGradient = computed(() => {
 })
 
 async function api(path, options = {}) {
-  const response = await fetch(path, { cache: 'no-store', headers: { 'Content-Type': 'application/json', ...(options.headers || {}) }, ...options })
+  const response = await apiFetch(path, { cache: 'no-store', headers: { 'Content-Type': 'application/json', ...(options.headers || {}) }, ...options })
   const payload = await response.json().catch(() => ({}))
   if (!response.ok) throw new Error(payload.detail || `请求失败（${response.status}）`)
   return payload
@@ -290,26 +292,32 @@ function clearUploadVersion() {
 function changeUploadRoute() {
   clearUploadVersion()
 }
-async function processDocflowFile(file, { target, mediaId = '', documentId = '', expectedVersion = '' }) {
-  docflowProgress.value = { stage: 'queued', label: '已进入处理队列', percent: 1 }
+async function processDocflowFile(file, { target, mediaId = '', documentId = '', expectedVersion = '' }, onProgress = null) {
+  const reportProgress = progress => {
+    docflowProgress.value = progress
+    onProgress?.(progress)
+  }
+  reportProgress({ stage: 'queued', label: '已进入处理队列', percent: 1 })
   let versionTarget = documentId
   let expectedVersionId = expectedVersion
+  let knowledgeAsIndependent = false
   const buildForm = () => {
     const form = new FormData()
     form.append('file', file)
     form.append('target', target)
     if (mediaId) form.append('media_id', mediaId)
     if (versionTarget) form.append('version_of_document_id', versionTarget)
+    if (knowledgeAsIndependent) form.append('knowledge_as_independent', 'true')
     if (expectedVersionId) form.append('expected_version_id', expectedVersionId)
     return form
   }
   const upload = (form, url = '/api/docflow/jobs/async') => new Promise((resolve, reject) => {
     const request = new XMLHttpRequest()
-    request.open('POST', url)
+    request.open('POST', apiUrl(url))
     request.responseType = 'json'
     request.upload.addEventListener('progress', (event) => {
       const percent = event.lengthComputable ? Math.round((event.loaded / event.total) * 12) : 5
-      docflowProgress.value = { stage: 'uploading', label: '正在上传文件', percent: Math.max(2, percent) }
+      reportProgress({ stage: 'uploading', label: '正在上传文件', percent: Math.max(2, percent) })
     })
     request.addEventListener('load', () => {
       const result = request.response || {}
@@ -331,32 +339,37 @@ async function processDocflowFile(file, { target, mediaId = '', documentId = '',
     if (err.status === 409 && err.payload?.code === 'knowledge_identity_choice') {
       const choice = await knowledgeIdentity.value.choose(err.payload)
       if (!choice) throw 'cancel'
-      versionTarget = choice.document_id || ''
-      expectedVersionId = choice.expected_version_id || ''
+      knowledgeAsIndependent = choice.independent === true
+      versionTarget = knowledgeAsIndependent ? '' : choice.document_id || ''
+      expectedVersionId = knowledgeAsIndependent ? '' : choice.expected_version_id || ''
       job = await upload(buildForm())
     } else if (err.status === 409 && err.payload?.code === 'cloud_assets_missing' && err.payload.document_id) {
       await ElMessageBox.confirm(err.message, '云端资产缺失，是否补传？',
         { type: 'warning', confirmButtonText: '补传云端（不新增版本）', cancelButtonText: '取消' })
       const form = new FormData()
       form.append('file', file)
-      docflowProgress.value = { stage: 'restoring', label: '正在补传原版本云端资产', percent: 50 }
+      reportProgress({ stage: 'restoring', label: '正在补传原版本云端资产', percent: 50 })
       const result = await upload(form, `/api/docflow/documents/${encodeURIComponent(err.payload.document_id)}/versions/${encodeURIComponent(err.payload.version_id)}/restore-cloud`)
       job = { status: 'completed', result }
     } else throw err
   }
+  if (job.status === 'completed' && job.result) return normalizeDocflowResult(job.result)
   const jobId = job.job_id
-  while (job.status === 'running') {
+  while (job.status === 'queued' || job.status === 'running') {
     await new Promise((resolve) => window.setTimeout(resolve, 700))
     job = await api(`/api/docflow/jobs/${encodeURIComponent(jobId)}`)
-    if (job.progress) docflowProgress.value = job.progress
+    if (job.progress) reportProgress(job.progress)
   }
   if (job.status !== 'completed') throw new Error(job.error || '文件处理失败')
-  docflowProgress.value = job.progress || { stage: 'completed', label: '处理完成', percent: 100 }
+  reportProgress(job.progress || { stage: 'completed', label: '处理完成', percent: 100 })
   return normalizeDocflowResult(job.result)
 }
 function uploadResultState(result) {
   if (result.reused_existing_version) return { type: 'info', message: `已复用 v${result.version_number}，未新增版本` }
   if (result.processing.extraction.status === 'failed') return { type: 'warning', message: '已录入，粗提取失败' }
+  if (result.health_check?.pending_review_count) return { type: 'warning', message: `已完成上传检查，${result.health_check.pending_review_count} 项待人工审核` }
+  if (result.health_check?.duplicate) return { type: 'warning', message: '检查发现重复内容，已阻止发布' }
+  if (result.health_check?.status === 'completed') return { type: 'success', message: '已完成上传与冲突检查' }
   if (result.scan?.mode === 'awaiting_manual_scan') return { type: 'success', message: '已录入，等待健康扫描' }
   if (result.created_new_version === false) return { type: 'success', message: '云端资产已恢复，版本号保持不变' }
   return { type: 'success', message: '处理完成' }
@@ -376,23 +389,39 @@ async function submitDocflow() {
   docflowResult.value = null
   docflowBatch.value = batch ? files.map(file => ({ name: file.name, type: 'info', message: '等待处理', result: null })) : []
   let completed = 0
-  try {
-    for (const [index, file] of files.entries()) {
-      const row = docflowBatch.value[index]
-      if (row) row.message = '处理中'
-      try {
-        const result = await processDocflowFile(file, options)
-        const state = uploadResultState(result)
-        completed++
-        if (!docflowResult.value) docflowResult.value = result
-        if (row) Object.assign(row, state, { result })
-        else ElMessage({ type: state.type, message: state.message })
-      } catch (err) {
-        const cancelled = err === 'cancel' || err === 'close'
-        if (row) Object.assign(row, { type: cancelled ? 'info' : 'danger', message: cancelled ? '已取消' : err.message || '处理失败' })
-        else if (!cancelled) ElMessage.error(err.message || '处理失败')
+  let nextIndex = 0
+  const uploadOne = async index => {
+    const file = files[index]
+    const row = docflowBatch.value[index]
+    if (row) row.message = '上传中'
+    const update = progress => {
+      if (row) {
+        row.progress = progress.percent || 0
+        row.message = progress.label || '处理中'
       }
     }
+    try {
+      const result = await processDocflowFile(file, options, update)
+      const state = uploadResultState(result)
+      completed++
+      if (!docflowResult.value) docflowResult.value = result
+      if (row) Object.assign(row, state, { result, progress: 100 })
+      else ElMessage({ type: state.type, message: state.message })
+    } catch (err) {
+      const cancelled = err === 'cancel' || err === 'close'
+      if (row) Object.assign(row, { type: cancelled ? 'info' : 'danger', message: cancelled ? '已取消' : err.message || '处理失败' })
+      else if (!cancelled) ElMessage.error(err.message || '处理失败')
+    }
+  }
+  const worker = async () => {
+    while (true) {
+      const index = nextIndex++
+      if (index >= files.length) return
+      await uploadOne(index)
+    }
+  }
+  try {
+    await Promise.all(Array.from({ length: Math.min(3, files.length) }, () => worker()))
     if (!completed) return
     clearUploadVersion()
     await Promise.all([
@@ -478,7 +507,7 @@ async function copyTosUri(uri) {
   } catch { ElMessage.error('复制失败，请手动复制对象地址') }
 }
 function downloadDocflowArchive() {
-  if (docflowResult.value?.archive_url) window.location.assign(docflowResult.value.archive_url)
+  if (docflowResult.value?.archive_url) window.location.assign(apiUrl(docflowResult.value.archive_url))
 }
 async function softDeletePendingRecord(row) {
   try {
@@ -810,6 +839,7 @@ onUnmounted(() => {
       </section>
 
       <section v-else-if="activeView === 'docflow'" class="view-content docflow-view">
+        <UploadTasks />
         <section class="docflow-upload">
           <div class="docflow-upload-head"><div><h2>导入文件</h2><p>可一次选择多份文件。上传新版时，请选择一份文件并指定原文档。</p></div><el-tag effect="plain" type="info">单个文件最大 20 MB</el-tag></div>
           <div class="docflow-controls">
@@ -821,7 +851,8 @@ onUnmounted(() => {
           </div>
           <ul v-if="docflowFiles.length > 1" class="docflow-batch-list" aria-label="批量处理结果" aria-live="polite">
             <li v-for="(file, index) in docflowFiles" :key="index">
-              <span>{{ file.name }}</span>
+              <span class="docflow-batch-name">{{ file.name }}</span>
+              <el-progress class="docflow-batch-progress" :percentage="docflowBatch[index]?.progress || 0" :show-text="false" />
               <el-tag size="small" :type="docflowBatch[index]?.type || 'info'" effect="plain">{{ docflowBatch[index]?.message || '待提交' }}</el-tag>
               <el-button v-if="docflowBatch[index]?.result" text type="primary" size="small" @click="docflowResult = docflowBatch[index].result">查看结果</el-button>
             </li>
@@ -923,7 +954,7 @@ onUnmounted(() => {
 
     <el-dialog v-model="documentDialog" :title="documentDialogTitle" width="720px" destroy-on-close><el-form ref="documentFormRef" label-position="top"><el-form-item label="相对路径" required><el-input v-model="documentForm.relative_path" :disabled="Boolean(documentForm.doc_id)" placeholder="例如：行业新闻_文章标题.md（不写扩展名会自动补 .md）" /></el-form-item><el-form-item label="正文" required><el-input v-model="documentForm.content" type="textarea" :rows="16" placeholder="粘贴或输入 Markdown 原文" /></el-form-item></el-form><template #footer><el-button @click="documentDialog = false">取消</el-button><el-button type="primary" @click="saveDocument">保存文档</el-button></template></el-dialog>
     <el-dialog v-model="versionDialog" :title="`${versionDocument?.name || ''} · 版本历史`" width="680px"><el-table :data="versionRows" empty-text="没有版本记录"><el-table-column prop="version" label="版本" width="120"><template #default="{ row }"><el-tag :type="row.version === versionDocument?.version ? 'success' : 'info'">v{{ row.version }}{{ row.version === versionDocument?.version ? ' 当前' : '' }}</el-tag></template></el-table-column><el-table-column prop="created_at" label="创建时间" min-width="220" /><el-table-column label="操作" width="140"><template #default="{ row }"><el-button text type="primary" :disabled="row.version === versionDocument?.version" @click="rollbackVersion(row)">回滚</el-button></template></el-table-column></el-table></el-dialog>
-    <el-dialog v-model="docflowVersionDialog" :title="`${docflowVersionDocument?.filename || ''} · 版本历史`" width="680px"><el-table :data="docflowVersionRows" row-key="version_id" empty-text="没有版本记录"><el-table-column label="版本" width="120"><template #default="{ row }"><el-tag :type="row.is_current ? 'success' : 'info'">v{{ row.version_number }}{{ row.is_current ? ' 当前' : '' }}</el-tag></template></el-table-column><el-table-column prop="created_at" label="创建时间" min-width="220" /><el-table-column label="操作" width="220"><template #default="{ row }"><el-button v-if="row.archive_url" text type="primary" tag="a" :href="row.archive_url">下载包</el-button><el-button text type="primary" :disabled="row.is_current" @click="rollbackDocflowVersion(row)">回滚</el-button></template></el-table-column></el-table></el-dialog>
+    <el-dialog v-model="docflowVersionDialog" :title="`${docflowVersionDocument?.filename || ''} · 版本历史`" width="680px"><el-table :data="docflowVersionRows" row-key="version_id" empty-text="没有版本记录"><el-table-column label="版本" width="120"><template #default="{ row }"><el-tag :type="row.is_current ? 'success' : 'info'">v{{ row.version_number }}{{ row.is_current ? ' 当前' : '' }}</el-tag></template></el-table-column><el-table-column prop="created_at" label="创建时间" min-width="220" /><el-table-column label="操作" width="220"><template #default="{ row }"><el-button v-if="row.archive_url" text type="primary" tag="a" :href="apiUrl(row.archive_url)">下载包</el-button><el-button text type="primary" :disabled="row.is_current" @click="rollbackDocflowVersion(row)">回滚</el-button></template></el-table-column></el-table></el-dialog>
     <el-dialog v-model="docflowEditDialog" :title="`${docflowEditRecord?.filename || ''} · ${docflowEditKind === 'processed_markdown' ? '处理后 Markdown' : '在线编辑'}`" width="860px" destroy-on-close><el-input v-model="docflowEditContent" type="textarea" :rows="22" resize="vertical" spellcheck="false" /><template #footer><el-button @click="docflowEditDialog = false">取消</el-button><el-button type="primary" :loading="docflowEditSaving" @click="saveDocflowEdit">保存为新版本</el-button></template></el-dialog>
     <el-drawer v-model="reviewDrawer" class="review-drawer" title="冲突案例详情" size="720px">
       <template v-if="selectedReview">

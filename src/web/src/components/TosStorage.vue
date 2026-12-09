@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowDown, ArrowLeft, CopyDocument, Document, Folder, Refresh, Upload } from '@element-plus/icons-vue'
+import { apiFetch, apiUrl } from '../api.js'
 
 const state = ref({ connected: false, configured: false, bucket: '', region: '', endpoint: '', items: [], folders: [] })
 const loading = ref(false)
@@ -29,7 +30,7 @@ const breadcrumbs = computed(() => {
 })
 
 async function request(url, options = {}) {
-  const response = await fetch(url, { cache: 'no-store', ...options })
+  const response = await apiFetch(url, { cache: 'no-store', ...options })
   const payload = await response.json().catch(() => ({}))
   if (!response.ok) throw new Error(payload.detail || `请求失败（HTTP ${response.status}）`)
   return payload
@@ -93,7 +94,7 @@ function moreAction(command, row) {
 function sizeLabel(bytes) {
   return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(2)} MB` : `${(bytes / 1024).toFixed(1)} KB`
 }
-function downloadUrl(key) { return `/api/tos/object?${new URLSearchParams({ key })}` }
+function downloadUrl(key) { return apiUrl(`/api/tos/object?${new URLSearchParams({ key })}`) }
 function openUpload(row = null) {
   Object.assign(upload, { key: row?.key || prefix.value, file: null, etag: row?.etag || '', replacing: Boolean(row) })
   uploadOpen.value = true
@@ -181,7 +182,7 @@ onUnmounted(() => { requestSequence++; window.removeEventListener('popstate', re
       <p class="tos-note">此处仅展示平台已配置的桶，不代表账号下全部桶。连接检查只验证读取权限，写入权限以实际操作结果为准。</p>
     </section>
     <template v-else>
-    <el-alert title="替换、编辑和删除直接作用于 TOS，不会同步删除本地历史或方舟索引。通过平台发布的有效文档可能在下次同步时补传；下架请从录入记录处理。" type="warning" :closable="false" show-icon />
+    <el-alert title="平台内删除已纳入知识库同步台账的 TOS 对象后，会记录撤回任务并在下次同步撤回对应方舟索引。若直接在火山控制台删除，平台不会自动推断为下架；替换和编辑也不会自动发布新版。" type="warning" :closable="false" show-icon />
     <section class="content-panel tos-files">
       <div class="tos-toolbar"><el-button type="primary" :icon="Upload" :disabled="!state.connected || busy" @click="openUpload()">上传文件</el-button><el-input v-model="search" placeholder="筛选当前已加载的名称" clearable aria-label="筛选文件名称" /></div>
       <div class="tos-location"><el-button :icon="ArrowLeft" circle size="small" :aria-label="prefix ? '返回上级目录' : '返回桶列表'" @click="prefix ? navigate(breadcrumbs.at(-2)?.key || '') : navigate('', false)" /><el-breadcrumb separator="/"><el-breadcrumb-item><button @click="navigate('', false)">桶列表</button></el-breadcrumb-item><el-breadcrumb-item><button @click="navigate()">{{ state.bucket }}</button></el-breadcrumb-item><el-breadcrumb-item v-for="part in breadcrumbs" :key="part.key"><button :title="part.name" @click="navigate(part.key)">{{ part.name }}</button></el-breadcrumb-item></el-breadcrumb><el-button :icon="CopyDocument" circle size="small" aria-label="复制当前目录路径" @click="copyPath(prefix)" /></div>

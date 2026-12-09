@@ -427,6 +427,18 @@ class DocFlowStore:
         from rag_agent.assets import AssetStore
         from rag_agent.database import Database
         self.assets = AssetStore(Database(database_url))
+        self._migrate_sync_context()
+
+    def _migrate_sync_context(self) -> None:
+        with self._connect() as connection:
+            if self.dialect == "sqlite":
+                columns = {row["name"] for row in connection.execute("PRAGMA table_info(docflow_kb_sync_version_objects)")}
+                for column in ("target_json", "withdrawal_json"):
+                    if column not in columns:
+                        connection.execute(f"ALTER TABLE docflow_kb_sync_version_objects ADD COLUMN {column} TEXT")
+            else:
+                for column in ("target_json", "withdrawal_json"):
+                    connection.execute(f"ALTER TABLE docflow_kb_sync_version_objects ADD COLUMN IF NOT EXISTS {column} TEXT")
 
     @property
     def database_name(self) -> str:
@@ -1793,18 +1805,19 @@ class DocFlowStore:
             connection.execute(
                 f"""INSERT INTO docflow_kb_sync_version_objects(
                     document_id, version_id, object_key, content_sha256,
-                    remote_document_id, status, reason, last_synced_at, updated_at
-                ) VALUES ({', '.join([placeholder] * 9)})
+                    remote_document_id, status, reason, last_synced_at, updated_at, target_json
+                ) VALUES ({', '.join([placeholder] * 10)})
                 ON CONFLICT(document_id, version_id) DO UPDATE SET
                     object_key=excluded.object_key,
                     content_sha256=excluded.content_sha256,
                     remote_document_id=excluded.remote_document_id,
                     status=excluded.status, reason=excluded.reason,
-                    last_synced_at=excluded.last_synced_at, updated_at=excluded.updated_at""",
+                    last_synced_at=excluded.last_synced_at, updated_at=excluded.updated_at,
+                    target_json=COALESCE(excluded.target_json, docflow_kb_sync_version_objects.target_json)""",
                 (
                     item["document_id"], item["version_id"], item["object_key"],
                     item["content_sha256"], item["remote_document_id"], item["status"],
-                    item.get("reason"), item.get("last_synced_at"), now,
+                    item.get("reason"), item.get("last_synced_at"), now, item.get("target_json"),
                 ),
             )
 
@@ -1860,6 +1873,68 @@ class DocFlowStore:
                 (max(1, min(int(limit), 5000)),),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def mark_kb_sync_object_pending_delete(self, object_key: str, *, target_json: str | None = None) -> dict[str, Any] | None:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT * FROM docflow_kb_sync_version_objects WHERE object_key={placeholder}",
+                (object_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            item = dict(row)
+            if target_json is not None and item.get("target_json") != target_json:
+                raise DocFlowStoreError("该对象尚未核准当前知识库归属，请先完成一次同步再删除")
+            if item.get("withdrawal_json"):
+                return item
+            pending_reason = json.dumps({
+                "action": "tos_delete_pending",
+                "previous_status": item["status"],
+                "previous_reason": item.get("reason"),
+                "target_json": target_json or item.get("target_json"),
+                "requested_at": now,
+                "attempts": 0,
+            }, ensure_ascii=False, sort_keys=True)
+            connection.execute(
+                f"""UPDATE docflow_kb_sync_version_objects
+                    SET status='pending_delete', withdrawal_json={placeholder}, updated_at={placeholder}
+                    WHERE object_key={placeholder}""",
+                (pending_reason, now, object_key),
+            )
+            return {**item, "status": "pending_delete", "withdrawal_json": pending_reason}
+
+    def resolve_kb_sync_object_delete(self, object_key: str, *, deleted: bool) -> dict[str, Any] | None:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT * FROM docflow_kb_sync_version_objects WHERE object_key={placeholder}",
+                (object_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            item = dict(row)
+            if not item.get("withdrawal_json"):
+                return item
+            pending = json.loads(item["withdrawal_json"])
+            if deleted:
+                status = "pending_delete"
+                reason = "TOS 对象已删除，等待撤回知识库索引"
+                pending["tos_deleted_at"] = now
+                withdrawal = json.dumps(pending, ensure_ascii=False, sort_keys=True)
+            else:
+                status = pending.get("previous_status") or "failed"
+                reason = pending.get("previous_reason")
+                withdrawal = None
+            connection.execute(
+                f"""UPDATE docflow_kb_sync_version_objects
+                    SET status={placeholder}, reason={placeholder}, updated_at={placeholder}, withdrawal_json={placeholder}
+                    WHERE object_key={placeholder}""",
+                (status, reason, now, withdrawal, object_key),
+            )
+            return {**item, "status": status, "reason": reason, "withdrawal_json": withdrawal}
 
     def mark_kb_sync_versions_pending_delete(self, document_id: str, keep_version_id: str) -> int:
         placeholder = "?" if self.dialect == "sqlite" else "%s"

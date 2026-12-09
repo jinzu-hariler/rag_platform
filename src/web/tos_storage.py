@@ -17,6 +17,9 @@ TEXT_SUFFIXES = {".txt", ".md", ".json", ".csv", ".log", ".yaml", ".yml"}
 def same_origin(request: Request) -> None:
     """Do not let another website use a local user's cloud credentials."""
     origin = request.headers.get("origin")
+    allowed = getattr(request.app.state, "allowed_origins", ())
+    if origin in allowed:
+        return
     if (origin and origin != str(request.base_url).rstrip("/")) or request.headers.get("sec-fetch-site") == "cross-site":
         raise HTTPException(403, "仅允许从本平台页面访问 TOS")
 
@@ -186,11 +189,57 @@ def replace_object(key: str, etag: str = Form(...), file: UploadFile = File(...)
 
 
 @router.delete("/object")
-def delete_object(key: str, etag: str = Query(min_length=1)) -> dict:
+def delete_object(request: Request, key: str, etag: str = Query(min_length=1)) -> dict:
     key = object_key(key)
+    store = getattr(getattr(request.app.state, "docflow", None), "store", None)
+    from .knowledge_sync import ArkKnowledgeSyncer, KnowledgeSyncConfig, KnowledgeSyncError
+    from .docflow_store import DocFlowStoreError
+
+    tracked = None
+
+    def mark_deletion():
+        if not store:
+            return None
+        # Unmanaged objects need no knowledge credential. Managed objects must
+        # carry a verified, matching publication target before removal.
+        if not any(item["object_key"] == key for item in store.list_kb_sync_objects(limit=5000)):
+            return None
+        try:
+            target = ArkKnowledgeSyncer.target_json(KnowledgeSyncConfig.from_environment())
+            return store.mark_kb_sync_object_pending_delete(key, target_json=target)
+        except (KnowledgeSyncError, DocFlowStoreError) as exc:
+            raise HTTPException(409, str(exc)) from exc
     with storage() as (client, bucket):
-        head = client.head_object(bucket, key)
+        try:
+            head = client.head_object(bucket, key)
+        except Exception as exc:
+            if getattr(exc, "status_code", None) == 404:
+                tracked = mark_deletion()
+            if tracked and getattr(exc, "status_code", None) == 404:
+                store.resolve_kb_sync_object_delete(key, deleted=True)
+                request.app.state.context.cache.clear()
+                return {
+                    "key": key, "deleted": True, "request_id": None,
+                    "knowledge_withdrawal": "pending",
+                }
+            if tracked:
+                store.resolve_kb_sync_object_delete(key, deleted=False)
+            raise
         if head.etag.strip('"') != etag.strip('"'):
+            if tracked:
+                store.resolve_kb_sync_object_delete(key, deleted=False)
             raise HTTPException(412, "文件已被其他操作修改，请刷新后重试")
-        result = client.delete_object(bucket, key)
-        return {"key": key, "deleted": True, "request_id": result.request_id}
+        tracked = mark_deletion()
+        try:
+            result = client.delete_object(bucket, key)
+        except Exception:
+            # Keep the durable marker. Sync verifies object existence before
+            # withdrawing Ark, resolving ambiguous cloud responses safely.
+            raise
+    withdrawal = store.resolve_kb_sync_object_delete(key, deleted=True) if tracked else None
+    if withdrawal:
+        request.app.state.context.cache.clear()
+    return {
+        "key": key, "deleted": True, "request_id": result.request_id,
+        "knowledge_withdrawal": "pending" if withdrawal else "unmanaged",
+    }

@@ -115,6 +115,12 @@ class ArkKnowledgeSyncer:
             return {"resource_id": config.resource_id}
         return {"project": config.project, "collection_name": config.collection}
 
+    @classmethod
+    def target_json(cls, config: KnowledgeSyncConfig) -> str:
+        return json.dumps({"bucket": config.tos_bucket, "region": config.tos_region,
+                           "prefix": config.tos_prefix, "endpoint": config.kb_endpoint,
+                           **cls._knowledge_target(config)}, ensure_ascii=False, sort_keys=True)
+
     @staticmethod
     def _provider_doc_id(version_id: str) -> str:
         """Return a deterministic provider-safe ID, separate from local version IDs."""
@@ -230,26 +236,6 @@ class ArkKnowledgeSyncer:
             time.sleep(2)
         raise KnowledgeSyncError("等待知识库解析超时")
 
-    def _list_remote_keys(self, tos_client: Any, config: KnowledgeSyncConfig) -> set[str]:
-        keys: set[str] = set()
-        token = None
-        while True:
-            kwargs: dict[str, Any] = {"max_keys": 1000, "prefix": config.tos_prefix.rstrip("/") + "/"}
-            if token:
-                kwargs["continuation_token"] = token
-            response = tos_client.list_objects_type2(config.tos_bucket, **kwargs)
-            contents = getattr(response, "contents", None) or []
-            for item in contents:
-                key = getattr(item, "key", None)
-                if key:
-                    keys.add(str(key))
-            if not getattr(response, "is_truncated", False):
-                break
-            token = getattr(response, "next_continuation_token", None)
-            if not token:
-                break
-        return keys
-
     def sync(self) -> dict[str, Any]:
         run_id = "kb_sync_" + os.urandom(12).hex()
         self.store.start_kb_sync_run(run_id)
@@ -258,11 +244,41 @@ class ArkKnowledgeSyncer:
         tos_client = None
         try:
             config = self._config()
+            target_json = self.target_json(config)
             tos_client = self._tos(config)
             eligible = self._eligible_documents()
-            summary["eligible"] = len(eligible)
             prior_items = self.store.list_kb_sync_objects(limit=5000)
             prior = {(item["document_id"], item["version_id"]): item for item in prior_items}
+            # Explicit platform deletions are durably marked before sync. Do
+            # not recreate their TOS assets while the remote withdrawal retries.
+            pending_withdrawals = set()
+            withdrawn_versions = set()
+            for version_key, item in prior.items():
+                if not item.get("withdrawal_json"):
+                    continue
+                withdrawal = json.loads(item["withdrawal_json"])
+                if withdrawal.get("target_json") != target_json or item.get("target_json") != target_json:
+                    raise KnowledgeSyncError("撤回任务与当前桶或知识库目标不一致，已停止同步；请恢复原目标处理任务")
+                withdrawn_versions.add(version_key)
+                if item.get("status") == "deleted":
+                    continue
+                try:
+                    tos_client.head_object(config.tos_bucket, item["object_key"])
+                except Exception as exc:
+                    if getattr(exc, "status_code", None) == 404:
+                        self.store.resolve_kb_sync_object_delete(item["object_key"], deleted=True)
+                        pending_withdrawals.add(version_key)
+                        continue
+                    raise
+                if withdrawal.get("tos_deleted_at"):
+                    raise KnowledgeSyncError("已删除的受管对象重新出现，请人工核对后再恢复发布")
+                self.store.resolve_kb_sync_object_delete(item["object_key"], deleted=False)
+                withdrawn_versions.discard(version_key)
+            prior = {(item["document_id"], item["version_id"]): item
+                     for item in self.store.list_kb_sync_objects(limit=5000)}
+            eligible = [document for document in eligible
+                        if (document["document_id"], document["version_id"]) not in withdrawn_versions]
+            summary["eligible"] = len(eligible)
             active_versions = {(item["document_id"], item["version_id"]) for item in eligible}
             # Waiting/failed new versions must not withdraw a usable old version.
             active_document_ids = {record.doc_id for record in self.catalog.list(lifecycle="active")}
@@ -270,6 +286,8 @@ class ArkKnowledgeSyncer:
             for document in eligible:
                 version_key = (document["document_id"], document["version_id"])
                 previous = prior.get(version_key)
+                if previous and previous.get("target_json") and previous["target_json"] != target_json:
+                    raise KnowledgeSyncError("发布台账属于其他桶或知识库，请使用独立台账切换目标")
                 key = previous["object_key"] if previous else self._object_key(config, document)
                 remote_id = self._provider_doc_id(document["version_id"])
                 previous_remote_id_valid = False
@@ -281,7 +299,8 @@ class ArkKnowledgeSyncer:
                         # Legacy rows may contain local IDs such as ``doc_x:v4``.
                         # Reimport with a valid deterministic ID and retain an explicit failure if Ark cannot reconcile it.
                         remote_id = self._provider_doc_id(document["version_id"])
-                item = {**document, "object_key": key, "remote_document_id": remote_id, "status": "uploading", "reason": None}
+                item = {**document, "object_key": key, "remote_document_id": remote_id, "status": "uploading", "reason": None,
+                        "target_json": target_json}
                 self.store.upsert_kb_sync_object(item)
                 try:
                     exists = False
@@ -350,6 +369,7 @@ class ArkKnowledgeSyncer:
                     self.store.upsert_kb_sync_object({
                         **document, "object_key": key, "remote_document_id": remote_id,
                         "status": "succeeded", "reason": None, "last_synced_at": _now(),
+                        "target_json": target_json,
                     })
                     active_remote_ids[document["document_id"]] = remote_id
                 except Exception as exc:
@@ -365,11 +385,15 @@ class ArkKnowledgeSyncer:
                     continue
                 if item.get("status") == "deleted":
                     continue
-                if item["document_id"] in active_document_ids and item["document_id"] not in active_remote_ids:
+                if (version_key not in pending_withdrawals
+                        and item["document_id"] in active_document_ids
+                        and item["document_id"] not in active_remote_ids):
                     # Keep the last published version until its replacement is registered.
                     continue
                 key = item["object_key"]
                 try:
+                    if item.get("target_json") != target_json:
+                        raise KnowledgeSyncError("远端撤回缺少当前目标的归属凭证，请先核准该历史发布记录")
                     if item.get("status") in {"succeeded", "registered", "uploaded", "failed", "uploading", "pending_delete"}:
                         if active_remote_ids.get(item["document_id"]) == item["remote_document_id"]:
                             raise KnowledgeSyncError(
@@ -386,17 +410,28 @@ class ArkKnowledgeSyncer:
                             self._knowledge_request(config, "/api/knowledge/doc/delete", {
                                 **self._knowledge_target(config), "doc_id": item["remote_document_id"],
                             })
+                            try:
+                                self._knowledge_request(config, "/api/knowledge/doc/info", {
+                                    **self._knowledge_target(config), "doc_id": item["remote_document_id"],
+                                })
+                            except KnowledgeSyncError as exc:
+                                if exc.status_code != 404 and not exc.document_missing:
+                                    raise
+                            else:
+                                raise KnowledgeSyncError("删除请求已受理，远端文档尚可查询；下次同步继续确认")
                         # Retain version assets for history and rollback. Only the
                         # managed remote index is retired here.
                     self.store.upsert_kb_sync_object({
-                        **item, "status": "deleted", "reason": "来源文档不再满足知识库准入条件",
+                        **item, "status": "deleted",
+                        "reason": "平台删除 TOS 对象后已撤回对应远端文档"
+                        if version_key in pending_withdrawals else "来源文档不再满足知识库准入条件",
                         "last_synced_at": _now(),
                     })
                     summary["removed"] += 1
                 except Exception as exc:
                     summary["failed"] += 1
                     self.store.upsert_kb_sync_object({
-                        **item, "status": "failed", "reason": _safe_error(
+                        **item, "status": "pending_delete" if version_key in pending_withdrawals else "failed", "reason": _safe_error(
                             f"历史版本 {item['version_id']} 远端清理失败，未标记为已删除：{exc}",
                             config.kb_api_key, config.tos_secret_key,
                         ),

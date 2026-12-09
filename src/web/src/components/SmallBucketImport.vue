@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { apiFetch } from '../api.js'
 const emit = defineEmits(['changed'])
 const result = ref({ items: [] }), busy = ref(false), error = ref('')
 function status(row) {
@@ -8,7 +9,7 @@ function status(row) {
   return ({ normal: '扫描通过，待同步', pending_review: '待人工审批', duplicate: '重复，未发布', scan_error: '扫描失败', unscanned: '已纳管，待扫描' })[row.adoption_status] || (row.supported ? '可导入' : '暂不支持格式')
 }
 async function api(path, body) {
-  const response = await fetch(`/api/knowledge/import${path}`, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {})
+  const response = await apiFetch(`/api/knowledge/import${path}`, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {})
   const data = await response.json()
   if (!response.ok) throw new Error(data.detail || '读取失败')
   return data

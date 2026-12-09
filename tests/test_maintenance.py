@@ -558,7 +558,8 @@ def test_deleted_source_is_not_returned_by_current_query(tmp_path: Path) -> None
     record = catalog.create("article.md", "中国市场媒介投放趋势是短视频预算占比上升。")
     pipeline.extract_document(record.doc_id)
     catalog.delete(record.doc_id)
-    assert store.list_claims()[0].lifecycle_status == "historical"
+    assert store.list_claims() == []
+    assert store.list_claims(include_deleted_documents=True)[0].lifecycle_status == "active"
     assert store.rank_claims("媒介投放趋势") == []
 
 

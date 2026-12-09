@@ -65,6 +65,26 @@ def test_sync_ledger_keeps_multiple_versions_and_migrates_legacy_row(tmp_path):
     }
 
 
+def test_tos_delete_outbox_is_durable_and_restores_state_on_failed_delete(tmp_path):
+    store = DocFlowStore(str(tmp_path / "docflow.sqlite3"))
+    store.upsert_kb_sync_object({
+        "document_id": "doc", "version_id": "doc:v1", "object_key": "kb/doc/v1.md",
+        "content_sha256": "hash", "remote_document_id": "remote", "status": "succeeded",
+    })
+
+    pending = store.mark_kb_sync_object_pending_delete("kb/doc/v1.md")
+    assert pending["status"] == "pending_delete"
+    recovered = DocFlowStore(str(tmp_path / "docflow.sqlite3"))
+    assert recovered.list_kb_sync_objects()[0]["status"] == "pending_delete"
+
+    restored = recovered.resolve_kb_sync_object_delete("kb/doc/v1.md", deleted=False)
+    assert restored["status"] == "succeeded"
+    marked_again = recovered.mark_kb_sync_object_pending_delete("kb/doc/v1.md")
+    assert marked_again["status"] == "pending_delete"
+    confirmed = recovered.resolve_kb_sync_object_delete("kb/doc/v1.md", deleted=True)
+    assert confirmed["status"] == "pending_delete"
+
+
 def test_sync_registers_current_version_then_removes_old_version(tmp_path):
     store = DocFlowStore(str(tmp_path / "docflow.sqlite3"))
     catalog = Catalog()

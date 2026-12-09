@@ -4,6 +4,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Folder, FolderOpened, Document, ArrowRight, Upload, Delete, RefreshLeft } from '@element-plus/icons-vue'
 import LibraryVersionPanel from './LibraryVersionPanel.vue'
 import MediaPackageLibrary from './MediaPackageLibrary.vue'
+import { apiFetch, apiUrl } from '../api.js'
 
 const emit = defineEmits(['edit', 'new-version', 'changed', 'import', 'scan'])
 const folders = [{ key: '', label: '全部文件' }, { key: 'media', label: '媒体文档' }, { key: 'media_packages', label: '媒体包管理' }, { key: 'knowledge_base', label: '知识库原文' }]
@@ -24,7 +25,7 @@ const category = computed(() => filters.deleted ? '回收站' : folders.find(f =
 const version = computed(() => selected.value?.versions.find(v => v.version_id === versionId.value))
 let sequence = 0
 async function request(path, options) {
-  const response = await fetch(path, { cache: 'no-store', ...options })
+  const response = await apiFetch(path, { cache: 'no-store', ...options })
   const data = await response.json()
   if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `请求失败（${response.status}）`)
   return data
@@ -168,7 +169,7 @@ onUnmounted(() => { sequence++; removeEventListener('popstate', restoreQuery) })
         <el-table-column label="健康状态" width="125"><template #default="{ row }"><el-tag :type="['pending_review', 'scan_error', 'conflict', 'extraction_failed'].includes(row.health) ? 'warning' : 'info'" effect="plain">{{ healthLabel(row.health) }}</el-tag></template></el-table-column>
         <el-table-column label="发布状态（台账）" min-width="155"><template #default="{ row }"><el-tag :type="row.deleted ? 'warning' : row.published_version_id ? 'success' : 'info'" effect="plain">{{ row.deleted ? '已删除 · 非发布确认' : published(row) }}</el-tag><small v-if="row.deleted" class="library-cell-sub">云端状态需在同步页核对</small><small v-else-if="row.published_version_id && row.published_version_id !== row.current.version_id" class="library-cell-sub">新录入尚未替换旧发布</small></template></el-table-column>
         <el-table-column label="最近录入" min-width="180"><template #default="{ row }">{{ stamp(row.created_at) }}</template></el-table-column>
-        <el-table-column label="操作" width="280" fixed="right"><template #default="{ row }"><div class="library-row-actions"><el-button v-if="row.deleted" link type="primary" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click.stop="changeDeletion(row, true)"><el-icon><RefreshLeft /></el-icon>恢复文件</el-button><template v-else><el-button link type="primary" @click.stop="open(row)">打开</el-button><el-button v-if="row.current.archive_url" link type="primary" tag="a" :href="row.current.archive_url">{{ row.kind === 'media' ? '下载媒体包' : '下载正文' }}</el-button><el-button v-if="row.kind === 'knowledge_base'" link @click.stop="emit('scan', row.current.knowledge_document)">扫描</el-button><el-button v-if="row.kind === 'media' && row.health === 'pending_review'" link type="success" :loading="approving === row.id" @click.stop="approve(row)">确认此版</el-button><el-button link type="danger" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click.stop="changeDeletion(row)">删除</el-button></template></div></template></el-table-column>
+        <el-table-column label="操作" width="280" fixed="right"><template #default="{ row }"><div class="library-row-actions"><el-button v-if="row.deleted" link type="primary" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click.stop="changeDeletion(row, true)"><el-icon><RefreshLeft /></el-icon>恢复文件</el-button><template v-else><el-button link type="primary" @click.stop="open(row)">打开</el-button><el-button v-if="row.current.archive_url" link type="primary" tag="a" :href="apiUrl(row.current.archive_url)">{{ row.kind === 'media' ? '下载媒体包' : '下载正文' }}</el-button><el-button v-if="row.kind === 'knowledge_base'" link @click.stop="emit('scan', row.current.knowledge_document)">扫描</el-button><el-button v-if="row.kind === 'media' && row.health === 'pending_review'" link type="success" :loading="approving === row.id" @click.stop="approve(row)">确认此版</el-button><el-button link type="danger" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click.stop="changeDeletion(row)">删除</el-button></template></div></template></el-table-column>
       </el-table>
       <footer class="library-footer"><span>时间按浏览器时区显示 · {{ Intl.DateTimeFormat().resolvedOptions().timeZone }} · {{ result.database }}</span><el-pagination v-model:current-page="filters.page" :page-size="15" :total="result.total" layout="prev, pager, next" @current-change="reload()" /></footer>
       </template>

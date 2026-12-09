@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { apiFetch } from '../api.js'
 
 const emit = defineEmits(['changed'])
 const statuses = { active: '有效', historical: '历史', superseded: '已被替代', retracted: '已删除 / 撤回' }
@@ -15,7 +16,7 @@ let listSequence = 0, sourceSequence = 0, sourceListSequence = 0
 const rules = Object.fromEntries(['subject', 'predicate', 'object', 'quote', 'reason'].map(key => [key, [{ required: true, whitespace: true, message: '请填写此项', trigger: 'blur' }]]))
 rules.doc_id = [{ required: true, message: '请选择来源文档', trigger: 'change' }]
 async function request(path, options = {}) {
-  const response = await fetch(path, { cache: 'no-store', ...options, headers: { 'Content-Type': 'application/json', ...options.headers } })
+  const response = await apiFetch(path, { cache: 'no-store', ...options, headers: { 'Content-Type': 'application/json', ...options.headers } })
   const data = await response.json()
   if (!response.ok) {
     const message = Array.isArray(data.detail) ? data.detail.map(item => item.msg).join('；') : data.detail

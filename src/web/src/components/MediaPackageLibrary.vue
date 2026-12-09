@@ -2,6 +2,7 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Download, Document, Delete, RefreshLeft } from '@element-plus/icons-vue'
+import { apiFetch, apiUrl } from '../api.js'
 const props = defineProps({ deleted: Boolean })
 const emit = defineEmits(['open', 'changed'])
 const query = new URLSearchParams(location.search)
@@ -22,7 +23,7 @@ async function reload(reset = false) {
   const token = ++sequence
   busy.value = true; error.value = ''; remember()
   try {
-    const response = await fetch(`/api/files/media-packages?${new URLSearchParams({ search: search.value, page: page.value, deleted: props.deleted })}`, { cache: 'no-store' })
+    const response = await apiFetch(`/api/files/media-packages?${new URLSearchParams({ search: search.value, page: page.value, deleted: props.deleted })}`, { cache: 'no-store' })
     const data = await response.json()
     if (!response.ok) throw new Error(data.detail || '媒体包加载失败')
     if (token !== sequence) return
@@ -37,7 +38,7 @@ async function changeDeletion(row, restore = false) {
   changing.value = row.id
   try {
     await ElMessageBox.confirm(restore ? `恢复“${row.filename}”？只恢复该版本包的管理入口，不新增版本、不改变审核或发布状态。` : `将“${row.filename}”移入媒体包回收站？只删除该版本包的管理入口，原文、其他版本包和已发布的云端副本不受影响；可在回收站恢复，不立即清除包内容或 TOS 对象。`, restore ? '恢复媒体包' : '删除媒体包', { type: 'warning', confirmButtonText: restore ? '确认恢复' : '移入回收站', cancelButtonText: '取消' })
-    const response = await fetch(`/api/files/media-packages/${encodeURIComponent(row.document_id)}/${encodeURIComponent(row.version_id)}${restore ? '/restore' : ''}`, { method: restore ? 'POST' : 'DELETE' })
+    const response = await apiFetch(`/api/files/media-packages/${encodeURIComponent(row.document_id)}/${encodeURIComponent(row.version_id)}${restore ? '/restore' : ''}`, { method: restore ? 'POST' : 'DELETE' })
     const data = await response.json()
     if (!response.ok) throw new Error(data.detail || '媒体包操作失败')
     await reload(); emit('changed')
@@ -61,7 +62,7 @@ onUnmounted(() => { sequence++; removeEventListener('popstate', restoreQuery) })
       <el-table-column label="媒体包 / 原文" min-width="260"><template #default="{ row }"><div class="package-name"><el-icon><Document /></el-icon><div><b :title="row.filename">{{ row.filename }}</b><small :title="row.source_filename">原文：{{ row.source_filename }}</small><small>{{ row.storage === 'database' ? '数据库' : row.storage === 'tos' ? 'TOS' : '包未生成' }} · {{ row.storage !== 'missing' ? size(row.size_bytes) : '请检查处理记录' }} · {{ new Date(row.created_at).toLocaleString('zh-CN', { hour12: false }) }}</small></div></div></template></el-table-column>
       <el-table-column label="版本" width="80"><template #default="{ row }"><b>v{{ row.version_number }}</b><small class="package-sub">{{ row.is_current ? '最新录入' : '历史版本' }}</small></template></el-table-column>
       <el-table-column :label="deleted ? '移除原因' : '审核状态'" :width="deleted ? 210 : 180"><template #default="{ row }"><template v-if="deleted"><el-tag type="info" effect="plain">{{ row.can_restore ? '媒体包已删除' : '原文件 / 版本已移除' }}</el-tag><small class="package-sub">{{ row.removal_reason }}</small></template><el-tag v-else :type="row.health === 'pending_review' ? 'warning' : 'info'" effect="plain">{{ states[row.health] || row.health }}</el-tag></template></el-table-column>
-      <el-table-column label="操作" :width="deleted ? 230 : 275" fixed="right"><template #default="{ row }"><div class="package-actions"><el-button tag="a" :href="row.download_url || undefined" :disabled="!row.download_url" type="primary" plain size="small"><el-icon><Download /></el-icon>{{ deleted ? '下载留存包' : '下载包' }}</el-button><template v-if="!deleted"><el-button size="small" @click="emit('open', row)">查看版本</el-button><el-button type="danger" plain size="small" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click="changeDeletion(row)"><el-icon><Delete /></el-icon>删除</el-button></template><el-button v-else-if="row.can_restore" size="small" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click="changeDeletion(row, true)"><el-icon><RefreshLeft /></el-icon>恢复包</el-button></div></template></el-table-column>
+      <el-table-column label="操作" :width="deleted ? 230 : 275" fixed="right"><template #default="{ row }"><div class="package-actions"><el-button tag="a" :href="apiUrl(row.download_url) || undefined" :disabled="!row.download_url" type="primary" plain size="small"><el-icon><Download /></el-icon>{{ deleted ? '下载留存包' : '下载包' }}</el-button><template v-if="!deleted"><el-button size="small" @click="emit('open', row)">查看版本</el-button><el-button type="danger" plain size="small" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click="changeDeletion(row)"><el-icon><Delete /></el-icon>删除</el-button></template><el-button v-else-if="row.can_restore" size="small" :loading="changing === row.id" :disabled="!!changing && changing !== row.id" @click="changeDeletion(row, true)"><el-icon><RefreshLeft /></el-icon>恢复包</el-button></div></template></el-table-column>
     </el-table>
     <footer><span>{{ deleted ? '留存不等于对外可用，不自动恢复原文件或发布' : '单独管理版本包，不连带删除原文或其他版本' }}</span><el-pagination v-model:current-page="page" :total="result.total" :page-size="15" layout="prev, pager, next" @current-change="reload()" /></footer>
   </section>

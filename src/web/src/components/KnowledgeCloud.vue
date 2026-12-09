@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
+import { apiFetch } from '../api.js'
 
 const cloud = ref({ connected: false, items: [], total: 0 })
 const loading = ref(false)
@@ -14,7 +15,7 @@ const pageSize = 20
 let listSequence = 0
 
 async function request(url, options = {}) {
-  const response = await fetch(url, { cache: 'no-store', ...options })
+  const response = await apiFetch(url, { cache: 'no-store', ...options })
   const data = await response.json()
   if (!response.ok) throw new Error(data.detail || `请求失败：${response.status}`)
   return data

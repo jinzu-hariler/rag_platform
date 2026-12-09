@@ -101,6 +101,52 @@ def test_screen_exposes_document_crud_and_dashboard(tmp_path: Path) -> None:
     assert restored.json()["lifecycle"] == "active"
 
 
+def test_deleted_document_hides_claims_and_restore_preserves_them(tmp_path: Path) -> None:
+    source = Path(__file__).resolve().parents[1] / "docs" / "声明台账是什么.md"
+    content = source.read_text(encoding="utf-8")
+    quote = next(line.strip() for line in content.splitlines() if line.strip() and len(line.strip()) > 12)
+    app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
+    client = TestClient(app)
+    created = client.post("/api/documents", json={
+        "relative_path": source.name,
+        "content": content,
+    })
+    assert created.status_code == 201, created.text
+    doc_id = created.json()["doc_id"]
+    claim = client.post("/api/claims", json={
+        "doc_id": doc_id,
+        "version_id": f"{doc_id}:v1",
+        "subject": "声明台账",
+        "predicate": "说明",
+        "object": "事实声明与原文的关系",
+        "quote": quote,
+        "reason": "使用仓库中的真实 Markdown 验证文件生命周期",
+    })
+    assert claim.status_code == 201, claim.text
+    original_claim = claim.json()["claim"]
+    preflight = app.state.context.check_upload_conflicts(doc_id)
+    assert preflight["status"] == "completed"
+    assert preflight["scan_run_id"] is None
+    assert app.state.context.scan_state()["run_id"] is None
+    assert client.get("/api/claims").json()["total"] == 1
+    assert client.get("/api/dashboard").json()["claims_total"] == 1
+
+    deleted = client.delete(f"/api/documents/{doc_id}")
+    assert deleted.status_code == 200, deleted.text
+    assert client.get("/api/claims").json()["total"] == 0
+    dashboard = client.get("/api/dashboard").json()
+    assert dashboard["documents_total"] == 0
+    assert dashboard["claims_total"] == 0
+
+    restored = client.post(f"/api/documents/{doc_id}/restore")
+    assert restored.status_code == 200, restored.text
+    visible = client.get("/api/claims").json()
+    assert visible["total"] == 1
+    assert visible["items"][0]["claim_id"] == original_claim["claim_id"]
+    assert visible["items"][0]["lifecycle_status"] == original_claim["lifecycle_status"]
+    assert client.get("/api/dashboard").json()["claims_total"] == 1
+
+
 def test_create_document_without_extension_defaults_to_markdown(tmp_path: Path) -> None:
     app = create_app(tmp_path / "original", tmp_path / "catalog.sqlite3")
     client = TestClient(app)
@@ -116,7 +162,7 @@ def test_create_document_without_extension_defaults_to_markdown(tmp_path: Path) 
     assert app.state.context.catalog.read(response.json()["doc_id"]) == "这是一个没有手写扩展名的测试文档。"
 
 
-def test_docflow_knowledge_upload_writes_canonical_markdown_and_waits_for_manual_scan(tmp_path: Path, monkeypatch) -> None:
+def test_docflow_knowledge_upload_writes_canonical_markdown_and_flags_preflight_needed(tmp_path: Path, monkeypatch) -> None:
     app = create_app(tmp_path / "original_knowledge", tmp_path / "catalog.sqlite3")
     context = app.state.context
     queued = []
@@ -193,7 +239,7 @@ def test_docflow_knowledge_upload_writes_canonical_markdown_and_waits_for_manual
     assert app.state.context.catalog.get(payload["document_id"]).metadata["maintenance_status"] == "unscanned"
 
 
-def test_async_knowledge_upload_returns_atomic_claims_and_waits_for_manual_scan(tmp_path: Path, monkeypatch) -> None:
+def test_async_knowledge_upload_runs_conflict_preflight_without_health_scan(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DOCFLOW_DATABASE_URL", str(tmp_path / "docflow.sqlite3"))
 
     class Agent:
@@ -212,6 +258,11 @@ def test_async_knowledge_upload_returns_atomic_claims_and_waits_for_manual_scan(
     monkeypatch.setattr(screen_module.OpenAICompatibleClient, "from_environment", lambda _env: Agent())
     app = create_app(tmp_path / "original_knowledge", tmp_path / "catalog.sqlite3", tmp_path / "missing.env")
     app.state.context.queue_documents_scan = lambda doc_ids: {"mode": "document_scan_queued", "queued": len(doc_ids)}
+    checks = []
+    app.state.context.check_upload_conflicts = lambda doc_id: checks.append(doc_id) or {
+        "status": "completed", "document_id": doc_id, "version_id": f"{doc_id}:v1",
+        "pending_review_count": 0, "scan_run_id": None,
+    }
     monkeypatch.setattr(
         screen_module, "_upload_knowledge_raw_tos",
         lambda _name, _content, _doc_id, _version: {
@@ -235,16 +286,19 @@ def test_async_knowledge_upload_returns_atomic_claims_and_waits_for_manual_scan(
     job_id = response.json()["job_id"]
     for _ in range(100):
         job = client.get(f"/api/docflow/jobs/{job_id}").json()
-        if job["status"] != "running":
+        if job["status"] not in {"queued", "running"}:
             break
         time.sleep(0.01)
 
     assert job["status"] == "completed"
+    assert job["result"]["health_check"]["scan_run_id"] is None
+    assert checks == [job["result"]["document_id"]]
+    assert app.state.context.scan_state()["run_id"] is None
     assert job["result"]["processing"]["extraction"]["status"] == "succeeded"
     assert job["result"]["knowledge_base"]["fast_match_ready"] is True
     assert job["result"]["extracted_fields"]
     assert job["result"]["extracted_fields"][0]["evidence"] == "品牌发布广告活动。"
-    assert job["result"]["scan"]["mode"] == "awaiting_manual_scan"
+    assert job["result"]["scan"]["mode"] == "upload_preflight"
     assert client.get("/api/reviews").json()["total"] == 0
     assert job["result"]["processing"]["tos_upload"]["uri"] is None
     assert job["result"]["processing"]["tos_upload"]["status"] == "uploading"

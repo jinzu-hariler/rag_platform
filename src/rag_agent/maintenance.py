@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from .catalog import LocalDocumentCatalog, utc_now
+from .catalog import ConcurrentModificationError, LocalDocumentCatalog, utc_now
 from .database import Database, DatabaseConnection
 from .document_match import document_body, normalized_body
 from .knowledge_health import needs_health_scan, recall_body_reviews
@@ -1061,6 +1061,7 @@ class MaintenanceStore:
         doc_id: str | None = None,
         lifecycle_status: str | None = None,
         verification_status: str | None = None,
+        include_deleted_documents: bool = False,
         limit: int = 1000,
     ) -> list[ClaimRecord]:
         conditions: list[str] = []
@@ -1078,6 +1079,8 @@ class MaintenanceStore:
                 raise ValueError("invalid verification status")
             conditions.append("c.verification_status = ?")
             values.append(verification_status)
+        if not include_deleted_documents:
+            conditions.append("d.lifecycle <> 'deleted'")
         if lifecycle_status is None:
             # Retracted extraction output remains in the audit history but is
             # excluded from normal ledger and retrieval views.
@@ -2696,7 +2699,97 @@ class MaintenancePipeline:
         pending, uncertain = self._classify_pairs(pairs)
         return {"candidate_pairs": len(pairs), "pending_reviews": pending}
 
-    def _classify_pairs(self, pairs: list[dict[str, Any]]) -> tuple[int, dict[str, str]]:
+    def preflight_knowledge_upload(self, doc_id: str) -> dict[str, Any]:
+        """Check a just-uploaded knowledge version without creating a scan run."""
+        record = self.catalog.get(doc_id)
+        if record.lifecycle != "active":
+            raise ClaimExtractionError("待检查文档已删除，不能完成上传预检")
+        version_id = f"{doc_id}:v{record.version}"
+        body = self.catalog.read_version(version_id)
+        body_review_count = recall_body_reviews(self.catalog, self.store, record, body)
+        claims = [claim for claim in self.store.list_claims(doc_id=doc_id, limit=10000)
+                  if claim.version_id == version_id and claim.lifecycle_status == "active"]
+        if not claims and document_body(body).strip():
+            raise ClaimExtractionError("没有可用于冲突校验的有效事实声明")
+
+        pairs: list[dict[str, Any]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        for claim in claims:
+            new_text = _claim_comparison_text(claim)
+            candidates = []
+            for old in self.store.comparison_candidates(claim):
+                if (old.claim_id == claim.claim_id or old.doc_id == doc_id
+                        or old.document_lifecycle == "deleted" or not self._is_comparison_candidate(old)
+                        or not _relation_candidate(claim, old)):
+                    continue
+                key = tuple(sorted((claim.claim_id, old.claim_id)))
+                if key in seen_pairs:
+                    continue
+                score = _similarity(new_text, _claim_comparison_text(old))
+                if score >= 0.12:
+                    candidates.append((score, old))
+            for score, old in sorted(candidates, key=lambda item: (-item[0], item[1].claim_id))[:5]:
+                key = tuple(sorted((claim.claim_id, old.claim_id)))
+                seen_pairs.add(key)
+                pairs.append({
+                    "pair_id": f"preflight_{len(pairs) + 1}",
+                    "candidate_score": round(score, 4),
+                    "new": self._claim_payload(claim),
+                    "existing": self._claim_payload(old),
+                })
+        _pending, uncertain = self._classify_pairs(pairs, allow_supersession=False)
+        for claim_id, reason in uncertain.items():
+            self.store._create_review(
+                task_type="claim", claim_id=claim_id, other_claim_id=None,
+                proposed_relation=None, effective_at=None, confidence=0.0, reason=reason,
+            )
+        current = self.catalog.get(doc_id)
+        if current.version != record.version or current.lifecycle != "active":
+            raise ConcurrentModificationError("预检过程中上传版本已变化，请重新提交检查")
+        pending_details = self.store.pending_review_details(limit=100000, version_id=version_id)
+        pending_count = len(pending_details)
+        duplicate = current.metadata.get("article_duplicate_version") == record.version
+        decision = "pending_review" if pending_count else "duplicate" if duplicate else "clear"
+        from .workflow import _document_labels
+        from .knowledge_health import HEALTH_SCAN_REVISION
+
+        labels, _, pending_details = _document_labels(
+            self.store, doc_id, "upload_preflight", {**current.metadata, "version": record.version},
+        )
+        metadata = {
+            **current.metadata,
+            "upload_preflight_version": record.version,
+            "upload_preflight_status": decision,
+            "upload_preflight_at": utc_now(),
+            "upload_preflight_candidate_pairs": len(pairs),
+            "upload_preflight_body_reviews": body_review_count,
+            "maintenance_version": record.version,
+            "maintenance_attempted_version": record.version,
+            "maintenance_health_revision": HEALTH_SCAN_REVISION,
+            "maintenance_scanned_at": utc_now(),
+            "maintenance_run_id": None,
+            "maintenance_labels": labels,
+            "maintenance_gate": "pending_review" if pending_count else "blocked" if "duplicate" in labels else "ready",
+            "maintenance_status": "pending_review" if pending_count else "duplicate" if "duplicate" in labels else "normal",
+            "pending_review_count": pending_count,
+        }
+        metadata.pop("maintenance_needs_scan", None)
+        metadata.pop("maintenance_error", None)
+        self.catalog.update_metadata(doc_id, metadata, expected_version=record.version)
+        return {
+            "status": "completed",
+            "document_id": doc_id,
+            "version_id": version_id,
+            "claim_count": len(claims),
+            "candidate_pairs": len(pairs),
+            "pending_review_count": pending_count,
+            "body_review_count": body_review_count,
+            "decision": decision,
+            "duplicate": duplicate,
+            "scan_run_id": None,
+        }
+
+    def _classify_pairs(self, pairs: list[dict[str, Any]], *, allow_supersession: bool = True) -> tuple[int, dict[str, str]]:
         pending_count = 0
         uncertain_claims: dict[str, str] = {}
         if not pairs:
@@ -2747,7 +2840,7 @@ class MaintenancePipeline:
             old_id = pair["existing"]["claim_id"]
             effective_at = _normalize_date(result.get("effective_at"), "effective_at")
             explicit = result.get("explicit_supersession") is True
-            if relation == "supersedes" and explicit and confidence >= 0.9 and effective_at:
+            if allow_supersession and relation == "supersedes" and explicit and confidence >= 0.9 and effective_at:
                 self.store.add_relation(new_id, old_id, relation, float(confidence), reason)
                 with self.store._connect() as connection:
                     old_end = (date.fromisoformat(effective_at) - timedelta(days=1)).isoformat()

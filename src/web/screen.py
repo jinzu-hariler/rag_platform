@@ -10,13 +10,13 @@ import threading
 import time
 import urllib.parse
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from web.file_management import router as file_router, archive_response
 from web.file_library import router as library_router
@@ -665,7 +665,7 @@ class ScreenContext:
         """Return a readable semantic diff for one source document."""
 
         record = self.catalog.get(doc_id)
-        claims = self.store.list_claims(doc_id=doc_id, limit=10000)
+        claims = self.store.list_claims(doc_id=doc_id, include_deleted_documents=True, limit=10000)
         items: list[dict[str, Any]] = []
         relation_keys: set[tuple[str, str]] = set()
         for claim in claims:
@@ -939,13 +939,37 @@ class ScreenContext:
                 raise ValueError("只有活跃文档可以扫描")
         return self._queue_scan(full_scan=False, document_ids=doc_ids)
 
+    def check_upload_conflicts(self, doc_id: str) -> dict[str, Any]:
+        result = MaintenancePipeline(
+            self.catalog, self.store, _ScanAgent(self.env_file),
+        ).preflight_knowledge_upload(doc_id)
+        self.cache.clear()
+        return result
+
     def ingest_knowledge_upload(self, filename: str, content: bytes, *, parsed_text: str | None = None, **identity) -> dict[str, Any]:
         text = knowledge_text(filename, content) if parsed_text is None else parsed_text
-        return self.ingest_knowledge_markdown(
+        result = self.ingest_knowledge_markdown(
             knowledge_filename(filename), text, process_now=True,
             original_source=(filename, content),
             **identity,
         )
+        if not result.get("reused_existing_version"):
+            try:
+                extraction = result.get("processing", {}).get("extraction", {})
+                if extraction.get("status") == "failed":
+                    raise DocFlowError(extraction.get("error") or "事实抽取失败，已保留原件，请重试")
+                result["health_check"] = self.check_upload_conflicts(result["document_id"])
+            except Exception as exc:
+                record = self.catalog.get(result["document_id"])
+                if f"{record.doc_id}:v{record.version}" == result["version_id"]:
+                    self.catalog.update_metadata(record.doc_id, {
+                        **record.metadata, "upload_preflight_status": "failed",
+                        "maintenance_gate": "blocked", "maintenance_error": friendly_docflow_error(exc),
+                    }, expected_version=record.version)
+                raise
+            result["scan"] = {"mode": "upload_preflight", "queued": 0}
+            result["knowledge_document"] = _document_json(self.catalog.get(result["document_id"]))
+        return result
 
     def ingest_knowledge_markdown(
         self,
@@ -968,7 +992,10 @@ class ScreenContext:
                             expected_version_id=expected_version_id)
         record = saved["record"]
         metadata = dict(record.metadata)
-        if saved["reuse"]:
+        if saved["reuse"] and (
+            not process_now or saved["reuse"]["version"] != record.version
+            or metadata.get("upload_preflight_status") != "failed"
+        ):
             version = saved["reuse"]
             return {
                 "document_id": record.doc_id, "version_id": version["version_id"], "version_number": version["version"],
@@ -1080,7 +1107,8 @@ class ScreenContext:
             "document_id": record.doc_id,
             "version_id": f"{record.doc_id}:v{record.version}",
             "version_number": record.version,
-            "created_new_version": True,
+            "created_new_version": not bool(saved["reuse"]),
+            "reprocessed_existing_version": bool(saved["reuse"]),
             "filename": safe_name,
             "record_source": "knowledge_base", "knowledge_document": _document_json(record),
             "relative_path": record.relative_path,
@@ -1267,6 +1295,14 @@ def create_app(
     app.state.docflow_lifecycle_worker_started = False
     app.state.docflow_kb_sync_lock = threading.Lock()
     app.state.docflow_kb_sync_worker_started = False
+    try:
+        upload_workers = max(1, min(8, int(os.environ.get("DOCFLOW_UPLOAD_WORKERS", "3"))))
+    except ValueError:
+        upload_workers = 3
+    app.state.docflow_upload_executor = ThreadPoolExecutor(
+        max_workers=upload_workers, thread_name_prefix="docflow-upload",
+    )
+    app.state.docflow_upload_slots = threading.BoundedSemaphore(upload_workers * 4)
 
     @app.exception_handler(IdentityChoiceRequired)
     def identity_choice_error(_request, exc):
@@ -1275,12 +1311,20 @@ def create_app(
     @app.exception_handler(ConcurrentModificationError)
     def identity_changed_error(_request, exc):
         return JSONResponse(status_code=409, content={"detail": str(exc)})
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    allowed_origins = [
+        origin.strip().rstrip("/")
+        for origin in os.environ.get("SCREEN_ALLOWED_ORIGINS", "").split(",")
+        if origin.strip()
+    ]
+    app.state.allowed_origins = allowed_origins
+    if allowed_origins:
+        from fastapi.middleware.cors import CORSMiddleware
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=allowed_origins,
+            allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+            allow_headers=["Content-Type", "If-Match", "If-None-Match"],
+        )
 
     @app.on_event("startup")
     def start_docflow_lifecycle_worker() -> None:
@@ -1316,6 +1360,10 @@ def create_app(
                         pass
 
             threading.Thread(target=knowledge_sync_loop, name="docflow-kb-sync", daemon=True).start()
+
+    @app.on_event("shutdown")
+    def stop_docflow_upload_workers() -> None:
+        app.state.docflow_upload_executor.shutdown(wait=False, cancel_futures=True)
 
     def _run_kb_sync() -> dict[str, Any]:
         if not app.state.docflow_kb_sync_lock.acquire(blocking=False):
@@ -1452,6 +1500,8 @@ def create_app(
     ) -> dict[str, Any]:
         content_hash = None
         reservation_transferred = False
+        upload_slot_acquired = False
+        upload_slot_transferred = False
         try:
             content = file.file.read(20 * 1024 * 1024 + 1)
             if not content:
@@ -1459,6 +1509,9 @@ def create_app(
             if len(content) > MAX_UPLOAD_BYTES:
                 raise DocFlowError("单个文件不能超过 20 MB")
             content_hash = _reserve_docflow_upload(content)
+            if not app.state.docflow_upload_slots.acquire(blocking=False):
+                raise HTTPException(status_code=429, detail="上传队列已满，请稍后重试")
+            upload_slot_acquired = True
             job_id = uuid.uuid4().hex
             filename = file.filename or "upload.bin"
             selected_route = app.state.docflow._route(
@@ -1470,24 +1523,31 @@ def create_app(
             parsed_text = None
             if "knowledge_base" in selected_route.get("targets", []):
                 plan, parsed_text = _knowledge_preflight(filename, content, identity)
-                if plan["reuse"] and selected_route.get("targets") == ["knowledge_base"]:
+                if (plan["reuse"] and selected_route.get("targets") == ["knowledge_base"]
+                        and (plan["reuse"]["version"] != plan["record"].version
+                             or plan["record"].metadata.get("upload_preflight_status") != "failed")):
                     return {"status": "completed", "result": ctx().ingest_knowledge_upload(filename, content, parsed_text=parsed_text, **identity)}
             if "media" in selected_route.get("targets", []):
                 _media_duplicate_preflight(content)
             queued = runs.create(
                 job_id, filename=filename, source_asset=ctx().catalog.assets.put(content),
+                request={"target": target, "media_id": media_id,
+                         "version_of_document_id": version_of_document_id,
+                         "knowledge_as_independent": knowledge_as_independent,
+                         "expected_version_id": expected_version_id},
                 progress={"stage": "queued", "label": "已进入处理队列", "percent": 1},
             )
 
             def worker() -> None:
                 try:
+                    runs.update(job_id, status="running")
                     if selected_route.get("targets") == ["knowledge_base"]:
                         runs.update(
                             job_id,
-                            progress={"stage": "extracting", "label": "DeepSeek 正在抽取字段与声明", "percent": 20},
+                            progress={"stage": "extracting", "label": "正在解析文档并抽取事实声明", "percent": 20},
                         )
                         result = ctx().ingest_knowledge_upload(filename, content, parsed_text=parsed_text, **identity)
-                        runs.update(job_id, status="completed", progress={"stage": "completed", "label": "粗提取完成，等待手动扫描", "percent": 100}, result=result)
+                        runs.update(job_id, status="completed", progress={"stage": "completed", "label": "上传预检完成", "percent": 100}, result=result)
                         return
                     result = app.state.docflow.process_bytes(
                         content,
@@ -1504,10 +1564,16 @@ def create_app(
                     runs.update(job_id, status="failed", progress={"stage": "failed", "label": "处理失败", "percent": 100}, error=friendly_docflow_error(exc))
                 finally:
                     _release_docflow_upload(content_hash)
+                    app.state.docflow_upload_slots.release()
 
-            threading.Thread(target=worker, name=f"docflow-{job_id[:8]}", daemon=True).start()
+            try:
+                app.state.docflow_upload_executor.submit(worker)
+            except RuntimeError as exc:
+                runs.update(job_id, status="failed", error="上传 worker 当前不可用，请重试")
+                raise HTTPException(status_code=503, detail="上传 worker 当前不可用，请重试") from exc
             reservation_transferred = True
-            return {"job_id": job_id, "status": "running", "progress": queued["progress"]}
+            upload_slot_transferred = True
+            return {"job_id": job_id, "status": "queued", "progress": queued["progress"]}
         except (IdentityChoiceRequired, ConcurrentModificationError):
             raise
         except DocFlowDuplicateError as exc:
@@ -1517,6 +1583,8 @@ def create_app(
         finally:
             if not reservation_transferred:
                 _release_docflow_upload(content_hash)
+            if upload_slot_acquired and not upload_slot_transferred:
+                app.state.docflow_upload_slots.release()
 
     @app.post("/api/docflow/documents/{document_id}/versions/{version_id}/restore-cloud", dependencies=[Depends(same_origin)])
     def restore_docflow_cloud(document_id: str, version_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
@@ -1531,6 +1599,23 @@ def create_app(
             raise HTTPException(409, detail=exc.detail()) from exc
         finally:
             _release_docflow_upload(reservation)
+
+    @app.get("/api/docflow/jobs")
+    def list_processing_jobs(limit: int = Query(default=30, ge=1, le=100)) -> dict[str, Any]:
+        return {"items": runs.list(limit)}
+
+    @app.post("/api/docflow/jobs/{job_id}/retry", dependencies=[Depends(same_origin)], status_code=202)
+    def retry_processing_job(job_id: str) -> dict[str, Any]:
+        import io
+        job = runs.get(job_id)
+        if not job:
+            raise HTTPException(404, "找不到该处理任务")
+        if job["status"] != "failed" or not job.get("request"):
+            raise HTTPException(409, "只有保留了上传参数的失败任务可以重试")
+        content = ctx().catalog.assets.read(job["source_asset"])
+        return create_docflow_job_async(
+            file=UploadFile(filename=job["filename"], file=io.BytesIO(content)), **job["request"],
+        )
 
     @app.get("/api/docflow/jobs/{job_id}")
     def get_docflow_job(job_id: str) -> dict[str, Any]:
@@ -1803,9 +1888,12 @@ def create_app(
             if cached is not None:
                 return cached
         documents = ctx().catalog.list()
+        visible_documents = [record for record in documents if record.lifecycle == "active"]
+        current_versions = {record.doc_id: f"{record.doc_id}:v{record.version}" for record in visible_documents}
         claims = [
             claim for claim in ctx().store.list_claims(limit=100000)
-            if not _is_placeholder_claim(claim)
+            if (not _is_placeholder_claim(claim) and claim.lifecycle_status == "active"
+                and current_versions.get(claim.doc_id) == claim.version_id)
         ]
         pending = ctx().visible_conflict_reviews()
         conflict_doc_ids = {
@@ -1815,19 +1903,18 @@ def create_app(
         }
         category_counts = Counter(
             (record.metadata.get("category") or category_for(record.name))
-            for record in documents
-            if record.lifecycle != "deleted"
+            for record in visible_documents
         )
         lifecycle_counts = Counter(record.lifecycle for record in documents)
         claim_status_counts = Counter(claim.verification_status for claim in claims)
         label_counts: Counter[str] = Counter()
-        for record in documents:
+        for record in visible_documents:
             for label in record.metadata.get("maintenance_labels", []):
                 if label in {"pending_review", "claim_review"} and record.doc_id not in conflict_doc_ids:
                     continue
                 label_counts.update(["pending_review" if label == "claim_review" else label])
         response = {
-            "documents_total": len(documents),
+            "documents_total": len(visible_documents),
             "active_documents": lifecycle_counts.get("active", 0),
             "missing_documents": lifecycle_counts.get("missing", 0),
             "deleted_documents": lifecycle_counts.get("deleted", 0),

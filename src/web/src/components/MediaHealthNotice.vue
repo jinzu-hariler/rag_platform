@@ -1,5 +1,6 @@
 <script setup>
 import { onMounted, onUnmounted, ref, computed } from 'vue'
+import { apiFetch } from '../api.js'
 const props = defineProps({ result: Object })
 const emit = defineEmits(['review', 'packages'])
 const candidates = ref(props.result.candidates || []), state = ref('pending_review'), error = ref('')
@@ -10,7 +11,7 @@ let timer, stopped = false
 async function reload() {
   try {
     const { document_id: doc, version_id: version } = props.result
-    const responses = await Promise.all([fetch(`/api/docflow/candidates?${new URLSearchParams({ document_id: doc, version_id: version })}`, { cache: 'no-store' }), fetch(`/api/library/media/${encodeURIComponent(doc)}/${encodeURIComponent(version)}`, { cache: 'no-store' })])
+    const responses = await Promise.all([apiFetch(`/api/docflow/candidates?${new URLSearchParams({ document_id: doc, version_id: version })}`, { cache: 'no-store' }), apiFetch(`/api/library/media/${encodeURIComponent(doc)}/${encodeURIComponent(version)}`, { cache: 'no-store' })])
     if (responses.some(response => !response.ok)) throw new Error('审核状态暂时无法读取，请刷新重试')
     const [items, manifest] = await Promise.all(responses.map(response => response.json()))
     if (stopped) return

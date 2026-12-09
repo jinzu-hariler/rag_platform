@@ -47,7 +47,7 @@ def compare_bodies(left: str, right: str) -> dict:
     first, second = shingles(a), shingles(b)
     score = len(first & second) / max(1, min(len(first), len(second)))
     same = a == b
-    differences = list(difflib.unified_diff(left.splitlines(), right.splitlines(), n=2))[:100] if score >= .35 else []
+    differences = list(difflib.unified_diff(left.splitlines(), right.splitlines(), n=2))[:100]
     return {
         "algorithm": "body-shingles-v1", "score": round(score, 4),
         "relation": "content_duplicate" if same else "similar" if score >= .35 else "independent",

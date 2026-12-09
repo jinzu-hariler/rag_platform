@@ -15,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from rag_agent.document_identity import content_fingerprint
+from rag_agent.document_identity import IdentityChoiceRequired
 from rag_agent.knowledge_health import recall_body_reviews
 from rag_agent.llm import OpenAICompatibleClient
 from rag_agent.workflow import process_changed_documents
@@ -23,6 +24,8 @@ from web.screen import _ScanAgent, create_app
 ROOT = Path(__file__).resolve().parents[2]
 SAMPLES = Path(r"D:\notes_fosho\知识库文档\测试文档")
 OTHER = Path(r"D:\notes_fosho\知识库文档\新文档\original_knowledge\original_knowledge\广告行业标准与技术_程序化SChain验证提升供应路径可信度_26-09-15_17.md")
+PEACE_MOON = Path(r"D:\notes_fosho\知识库文档\新文档\original_knowledge\original_knowledge\中文品牌案例_中国平安中秋《同一片月光》项目_26-10-13_43.md")
+PEACE_MOON_REWRITE = Path(r"D:\notes_fosho\知识库文档\新文档\original_knowledge\original_knowledge\中文品牌案例_中国平安中秋项目以月光传递平安_26-10-13_43.md")
 
 
 @pytest.fixture
@@ -134,7 +137,7 @@ def wait_upload(client, response):
     assert response.status_code in {201, 202}, response.text
     job = response.json()
     until = time.monotonic() + 90
-    while job["status"] == "running" and time.monotonic() < until:
+    while job["status"] in {"queued", "running"} and time.monotonic() < until:
         time.sleep(.2)
         job = client.get(f"/api/docflow/jobs/{job['job_id']}").json()
     assert job["status"] == "completed", job
@@ -160,6 +163,29 @@ def test_exact_and_renamed_uploads_reuse_without_resetting_health(identity):
     with catalog.database.connect() as db:
         assert db.execute("SELECT count(*) AS n FROM document_uploads").fetchone()["n"] == 4
     assert client.get("/api/files").json()["total"] == 1
+
+
+def test_real_same_source_article_can_be_kept_independent(tmp_path, monkeypatch):
+    if not PEACE_MOON.is_file() or not PEACE_MOON_REWRITE.is_file():
+        pytest.skip("Requires the two actual China Ping An articles supplied by the user")
+    app = create_app(tmp_path / "no-source-folder", tmp_path / "platform.sqlite3", ROOT / ".env")
+    monkeypatch.setenv("TOS_ACCESS_KEY", "")
+    monkeypatch.setenv("TOS_SECRET_KEY", "")
+    client = TestClient(app)
+    first = ingest(app, PEACE_MOON)
+    response = upload(client, PEACE_MOON_REWRITE)
+    assert response.status_code == 409, response.text
+    candidate = next(
+        item for item in response.json()["detail"]["candidates"]
+        if item["document_id"] == first["document_id"]
+    )
+    assert candidate["can_append"] is False
+    assert "核心摘要" in candidate["diff"] or "关键要点" in candidate["diff"]
+
+    independent = upload(client, PEACE_MOON_REWRITE, knowledge_as_independent="true")
+    assert independent.status_code == 201, independent.text
+    assert independent.json()["document_id"] != first["document_id"]
+    assert len(app.state.context.catalog.list()) == 2
 
 
 def test_different_name_conflict_is_revision_candidate_and_confirmed_parent(identity):
@@ -204,8 +230,11 @@ def test_same_filename_does_not_force_unrelated_documents_together(identity):
         pytest.skip("Requires actual independent SChain article")
     first = ingest(app, source)
     other = OTHER.read_bytes()
+    response = upload(client, OTHER, filename=source.name, asynchronous=True)
+    assert response.status_code == 409
+    assert not response.json()["detail"]["candidates"][0]["can_append"]
     second = app.state.context.ingest_knowledge_markdown(source.name, other.decode("utf-8-sig"),
-                            original_source=(source.name, other))
+                            original_source=(source.name, other), independent=True)
     assert second["document_id"] != first["document_id"]
     assert second["version_number"] == 1
     assert client.get("/api/files").json()["total"] == 2
@@ -260,18 +289,24 @@ def test_real_json_reformat_reuses_but_date_metadata_change_stays_independent(id
     assert repeated["version_id"] == first["version_id"] and repeated["reused_existing_version"]
     payload["date"] = "26-12-22"
     changed = json.dumps(payload, ensure_ascii=False)
-    distinct = app.state.context.ingest_knowledge_markdown("仅元数据日期修改.md", changed)
+    with pytest.raises(IdentityChoiceRequired):
+        app.state.context.ingest_knowledge_markdown("仅元数据日期修改.md", changed)
+    distinct = app.state.context.ingest_knowledge_markdown("仅元数据日期修改.md", changed, independent=True)
     assert distinct["document_id"] != first["document_id"] and distinct["version_number"] == 1
     assert app.state.context.catalog.get(first["document_id"]).version == 1
 
 
-def test_real_similar_upload_without_target_does_not_need_confirmation(identity, monkeypatch):
+def test_real_similar_upload_requires_choice_before_accepting(identity, monkeypatch):
     app, client, (source, revised) = identity
     monkeypatch.setenv("OPENAI_API_KEY", "")
     first = ingest(app, source)
     response = upload(client, revised, asynchronous=True)
-    assert response.status_code == 202, response.text
-    second = wait_upload(client, response)
+    assert response.status_code == 409, response.text
+    candidate = response.json()["detail"]["candidates"][0]
+    assert candidate["document_id"] == first["document_id"]
+    assert candidate["numeric_difference"] and candidate["diff"]
+    assert app.state.context.catalog.get(first["document_id"]).version == 1
+    second = ingest(app, revised, independent=True)
     assert second["document_id"] != first["document_id"] and second["version_number"] == 1
 
 
@@ -284,7 +319,7 @@ def test_real_parent_date_diff_survives_cross_document_duplicate(identity, fast_
     payload = json.loads(revised.read_text(encoding="utf-8-sig"))
     payload["category"] += "（独立来源）"
     copy = context.ingest_knowledge_markdown("独立来源.md", json.dumps(payload, ensure_ascii=False))
-    first = ingest(app, source)
+    first = ingest(app, source, independent=True)
     second = ingest(app, revised, version_of_document_id=first["document_id"], expected_version_id=first["version_id"])
     doc = second["document_id"]
     with catalog.database.connect() as db:

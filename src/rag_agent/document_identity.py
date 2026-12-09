@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .catalog import ConcurrentModificationError, DocumentNotFoundError
 from .document_match import compare_bodies, document_body
+from .intake_lock import intake_lock
 
 _INTAKE_LOCK = threading.RLock()
 
@@ -68,6 +69,51 @@ def plan_upload(catalog, filename: str, text: str, *, source_sha256: str = "",
             if same_text and (not source_sha256 or same_source or Path(filename).suffix.lower() in {".md", ".txt"}):
                 return {"record": record, "reuse": version,
                         "reason": "原件完全一致" if same_source else "正文内容一致（忽略编码、换行及 JSON 排版）"}
+    if not target and not independent:
+        candidates = []
+        for candidate_record in records:
+            if candidate_record.metadata.get("ingest_source") in {"docflow_media", "docflow_media_markdown"}:
+                continue
+            old = catalog.read_version(f"{candidate_record.doc_id}:v{candidate_record.version}")
+            match = compare_bodies(old, text)
+            title, urls = _article_identity(text)
+            old_title, old_urls = _article_identity(old)
+            target_filename = candidate_record.metadata.get("knowledge_source_filename") or candidate_record.name
+            same_title = bool(title and title == old_title)
+            same_source = bool(urls & old_urls)
+            same_name = Path(filename).name == Path(target_filename).name
+            related = match["score"] >= .8 or match["score"] >= .6 and (same_title or same_source)
+            reasons = []
+            if same_title:
+                reasons.append("文章标题一致")
+            if same_source:
+                reasons.append("引用同一原文链接")
+            if match["score"] >= .35:
+                reasons.append(f"正文片段相似度 {match['score']:.0%}")
+            if same_name:
+                reasons.append("文件名相同（仅作提示，不自动归并）")
+            if not reasons:
+                continue
+            diff = match.get("diff")
+            if diff is None:
+                diff = "\n".join(list(difflib.unified_diff(
+                    document_body(old).splitlines(), document_body(text).splitlines(),
+                    fromfile="已有版本", tofile="本次上传", n=2,
+                ))[:100])
+            candidates.append({
+                "document_id": candidate_record.doc_id,
+                "version_id": f"{candidate_record.doc_id}:v{candidate_record.version}",
+                "version_number": candidate_record.version,
+                "filename": target_filename,
+                "score": match["score"],
+                "reasons": reasons,
+                "diff": diff,
+                "can_append": related,
+                "numeric_difference": match.get("numeric_difference", []),
+            })
+        if candidates:
+            candidates.sort(key=lambda item: (-item["score"], item["filename"].casefold(), item["document_id"]))
+            raise IdentityChoiceRequired(candidates[:10])
     if not target or independent:
         return {"record": None, "reuse": None,
                 "reason": "用户确认作为独立文档" if independent else "新建逻辑文档"}
@@ -113,7 +159,7 @@ def save_upload(catalog, filename: str, text: str, *, original_source=None,
     """Serialize identity decisions and retain provenance before expensive extraction."""
     source_name, source = original_source or (filename, text.encode("utf-8"))
     digest = hashlib.sha256(source).hexdigest()
-    with _INTAKE_LOCK:
+    with _INTAKE_LOCK, intake_lock(catalog.database):
         plan = plan_upload(catalog, filename, text, source_sha256=digest,
                            version_of_document_id=version_of_document_id, independent=independent,
                            expected_version_id=expected_version_id)
