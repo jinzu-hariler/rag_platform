@@ -202,7 +202,7 @@ def delete_object(request: Request, key: str, etag: str = Query(min_length=1)) -
             return None
         # Unmanaged objects need no knowledge credential. Managed objects must
         # carry a verified, matching publication target before removal.
-        if not any(item["object_key"] == key for item in store.list_kb_sync_objects(limit=5000)):
+        if not store.get_kb_sync_object_by_key(key):
             return None
         try:
             target = ArkKnowledgeSyncer.target_json(KnowledgeSyncConfig.from_environment())

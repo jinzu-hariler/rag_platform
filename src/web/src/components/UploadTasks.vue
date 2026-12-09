@@ -30,20 +30,20 @@ onUnmounted(() => window.clearInterval(timer))
 </script>
 
 <template>
-  <section class="upload-task-list">
-    <header><h3>最近上传任务</h3><span>刷新页面后仍可追踪处理结果</span></header>
+  <details class="upload-task-list">
+    <summary>最近上传任务（{{ items.length }}）<span>刷新页面后仍可追踪处理结果</span></summary>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
-    <el-table :data="items" row-key="job_id" empty-text="暂无上传任务">
+    <el-table :data="items" row-key="job_id" empty-text="暂无上传任务" max-height="350">
       <el-table-column prop="filename" label="文件" min-width="240" show-overflow-tooltip />
       <el-table-column label="状态" width="150"><template #default="{ row }"><el-tag :type="row.status === 'failed' ? 'danger' : row.status === 'completed' ? 'success' : 'info'">{{ row.result?.health_check?.pending_review_count ? '待人工审核' : labels[row.status] || row.status }}</el-tag></template></el-table-column>
       <el-table-column label="进度与结果" min-width="260"><template #default="{ row }"><span>{{ row.error || row.progress?.label || '' }}</span><el-progress v-if="['queued', 'running'].includes(row.status)" :percentage="row.progress?.percent || 0" /></template></el-table-column>
       <el-table-column label="操作" width="110"><template #default="{ row }"><el-button v-if="row.status === 'failed' && row.request" link type="primary" :loading="retrying === row.job_id" @click="retry(row)">重试</el-button></template></el-table-column>
     </el-table>
-  </section>
+  </details>
 </template>
 
 <style scoped>
 .upload-task-list { margin: 24px 0; padding: 20px; border: 1px solid var(--border); border-radius: 12px; background: white; }
-header { display: flex; align-items: baseline; gap: 16px; margin-bottom: 12px; }
-h3 { margin: 0; } header span { color: #64748b; font-size: 13px; }
+summary { cursor: pointer; font-weight: 600; }
+summary span { margin-left: 16px; color: #64748b; font-size: 13px; font-weight: 400; }
 </style>

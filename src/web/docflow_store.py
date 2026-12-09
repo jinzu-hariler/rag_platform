@@ -1905,6 +1905,30 @@ class DocFlowStore:
             )
             return {**item, "status": "pending_delete", "withdrawal_json": pending_reason}
 
+    def get_kb_sync_object_by_key(self, object_key: str) -> dict[str, Any] | None:
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT * FROM docflow_kb_sync_version_objects WHERE object_key={placeholder}", (object_key,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def record_kb_withdrawal_attempt(self, object_key: str, *, error: str | None = None, completed: bool = False) -> None:
+        item = self.get_kb_sync_object_by_key(object_key)
+        if not item or not item.get("withdrawal_json"):
+            return
+        withdrawal = json.loads(item["withdrawal_json"])
+        withdrawal.update(attempts=withdrawal.get("attempts", 0) + 1,
+                          last_attempt_at=datetime.now(timezone.utc).isoformat(), last_error=error)
+        if completed:
+            withdrawal["completed_at"] = withdrawal["last_attempt_at"]
+        placeholder = "?" if self.dialect == "sqlite" else "%s"
+        with self._connect() as connection:
+            connection.execute(
+                f"UPDATE docflow_kb_sync_version_objects SET withdrawal_json={placeholder} WHERE object_key={placeholder}",
+                (json.dumps(withdrawal, ensure_ascii=False, sort_keys=True), object_key),
+            )
+
     def resolve_kb_sync_object_delete(self, object_key: str, *, deleted: bool) -> dict[str, Any] | None:
         placeholder = "?" if self.dialect == "sqlite" else "%s"
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")

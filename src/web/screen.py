@@ -963,9 +963,9 @@ class ScreenContext:
                 record = self.catalog.get(result["document_id"])
                 if f"{record.doc_id}:v{record.version}" == result["version_id"]:
                     self.catalog.update_metadata(record.doc_id, {
-                        **record.metadata, "upload_preflight_status": "failed",
+                        "upload_preflight_status": "failed",
                         "maintenance_gate": "blocked", "maintenance_error": friendly_docflow_error(exc),
-                    }, expected_version=record.version)
+                    }, expected_version=record.version, merge=True)
                 raise
             result["scan"] = {"mode": "upload_preflight", "queued": 0}
             result["knowledge_document"] = _document_json(self.catalog.get(result["document_id"]))
@@ -1145,13 +1145,12 @@ class ScreenContext:
                 if record.version != version:
                     return
                 metadata = {
-                    **record.metadata,
                     "knowledge_raw_tos_status": result.get("status"),
                     "knowledge_raw_tos_uri": result.get("uri"),
                     "knowledge_raw_tos_sha256": result.get("content_sha256"),
                     "knowledge_raw_tos_version_id": f"{doc_id}:v{version}" if result.get("uri") else None,
                 }
-                self.catalog.update_metadata(doc_id, metadata, expected_version=version)
+                self.catalog.update_metadata(doc_id, metadata, expected_version=version, merge=True)
                 self.cache.clear()
             except (DocumentNotFoundError, ValueError):
                 return

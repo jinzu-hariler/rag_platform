@@ -428,8 +428,12 @@ class ArkKnowledgeSyncer:
                         "last_synced_at": _now(),
                     })
                     summary["removed"] += 1
+                    if version_key in pending_withdrawals:
+                        self.store.record_kb_withdrawal_attempt(key, completed=True)
                 except Exception as exc:
                     summary["failed"] += 1
+                    if version_key in pending_withdrawals:
+                        self.store.record_kb_withdrawal_attempt(key, error=_safe_error(str(exc), config.kb_api_key, config.tos_secret_key))
                     self.store.upsert_kb_sync_object({
                         **item, "status": "pending_delete" if version_key in pending_withdrawals else "failed", "reason": _safe_error(
                             f"历史版本 {item['version_id']} 远端清理失败，未标记为已删除：{exc}",

@@ -491,13 +491,23 @@ class LocalDocumentCatalog:
 
     def update_metadata(
         self, doc_id: str, metadata: Mapping[str, Any], *, expected_version: int | None = None,
+        merge: bool = False, remove: tuple[str, ...] = (),
     ) -> DocumentRecord:
         self.get(doc_id)
         if not isinstance(metadata, Mapping):
             raise TypeError("metadata must be a mapping")
         timestamp = utc_now()
-        encoded = json.dumps(dict(metadata), ensure_ascii=False, sort_keys=True)
         with _WRITE_LOCK, self._connect() as connection:
+            if merge:
+                if connection.dialect == "sqlite":
+                    connection.execute("BEGIN IMMEDIATE")
+                current_metadata = connection.execute(
+                    "SELECT metadata_json FROM documents WHERE doc_id = ?" +
+                    (" FOR UPDATE" if connection.dialect == "postgresql" else ""), (doc_id,),
+                ).fetchone()
+                metadata = {**json.loads(current_metadata["metadata_json"]), **metadata}
+            metadata = {key: value for key, value in metadata.items() if key not in remove}
+            encoded = json.dumps(dict(metadata), ensure_ascii=False, sort_keys=True)
             if expected_version is not None:
                 current = connection.execute(
                     "SELECT version, lifecycle FROM documents WHERE doc_id = ?", (doc_id,),

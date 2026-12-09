@@ -17,7 +17,6 @@ from fastapi.testclient import TestClient
 from rag_agent.document_identity import content_fingerprint
 from rag_agent.document_identity import IdentityChoiceRequired
 from rag_agent.knowledge_health import recall_body_reviews
-from rag_agent.llm import OpenAICompatibleClient
 from rag_agent.workflow import process_changed_documents
 from web.screen import _ScanAgent, create_app
 
@@ -352,10 +351,14 @@ def test_deleted_document_is_not_reused_and_upload_provenance_can_expire(identit
 
 
 @pytest.mark.skipif(os.environ.get("DOCFLOW_IDENTITY_LIVE") != "1", reason="Opt-in real extraction and health services")
-def test_real_api_revision_extraction_and_health(identity):
+def test_real_api_revision_preflight_without_health_scan(identity):
     app, client, (source, revised) = identity
     first = wait_upload(client, upload(client, source, asynchronous=True))
     assert first["processing"]["extraction"]["status"] == "succeeded", first
+    assert first["health_check"]["decision"] == "clear"
+    assert first["health_check"]["scan_run_id"] is None
+    assert app.state.context.scan_state()["run_id"] is None
+    assert app.state.context.catalog.get(first["document_id"]).metadata["maintenance_gate"] == "ready"
     choice = upload(client, revised, asynchronous=True, version_of_document_id=first["document_id"])
     assert choice.status_code == 409, choice.text
     candidate = choice.json()["detail"]["candidates"][0]
@@ -363,11 +366,11 @@ def test_real_api_revision_extraction_and_health(identity):
                          version_of_document_id=candidate["document_id"], expected_version_id=candidate["version_id"]))
     assert second["processing"]["extraction"]["status"] == "succeeded", second
     assert second["document_id"] == first["document_id"] and second["version_number"] == 2
-    result = process_changed_documents(app.state.context.catalog, app.state.context.store,
-                OpenAICompatibleClient.from_environment(ROOT / ".env"),
-                document_ids={first["document_id"]}, fast_markdown=True, reconcile_relations=False)
     record = app.state.context.catalog.get(first["document_id"])
-    assert record.metadata["maintenance_status"] == "pending_review", result
+    assert second["health_check"]["pending_review_count"] >= 1
+    assert second["health_check"]["scan_run_id"] is None
+    assert app.state.context.scan_state()["run_id"] is None
+    assert record.metadata["maintenance_status"] == "pending_review"
     assert record.metadata["maintenance_gate"] != "ready"
     assert app.state.context.visible_conflict_reviews()
     before = record.metadata

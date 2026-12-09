@@ -2775,7 +2775,9 @@ class MaintenancePipeline:
         }
         metadata.pop("maintenance_needs_scan", None)
         metadata.pop("maintenance_error", None)
-        self.catalog.update_metadata(doc_id, metadata, expected_version=record.version)
+        changes = {key: value for key, value in metadata.items() if current.metadata.get(key) != value or key not in current.metadata}
+        self.catalog.update_metadata(doc_id, changes, expected_version=record.version, merge=True,
+                                     remove=("maintenance_needs_scan", "maintenance_error"))
         return {
             "status": "completed",
             "document_id": doc_id,

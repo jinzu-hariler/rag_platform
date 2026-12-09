@@ -27,6 +27,9 @@ class Catalog:
                 "maintenance_labels": [],
             }),
         ]
+        for record in self.records:
+            record.lifecycle = "active"
+            record.metadata["maintenance_version"] = record.version
 
     def list(self, *, lifecycle):
         assert lifecycle == "active"
@@ -34,6 +37,9 @@ class Catalog:
 
     def read(self, doc_id):
         return {"doc_ready": "# Ready article\n"}[doc_id]
+
+    def get(self, doc_id):
+        return next(item for item in self.records if item.doc_id == doc_id)
 
 
 class Store:
@@ -58,6 +64,7 @@ class Store:
             if item["object_key"] == object_key:
                 item["status"] = "pending_delete"
                 item["reason"] = "TOS 对象已删除，等待撤回知识库索引"
+                item["withdrawal_json"] = json.dumps({"target_json": item["target_json"]})
                 return dict(item)
         return None
 
@@ -67,6 +74,9 @@ class Store:
                 item["status"] = "pending_delete" if deleted else "succeeded"
                 return dict(item)
         return None
+
+    def record_kb_withdrawal_attempt(self, *args, **kwargs):
+        pass
 
 
 class Tos:
@@ -200,7 +210,7 @@ def test_same_content_retries_untrusted_or_failed_ledger_records(tmp_path, ledge
 
     assert result["registered"] == 1
     assert result["unchanged"] == 0
-    assert len(tos.uploads) == 1
+    assert len(tos.uploads) == 0  # Verified immutable version asset is reused.
     assert [path for path, _ in calls].count("/api/knowledge/doc/add") == 1
     assert store.objects["doc_ready"]["status"] == "succeeded"
     if ledger_status == "succeeded":
@@ -231,11 +241,16 @@ def test_platform_marked_tos_deletion_withdraws_remote_document_without_reupload
     calls = []
 
     class Syncer(ArkKnowledgeSyncer):
+        remote_deleted = False
         def _tos(self, _config):
             return tos
 
         def _knowledge_request(self, _config, path, payload):
             calls.append((path, payload))
+            if path.endswith("/delete"):
+                self.remote_deleted = True
+            if path.endswith("/info") and self.remote_deleted:
+                raise KnowledgeSyncError("not found", status_code=404)
             return {"code": 0, "data": {"status": {"process_status": 0}}}
 
     syncer = Syncer(store, catalog, config)
@@ -276,6 +291,7 @@ def test_sync_config_loads_deployment_env_without_exposing_credentials(tmp_path:
         "TOS_ACCESS_KEY", "TOS_SECRET_KEY", "TOS_BUCKET", "VIKING_API_KEY",
         "VIKING_ENDPOINT", "VIKING_PROJECT", "VIKING_COLLECTION",
         "VIKING_TIMEOUT_SECONDS", "DOCFLOW_KB_POLL_SECONDS",
+        "TOS_ENDPOINT", "TOS_REGION", "VIKING_RESOURCE_ID",
     ):
         monkeypatch.delenv(key, raising=False)
 
