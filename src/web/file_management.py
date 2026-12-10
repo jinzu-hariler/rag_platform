@@ -61,7 +61,8 @@ def media_packages(request: Request, search: str = '', deleted: bool = False, pa
         key = (row['document_id'], row['version_id'])
         removed = row['record_state'] in terminal or heads.get(key[0]) in terminal
         in_trash = removed or key in tombstones
-        if key in packages or row['record_state'] == 'purged' or in_trash != deleted:
+        if (key in packages or row['record_state'] == 'purged'
+                or row.get('media_package_status') == 'purged' or in_trash != deleted):
             continue
         if search.casefold() not in (row['filename'] + row['document_id']).casefold():
             continue
@@ -96,12 +97,25 @@ def restore_media_package(request: Request, document_id: str, version_id: str):
     return change_media_package(request, document_id, version_id, restore=True)
 
 
+@router.delete('/media-packages/{document_id}/{version_id}/permanent')
+def permanently_delete_media_package(request: Request, document_id: str, version_id: str):
+    from web.media_package_lifecycle import purge_package
+    try:
+        return purge_package(request, document_id, version_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).exception('Media package purge failed: %s/%s', document_id, version_id)
+        raise HTTPException(500, '媒体包永久删除异常，请查看服务端日志后重试') from exc
+
+
 @router.post('/media-packages/batch')
 def batch_media_packages(request: Request, payload: dict = Body(...)):
     action = payload.get('action')
     items = payload.get('items')
-    if action not in {'delete', 'restore'}:
-        raise HTTPException(422, 'action 必须是 delete 或 restore')
+    if action not in {'delete', 'restore', 'permanent_delete'}:
+        raise HTTPException(422, 'action 必须是 delete、restore 或 permanent_delete')
     if not isinstance(items, list) or not items or len(items) > 100:
         raise HTTPException(422, 'items 必须包含 1 到 100 个媒体包')
     results = []
@@ -111,16 +125,29 @@ def batch_media_packages(request: Request, payload: dict = Body(...)):
             continue
         document_id, version_id = str(item['document_id']), str(item['version_id'])
         try:
-            result = change_media_package(request, document_id, version_id, restore=action == 'restore')
+            result = (permanently_delete_media_package(request, document_id, version_id)
+                      if action == 'permanent_delete' else
+                      change_media_package(request, document_id, version_id, restore=action == 'restore'))
             results.append({'document_id': document_id, 'version_id': version_id, 'ok': True, 'result': result})
         except HTTPException as exc:
             results.append({'document_id': document_id, 'version_id': version_id, 'ok': False,
                             'status_code': exc.status_code, 'message': str(exc.detail)})
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('Media package batch action failed: %s/%s', document_id, version_id)
+            results.append({'document_id': document_id, 'version_id': version_id, 'ok': False,
+                            'status_code': 500, 'message': '媒体包处理异常，请查看服务端日志后重试'})
     return {'action': action, 'succeeded': sum(1 for item in results if item.get('ok')),
             'failed': sum(1 for item in results if not item.get('ok')), 'results': results}
 
 
 def change_media_package(request, document_id, version_id, *, restore=False):
+    from web.library_originals import document_original_lock
+    with document_original_lock('media', document_id):
+        return _change_media_package_locked(request, document_id, version_id, restore=restore)
+
+
+def _change_media_package_locked(request, document_id, version_id, *, restore=False):
     store = request.app.state.docflow.store
     if not store.get_version(document_id, version_id):
         raise HTTPException(404, '媒体版本不存在')

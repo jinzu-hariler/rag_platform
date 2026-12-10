@@ -243,7 +243,7 @@ onUnmounted(() => { sequence++; removeEventListener('popstate', restoreQuery) })
         <el-button native-type="submit" type="primary" plain>筛选</el-button><el-button @click="clearFilters">重置</el-button>
         <span>{{ result.total }} 个文件 · 最近录入优先</span>
       </form>
-      <el-alert v-if="filters.deleted" class="library-trash-note" title="回收站保留本地原件和版本关系" description="知识原文按配置保留（默认 30 天），媒体文件保留 15 天。移入回收站时，未被其他活动文件引用的平台原件和知识库小桶发布文档会从 TOS 删除；恢复时从本地数据库校验并补回。下一次知识库同步撤回远端索引，恢复不会自动重新发布。" type="info" show-icon :closable="false" />
+      <el-alert v-if="filters.deleted" class="library-trash-note" title="回收站保留本地原件和版本关系" description="知识原文按配置保留（默认 30 天），媒体文件保留 15 天。移入回收站时，未被其他活动文件引用的平台原件和知识库小桶发布文档会从 TOS 删除；恢复时从本地数据库校验并补回。永久删除会尝试撤回并核实该文件对应的云端索引；旧知识库权限不足时会保留文件并显示具体原因。恢复不会自动重新发布。" type="info" show-icon :closable="false" />
       <el-alert v-if="error" :title="error" type="error" show-icon :closable="false"><el-button text @click="reload()">重试</el-button></el-alert>
       <div v-if="selectedRows.length" class="library-bulk-actions"><span>已选 {{ selectedRows.length }} 份</span><el-button v-if="!filters.deleted" type="danger" plain :loading="batchBusy" @click="batchFileAction('delete')">批量移入回收站</el-button><template v-else><el-button type="primary" plain :loading="batchBusy" @click="batchFileAction('restore')">批量恢复</el-button><el-button type="danger" :loading="batchBusy" @click="batchFileAction('permanent_delete')">批量永久删除</el-button></template><el-button text @click="tableRef?.clearSelection()">清除选择</el-button></div>
       <el-table ref="tableRef" v-loading="busy" :data="result.items" row-key="id" class="library-table" :empty-text="filters.deleted ? '回收站为空' : '此目录暂无文件，请先录入媒体文档或知识库原文'" @row-dblclick="open" @selection-change="selectionChanged">

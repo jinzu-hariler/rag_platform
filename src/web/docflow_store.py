@@ -1414,6 +1414,59 @@ class DocFlowStore:
                 (document_id, version_id, None if restore else now, now),
             )
 
+    def media_package_shared(self, uri: str, document_id: str, version_id: str) -> bool:
+        placeholder = '?' if self.dialect == 'sqlite' else '%s'
+        with self._connect() as connection:
+            return connection.execute(
+                f"""SELECT 1 FROM docflow_documents WHERE media_package_uri={placeholder}
+                    AND NOT (document_id={placeholder} AND version_id={placeholder}) LIMIT 1""",
+                (uri, document_id, version_id),
+            ).fetchone() is not None
+
+    def purge_media_package(self, document_id: str, version_id: str) -> int:
+        """Remove archive references and unshared blobs, preserving the source version."""
+        placeholder = '?' if self.dialect == 'sqlite' else '%s'
+        with self._connect() as connection:
+            refs = connection.execute(
+                f"SELECT archive_path FROM docflow_jobs WHERE document_id={placeholder} AND version_id={placeholder}",
+                (document_id, version_id),
+            ).fetchall()
+            connection.execute(
+                f"UPDATE docflow_jobs SET archive_path=NULL WHERE document_id={placeholder} AND version_id={placeholder}",
+                (document_id, version_id),
+            )
+            connection.execute(
+                f"""UPDATE docflow_documents SET media_package_uri=NULL, media_package_status='purged'
+                    WHERE document_id={placeholder} AND version_id={placeholder}""", (document_id, version_id),
+            )
+            deleted = 0
+            for reference in {row['archive_path'] for row in refs if row['archive_path']}:
+                if not reference.startswith('db://assets/'):
+                    continue  # Unmanaged legacy disk files need a separate ownership audit.
+                digest = self.assets.digest(reference)
+                shared = connection.execute(
+                    f"""SELECT 1 FROM docflow_jobs WHERE archive_path={placeholder}
+                        UNION ALL SELECT 1 FROM docflow_documents WHERE content_sha256={placeholder} LIMIT 1""",
+                    (reference, digest),
+                ).fetchone()
+                # Catalog originals can share the same content-addressed asset store.
+                if not shared:
+                    for table in ('documents', 'document_versions', 'document_uploads'):
+                        if self.dialect == 'sqlite':
+                            exists = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+                        else:
+                            exists = connection.execute("SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name=%s", (table,)).fetchone()
+                        if exists:
+                            column = 'source_sha256' if table == 'document_uploads' else 'metadata_json'
+                            if connection.execute(f"SELECT 1 FROM {table} WHERE {column} LIKE {placeholder} LIMIT 1",
+                                                  (f'%{digest}%',)).fetchone():
+                                shared = True
+                                break
+                if not shared:
+                    result = connection.execute(f"DELETE FROM file_assets WHERE sha256={placeholder}", (digest,))
+                    deleted += result.rowcount
+        return deleted
+
     @staticmethod
     def _placement_match(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any] | None:
         media_id = str(new.get(DB_COLUMNS["media_id"]) or "")

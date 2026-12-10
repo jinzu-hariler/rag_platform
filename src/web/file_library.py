@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ from fastapi.responses import Response
 from rag_agent.catalog import DocumentNotFoundError
 from rag_agent.catalog import ConcurrentModificationError
 from web.file_management import version_content
-from web.docflow_store import DocFlowStoreError
+from web.docflow_store import LIBRARY_DELETE_REASON, DocFlowStoreError
 from web.tos_storage import same_origin
 from web.library_originals import (
     LibraryOriginalError, OriginalObject, collect_originals, delete_originals,
@@ -300,6 +301,7 @@ def permanently_delete_file(request: Request, kind: str, document_id: str,
 
 def _permanently_delete_file_locked(request: Request, kind: str, document_id: str,
                                     expected_version_id: str):
+    sync_lock = _acquire_knowledge_sync(request, kind)
     try:
         return _permanently_delete_file(request, kind, document_id, expected_version_id)
     except HTTPException:
@@ -310,6 +312,9 @@ def _permanently_delete_file_locked(request: Request, kind: str, document_id: st
             500,
             f"永久清理异常（错误编号 {error_id}）；服务端已记录详细原因，请刷新状态确认后重试",
         ) from exc
+    finally:
+        if sync_lock:
+            sync_lock.release()
 
 
 def _permanently_delete_file(request: Request, kind: str, document_id: str,
@@ -330,17 +335,34 @@ def _permanently_delete_file(request: Request, kind: str, document_id: str,
         if len(objects) >= 5000:
             raise HTTPException(409, "知识库发布台账超过安全核对上限，请先缩小台账范围")
         linked = [item for item in objects if item.get("document_id") == document_id]
-        if any(item.get("status") != "deleted" for item in linked):
-            raise HTTPException(409, "请先在知识库同步页撤回并核实该文档的所有云端索引，再永久删除")
+        from web.knowledge_retirement import retire_publications
+        from web.knowledge_sync import KnowledgeSyncError
+        try:
+            retire_publications(processor.store, linked, objects)
+        except (KnowledgeSyncError, ValueError) as exc:
+            raise HTTPException(409, str(exc)) from exc
 
         prefix = os.environ.get("DOCFLOW_KB_SMALL_PREFIX", "docflow-kb-small").strip("/")
         bucket = os.environ.get("TOS_BUCKET", "").strip()
-        to_delete, shared_originals = collect_originals(request, kind, document_id)
+        try:
+            to_delete, shared_originals = collect_originals(request, kind, document_id)
+        except LibraryOriginalError as exc:
+            raise HTTPException(409, str(exc)) from exc
         shared_publications = 0
         for item in linked:
             key = str(item.get("object_key") or "")
             if not key:
                 continue
+            try:
+                target = json.loads(item.get("target_json") or 'null')
+            except (TypeError, ValueError):
+                target = None
+            if not isinstance(target, dict):
+                raise HTTPException(409, '发布历史缺少有效的 TOS 目标，无法核实其副本；文件已保留')
+            if (target.get('bucket') != bucket or target.get('prefix') != prefix
+                    or str(target.get('region', '')).replace('cn-cn-', 'cn-', 1)
+                    != os.environ.get('TOS_REGION', 'cn-beijing').replace('cn-cn-', 'cn-', 1)):
+                raise HTTPException(409, '历史发布副本属于其他 TOS 桶或前缀，请恢复对应配置后重试；文件已保留')
             if (not prefix or not key.startswith(f"{prefix}/")
                     or "\\" in key or any(part in {"", ".", ".."} for part in key.split("/"))):
                 raise HTTPException(409, "发布台账中的对象不在知识库小桶前缀内，拒绝自动删除")
@@ -396,9 +418,19 @@ def _permanently_delete_file(request: Request, kind: str, document_id: str,
             offset += len(page)
             if offset >= total or not page:
                 break
-        if not jobs or any(not str(item.get("record_state_reason") or "").startswith("用户从文件库删除整份文件")
-                           for item in jobs):
+        head_job = next((item for item in jobs if item.get('is_current')), None)
+        if not head_job or not str(head_job.get('record_state_reason') or '').startswith(LIBRARY_DELETE_REASON):
             raise HTTPException(409, "该文件并非由文件库移入回收站，拒绝清除")
+        try:
+            processor.store.physically_delete_terminal_versions(
+                {(document_id, item['version_id']) for item in versions}, validate_only=True,
+            )
+            collect_originals(request, kind, document_id)
+        except (DocFlowStoreError, LibraryOriginalError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        from web.media_package_lifecycle import purge_package
+        for item in versions:
+            purge_package(request, document_id, item['version_id'])
         try:
             result = processor.permanently_delete_jobs([item["job_id"] for item in jobs])
         except Exception as exc:

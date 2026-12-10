@@ -1,5 +1,7 @@
 """File-library acceptance over real originals and a separate database, no cloud writes."""
 import hashlib
+import json
+import os
 from pathlib import Path
 
 import pytest
@@ -340,7 +342,7 @@ def test_batch_file_lifecycle_validates_payload(library):
     assert client.post("/api/library/batch", json={"action": "delete", "items": []}).status_code == 422
 
 
-def test_recycle_bin_permanent_delete_waits_for_real_cloud_withdrawal(library):
+def test_recycle_bin_permanent_delete_preserves_file_when_cloud_target_is_unknown(library):
     app, client, _db = library
     raw = SAMPLE.read_bytes()
     result = app.state.context.ingest_knowledge_markdown(
@@ -359,7 +361,7 @@ def test_recycle_bin_permanent_delete_waits_for_real_cloud_withdrawal(library):
     response = client.delete(f"/api/library/knowledge_base/{doc}/permanent",
                              params={"expected_version_id": version})
     assert response.status_code == 409
-    assert "同步页撤回" in response.json()["detail"]
+    assert "发布历史缺少有效的知识库目标" in response.json()["detail"]
     assert app.state.context.catalog.get(doc).lifecycle == "deleted"
     assert client.get("/api/files", params={"deleted": "true"}).json()["total"] == 1
 
@@ -381,7 +383,8 @@ def test_permanent_delete_cloud_object_path_returns_json_error_without_credentia
         "object_key": f"docflow-kb-small/{doc}/{version}.md",
         "content_sha256": hashlib.sha256(text).hexdigest(),
         "remote_document_id": "already-retired-in-isolated-ledger", "status": "deleted",
-        "target_json": "isolated-test-target",
+        "target_json": json.dumps({"bucket": "", "prefix": "docflow-kb-small",
+                                   "region": os.environ.get('TOS_REGION', 'cn-beijing')}),
     })
 
     response = client.delete(f"/api/library/knowledge_base/{doc}/permanent",
