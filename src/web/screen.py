@@ -99,6 +99,12 @@ def _clean_filter(value: str | None) -> str | None:
     return value
 
 
+class UploadIdentityDecision(BaseModel):
+    independent: bool = False
+    document_id: str | None = None
+    expected_version_id: str | None = None
+
+
 class DocumentPayload(BaseModel):
     relative_path: str = Field(min_length=1, max_length=500)
     content: str = Field(default="")
@@ -1576,6 +1582,9 @@ def create_app(
                     if "knowledge_base" in selected_route.get("targets", []):
                         result["knowledge_base"] = ctx().ingest_knowledge_upload(filename, content, parsed_text=parsed_text, **identity)
                     runs.update(job_id, status="completed", progress={"stage": "completed", "label": "处理完成", "percent": 100}, result=result)
+                except IdentityChoiceRequired as exc:
+                    runs.update(job_id, status="waiting_identity", error=None, identity_choice=exc.detail,
+                                progress={"stage": "waiting_identity", "label": "待确认文档归属", "percent": 20})
                 except Exception as exc:
                     runs.update(job_id, status="failed", progress={"stage": "failed", "label": "处理失败", "percent": 100}, error=friendly_docflow_error(exc))
                 finally:
@@ -1632,6 +1641,34 @@ def create_app(
         return create_docflow_job_async(
             file=UploadFile(filename=job["filename"], file=io.BytesIO(content)), **job["request"],
         )
+
+    @app.post("/api/docflow/jobs/{job_id}/resolve", dependencies=[Depends(same_origin)], status_code=202)
+    def resolve_upload_identity(job_id: str, decision: UploadIdentityDecision) -> dict[str, Any]:
+        import io
+        # Serialize decisions for this task so double clicks reuse the continuation.
+        with runs.lock:
+            job = runs.get(job_id)
+            if not job:
+                raise HTTPException(404, "找不到该处理任务")
+            if job.get("continuation"):
+                return job["continuation"]
+            if job["status"] != "waiting_identity":
+                raise HTTPException(409, "此任务当前无需确认文档归属，请刷新任务")
+            if (decision.independent and decision.document_id) or (
+                not decision.independent and (not decision.document_id or not decision.expected_version_id)
+            ):
+                raise HTTPException(400, "请选择作为独立文档，或提供目标文档与当前版本")
+            request = {**job["request"],
+                       "knowledge_as_independent": decision.independent,
+                       "version_of_document_id": decision.document_id,
+                       "expected_version_id": decision.expected_version_id}
+            content = ctx().catalog.assets.read(job["source_asset"])
+            continuation = create_docflow_job_async(
+                file=UploadFile(filename=job["filename"], file=io.BytesIO(content)), **request,
+            )
+            runs.update(job_id, status="continued", continuation=continuation, identity_decision=decision.model_dump(),
+                        progress={"stage": "continued", "label": "已确认归属，继续处理", "percent": 100})
+            return continuation
 
     @app.get("/api/docflow/jobs/{job_id}")
     def get_docflow_job(job_id: str) -> dict[str, Any]:

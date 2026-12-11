@@ -148,7 +148,12 @@ const categoryGradient = computed(() => {
 async function api(path, options = {}) {
   const response = await apiFetch(path, { cache: 'no-store', headers: { 'Content-Type': 'application/json', ...(options.headers || {}) }, ...options })
   const payload = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error(payload.detail || `请求失败（${response.status}）`)
+  if (!response.ok) {
+    const failure = new Error(typeof payload.detail === 'string' ? payload.detail : payload.detail?.message || `请求失败（${response.status}）`)
+    failure.status = response.status
+    failure.payload = payload.detail
+    throw failure
+  }
   return payload
 }
 
@@ -336,36 +341,77 @@ async function processDocflowFile(file, { target, mediaId = '', documentId = '',
     request.send(form)
   })
   let job
-  try {
-    job = await upload(buildForm())
-  } catch (err) {
-    if (err.status === 409 && err.payload?.code === 'knowledge_identity_choice') {
-      const choice = await knowledgeIdentity.value.choose(err.payload)
-      if (!choice) throw 'cancel'
-      knowledgeAsIndependent = choice.independent === true
-      versionTarget = knowledgeAsIndependent ? '' : choice.document_id || ''
-      expectedVersionId = knowledgeAsIndependent ? '' : choice.expected_version_id || ''
+  while (!job) {
+    try {
       job = await upload(buildForm())
-    } else if (err.status === 409 && err.payload?.code === 'cloud_assets_missing' && err.payload.document_id) {
-      await ElMessageBox.confirm(err.message, '云端资产缺失，是否补传？',
-        { type: 'warning', confirmButtonText: '补传云端（不新增版本）', cancelButtonText: '取消' })
-      const form = new FormData()
-      form.append('file', file)
-      reportProgress({ stage: 'restoring', label: '正在补传原版本云端资产', percent: 50 })
-      const result = await upload(form, `/api/docflow/documents/${encodeURIComponent(err.payload.document_id)}/versions/${encodeURIComponent(err.payload.version_id)}/restore-cloud`)
-      job = { status: 'completed', result }
-    } else throw err
+    } catch (err) {
+      if (err.status === 409 && err.payload?.code === 'knowledge_identity_choice') {
+        const choice = await knowledgeIdentity.value.choose(err.payload)
+        if (!choice) throw 'cancel'
+        knowledgeAsIndependent = choice.independent === true
+        versionTarget = knowledgeAsIndependent ? '' : choice.document_id || ''
+        expectedVersionId = knowledgeAsIndependent ? '' : choice.expected_version_id || ''
+      } else if (err.status === 409 && err.payload?.code === 'cloud_assets_missing' && err.payload.document_id) {
+        await ElMessageBox.confirm(err.message, '云端资产缺失，是否补传？',
+          { type: 'warning', confirmButtonText: '补传云端（不新增版本）', cancelButtonText: '取消' })
+        const form = new FormData()
+        form.append('file', file)
+        reportProgress({ stage: 'restoring', label: '正在补传原版本云端资产', percent: 50 })
+        const result = await upload(form, `/api/docflow/documents/${encodeURIComponent(err.payload.document_id)}/versions/${encodeURIComponent(err.payload.version_id)}/restore-cloud`)
+        job = { status: 'completed', result }
+      } else throw err
+    }
   }
+  return await waitForUploadJob(job, reportProgress)
+}
+async function waitForUploadJob(job, reportProgress = () => {}) {
   if (job.status === 'completed' && job.result) return normalizeDocflowResult(job.result)
-  const jobId = job.job_id
-  while (job.status === 'queued' || job.status === 'running') {
-    await new Promise((resolve) => window.setTimeout(resolve, 700))
-    job = await api(`/api/docflow/jobs/${encodeURIComponent(jobId)}`)
-    if (job.progress) reportProgress(job.progress)
+  while (['queued', 'running', 'waiting_identity', 'continued'].includes(job.status)) {
+    if (job.status === 'waiting_identity') {
+      reportProgress({ stage: 'waiting_identity', label: '待确认文档归属', percent: 20 })
+      let details = job.identity_choice
+      let continuation
+      while (!continuation) {
+        const choice = await knowledgeIdentity.value.choose({ ...details, filename: job.filename })
+        if (!choice) {
+          const pending = new Error('待确认文档归属，可稍后继续')
+          pending.pendingJob = job
+          throw pending
+        }
+        try {
+          continuation = await api(`/api/docflow/jobs/${encodeURIComponent(job.job_id)}/resolve`, {
+            method: 'POST', body: JSON.stringify(choice),
+          })
+        } catch (err) {
+          if (err.status === 409 && err.payload?.code === 'knowledge_identity_choice') details = err.payload
+          else throw err
+        }
+      }
+      job = continuation
+    } else if (job.status === 'continued') {
+      job = job.continuation
+    } else {
+      await new Promise((resolve) => window.setTimeout(resolve, 700))
+      job = await api(`/api/docflow/jobs/${encodeURIComponent(job.job_id)}`)
+      if (job.progress) reportProgress(job.progress)
+    }
   }
   if (job.status !== 'completed') throw new Error(job.error || '文件处理失败')
   reportProgress(job.progress || { stage: 'completed', label: '处理完成', percent: 100 })
   return normalizeDocflowResult(job.result)
+}
+async function resumeUpload(job, row = null) {
+  try {
+    const result = await waitForUploadJob(job, progress => {
+      if (row) Object.assign(row, { message: progress.label, progress: progress.percent })
+    })
+    if (row) Object.assign(row, uploadResultState(result), { result, pendingJob: null, progress: 100 })
+    docflowResult.value = result
+    await Promise.all([loadDocuments(), loadReviews(), loadDocflowDocuments()])
+  } catch (err) {
+    if (row) Object.assign(row, { type: err.pendingJob ? 'warning' : 'danger', message: err.message, pendingJob: err.pendingJob || job })
+    if (!err.pendingJob) ElMessage.error(err.message || '继续处理失败')
+  }
 }
 function uploadResultState(result) {
   if (result.reused_existing_version) return { type: 'info', message: `已复用 v${result.version_number}，未新增版本` }
@@ -412,7 +458,8 @@ async function submitDocflow() {
       else ElMessage({ type: state.type, message: state.message })
     } catch (err) {
       const cancelled = err === 'cancel' || err === 'close'
-      if (row) Object.assign(row, { type: cancelled ? 'info' : 'danger', message: cancelled ? '已取消' : err.message || '处理失败' })
+      if (row) Object.assign(row, { type: err.pendingJob ? 'warning' : cancelled ? 'info' : 'danger', message: cancelled ? '已取消' : err.message || '处理失败', pendingJob: err.pendingJob })
+      else if (err.pendingJob) ElMessage.warning(err.message)
       else if (!cancelled) ElMessage.error(err.message || '处理失败')
     }
   }
@@ -814,7 +861,7 @@ onUnmounted(() => {
       </section>
 
       <section v-else-if="activeView === 'docflow'" class="view-content docflow-view">
-        <UploadTasks />
+        <UploadTasks @resolve="resumeUpload" />
         <section class="docflow-upload">
           <div class="docflow-upload-head"><div><h2>导入文件</h2><p>可一次选择多份文件。上传新版时，请选择一份文件并指定原文档。</p></div><el-tag effect="plain" type="info">单个文件最大 20 MB</el-tag></div>
           <div class="docflow-controls">
@@ -830,6 +877,7 @@ onUnmounted(() => {
               <el-progress class="docflow-batch-progress" :percentage="docflowBatch[index]?.progress || 0" :show-text="false" />
               <el-tag size="small" :type="docflowBatch[index]?.type || 'info'" effect="plain">{{ docflowBatch[index]?.message || '待提交' }}</el-tag>
               <el-button v-if="docflowBatch[index]?.result" text type="primary" size="small" @click="docflowResult = docflowBatch[index].result">查看结果</el-button>
+              <el-button v-if="docflowBatch[index]?.pendingJob" text type="primary" size="small" @click="resumeUpload(docflowBatch[index].pendingJob, docflowBatch[index])">核对并继续</el-button>
             </li>
           </ul>
           <div v-if="docflowRunning" class="docflow-live-progress" aria-live="polite">

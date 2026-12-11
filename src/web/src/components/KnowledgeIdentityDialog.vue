@@ -26,6 +26,7 @@ defineExpose({ choose })
 <template>
   <el-dialog :model-value="opened" title="核对文档归属与版本差异" width="min(850px, 94vw)" :close-on-click-modal="false" @update:model-value="opened = $event" @closed="closed">
     <template v-if="details">
+      <p v-if="details.filename" class="identity-reasons">本次上传文件 · {{ details.filename }}</p>
       <el-alert title="内容不同，发现可能的修订关系" description="相似不等于同一文档。请核对证据：确认为修订稿才追加版本，否则保留为独立文档。新增版本仍需健康检查，不会自动替换已发布版本。" type="warning" show-icon :closable="false" />
       <el-select v-model="selected" class="identity-selector" aria-label="选择修订归属文档"><el-option v-for="item in details.candidates" :key="item.document_id" :value="item.document_id" :label="`${item.filename} · v${item.version_number}`" /></el-select>
       <template v-if="candidate">
@@ -37,7 +38,7 @@ defineExpose({ choose })
         <p v-else class="identity-diff-empty">正文没有检测到行级差异。</p>
       </template>
     </template>
-    <template #footer><div class="identity-actions"><el-button @click="finish(null)">取消</el-button><el-button @click="finish({ independent: true })">作为独立文档</el-button><el-button type="primary" :disabled="!candidate || candidate.can_append === false" @click="finish({ document_id: candidate.document_id, expected_version_id: candidate.version_id })">确认归入此文档的新版本</el-button></div></template>
+    <template #footer><div class="identity-actions"><el-button @click="finish(null)">{{ details?.filename ? '稍后处理' : '取消' }}</el-button><el-button @click="finish({ independent: true })">作为独立文档</el-button><el-button type="primary" :disabled="!candidate || candidate.can_append === false" @click="finish({ document_id: candidate.document_id, expected_version_id: candidate.version_id })">确认归入此文档的新版本</el-button></div></template>
   </el-dialog>
 </template>
 

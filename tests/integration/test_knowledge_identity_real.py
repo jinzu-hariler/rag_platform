@@ -289,6 +289,51 @@ def test_concurrent_renamed_duplicates_create_only_one_version(identity):
     assert sum(item["created_new_version"] for item in results) == 1
 
 
+@pytest.mark.parametrize("independent", [False, True], ids=["append-version", "independent-document"])
+def test_async_race_keeps_identity_choice_and_resumes_from_database(identity, independent):
+    from rag_agent.document_identity import _INTAKE_LOCK
+    from web.processing_runs import ProcessingRuns
+
+    app, client, (source, revised) = identity
+    # Hold the real intake lock until the second upload passed the HTTP preflight.
+    # Seed the first real document before allowing the worker to recheck identity.
+    with _INTAKE_LOCK:
+        response = upload(client, revised, asynchronous=True)
+        assert response.status_code == 202, response.text
+        first = ingest(app, source)
+    job_id = response.json()["job_id"]
+    until = time.monotonic() + 20
+    while time.monotonic() < until:
+        job = client.get(f"/api/docflow/jobs/{job_id}").json()
+        if job["status"] not in {"queued", "running"}:
+            break
+        time.sleep(.05)
+    assert job["status"] == "waiting_identity", job
+    assert job["error"] is None
+    candidate = next(item for item in job["identity_choice"]["candidates"]
+                     if item["document_id"] == first["document_id"])
+    assert candidate["diff"] and candidate["can_append"]
+    assert app.state.context.catalog.assets.read(job["source_asset"]) == revised.read_bytes()
+    assert len(app.state.context.catalog.list()) == 1
+    # Reopening the durable task store preserves the pending decision.
+    assert ProcessingRuns(app.state.context.catalog.database).get(job_id) == job
+    decision = ({"independent": True} if independent else
+                {"document_id": first["document_id"], "expected_version_id": first["version_id"]})
+    invalid = client.post(f"/api/docflow/jobs/{job_id}/resolve", json={})
+    assert invalid.status_code == 400
+    if os.environ.get("DOCFLOW_IDENTITY_LIVE") != "1":
+        return
+    continued = client.post(f"/api/docflow/jobs/{job_id}/resolve", json=decision)
+    result = wait_upload(client, continued)
+    assert (result["document_id"] != first["document_id"]) == independent
+    assert result["version_number"] == (1 if independent else 2)
+    assert result["processing"]["extraction"]["status"] == "succeeded"
+    assert client.get(f"/api/docflow/jobs/{job_id}").json()["status"] == "continued"
+    repeated = client.post(f"/api/docflow/jobs/{job_id}/resolve", json=decision)
+    assert repeated.json() == continued.json()
+    assert len(app.state.context.catalog.list()) == (2 if independent else 1)
+
+
 def test_json_metadata_changes_are_not_swallowed_as_duplicates(identity):
     _, _, (source, revised) = identity
     payload = json.loads(source.read_text(encoding="utf-8-sig"))

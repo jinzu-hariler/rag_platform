@@ -2,7 +2,8 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import { apiFetch } from '../api.js'
 const items = ref([]), error = ref(''), retrying = ref('')
-const labels = { queued: '排队中', running: '处理中', completed: '已完成', failed: '失败，可重试' }
+defineEmits(['resolve'])
+const labels = { queued: '排队中', running: '处理中', waiting_identity: '待确认文档归属', continued: '已确认，继续处理', completed: '已完成', failed: '失败，可重试' }
 let timer, busy = false
 async function load() {
   if (busy) return
@@ -37,7 +38,7 @@ onUnmounted(() => window.clearInterval(timer))
       <el-table-column prop="filename" label="文件" min-width="240" show-overflow-tooltip />
       <el-table-column label="状态" width="150"><template #default="{ row }"><el-tag :type="row.status === 'failed' ? 'danger' : row.status === 'completed' ? 'success' : 'info'">{{ row.result?.health_check?.pending_review_count ? '待人工审核' : labels[row.status] || row.status }}</el-tag></template></el-table-column>
       <el-table-column label="进度与结果" min-width="260"><template #default="{ row }"><span>{{ row.error || row.progress?.label || '' }}</span><el-progress v-if="['queued', 'running'].includes(row.status)" :percentage="row.progress?.percent || 0" /></template></el-table-column>
-      <el-table-column label="操作" width="110"><template #default="{ row }"><el-button v-if="row.status === 'failed' && row.request" link type="primary" :loading="retrying === row.job_id" @click="retry(row)">重试</el-button></template></el-table-column>
+      <el-table-column label="操作" width="130"><template #default="{ row }"><el-button v-if="row.status === 'waiting_identity'" link type="primary" @click="$emit('resolve', row)">核对并继续</el-button><el-button v-else-if="row.status === 'failed' && row.request" link type="primary" :loading="retrying === row.job_id" @click="retry(row)">重试</el-button></template></el-table-column>
     </el-table>
   </details>
 </template>
